@@ -5,11 +5,11 @@
   <a href="https://testflight.apple.com/join/73Pbt1su">Join the TestFlight beta</a> · <a href="#turn-on-phone-control">Set up phone control</a> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-Start a chat on your iPhone or iPad. Ask Pallas to call a restaurant, add an event to Calendar, use another app, or process a spreadsheet with Python in its built-in Linux environment. You can name another paired iPhone or iPad, or a Mac running DSH Web, to take the task. Pallas brings replies and files back to the original chat.
+Each of your devices has its own Pallas. You talk to it in one Main Chat that carries on from day to day, and the work you hand it shows up under Tasks. Ask Pallas to call a restaurant, add an event to Calendar, fill in a form on a website, use another app, or process a spreadsheet with Python in its built-in Linux environment. Open a Side Chat when you want a separate conversation. To get several devices working, put them in a group chat and @-mention the one that should take a task, or name a paired iPhone, iPad or Mac in any chat. Replies and files come back to the chat the task came from.
 
 Pallas Agent is a native Swift and SwiftUI app with a mobile-adapted [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) engine built in. The engine and local tasks run on the device. Model inference uses the online service you choose.
 
-**0.5.1** · 2026-11-18 · iOS 18+
+**0.5.4** · 2026-12-01 · iOS 18+
 
 <p align="center">
   <img src="assets/pallas-front.webp" width="900" alt="The Pallas cat facing forward against snowy mountains">
@@ -17,7 +17,7 @@ Pallas Agent is a native Swift and SwiftUI app with a mobile-adapted [DeepSeek H
 
 ## Getting started
 
-Install the app from TestFlight, then sign in with ChatGPT or DeepSeek, or add an OpenAI-compatible endpoint. Start a chat under **This iPhone** and switch models from the composer. [AI phone calls](#ai-phone-calls) use a separately configured cloud number and API key. [Phone control](#turn-on-phone-control) sets up on the device on iOS 27, or through the Mac installer on iOS 18–26.
+Install the app from TestFlight, then sign in with ChatGPT or DeepSeek, or add an OpenAI-compatible endpoint. Your conversation with Pallas opens in the **Main Chat**, and you can switch models from the composer. [AI phone calls](#ai-phone-calls) use a separately configured cloud number and API key. [Phone control](#turn-on-phone-control) sets up on the device on iOS 27, or through the Mac installer on iOS 18–26.
 
 ## What you can do
 
@@ -27,9 +27,24 @@ Install the app from TestFlight, then sign in with ChatGPT or DeepSeek, or add a
 
 <img src="assets/ai-phone-calls.webp" width="360" alt="A pixel-art Pallas cat holding a phone to its ear">
 
-Pallas places a real call from your Twilio number, and a voice AI speaks on your behalf. By default it shows you the recipient, number and purpose before dialing. Follow live captions, listen in, take over with your iPhone’s microphone, hand the call back or hang up. Pallas asks in the app when it needs a decision from you. After the call, you can review the transcript and outcome.
+Pallas places a real call from your Twilio number, and a voice AI speaks on your behalf. By default it shows you the recipient, number and purpose before dialing. Follow live captions, listen in, take over with your iPhone’s microphone, hand the call back or hang up. Pallas asks in the app when it needs a decision from you. After the call, Pallas transcribes the recording again for a cleaner transcript, and you can play back the recording with its captions and see the outcome.
+
+<img src="assets/screenshot-call.jpg" width="300" alt="A call screen: Pallas books a table at Bella Vista Trattoria while you listen in">
 
 Set up a Twilio number for outgoing calls and an OpenAI API key in **Settings → Capabilities → AI Phone Calls**, then tell Pallas what the call should accomplish in an on-device chat.
+
+### Main Chat and Tasks
+
+<p>
+  <img src="assets/screenshot-main-chat.jpg" width="280" alt="The Main Chat: Pallas suggests three quiet vegetarian restaurants for an anniversary dinner">
+  <img src="assets/screenshot-about-you.jpg" width="280" alt="The About You memory on Pallas's Page">
+</p>
+
+The **Main Chat** carries on from day to day. When it gets long, Pallas starts a new segment that carries a summary and the open work forward. Open a **Side Chat** for something separate, or an **Incognito Side Chat** that Pallas won't remember, and use **Bring to Main Chat** to bring the result back.
+
+**Tasks** lists what Pallas is working on and what is waiting for you. You can approve a step right from its notification.
+
+**Pallas's Page** shows what Pallas is doing now, what it did each day, the decisions you made, and its two memories: **About You** and **Notes**. Use **Don't Remember This** on a message you sent to keep it out of memory.
 
 ### Work across multiple iPhones, iPads and Macs
 
@@ -39,6 +54,7 @@ Set up a Twilio number for outgoing calls and an OpenAI API key in **Settings �
 
 - To pair **iPhones and iPads**, open **My Devices** in Pallas. Tap **Show This Device’s Code** on one device and **Scan to Connect** on the other. Paired devices can send files directly to one another. When you hand off a task, the receiving device runs it in a new chat. Keep Pallas open with the on-device engine enabled on that device.
 - To add a **Mac**, run `dsh web` with the Pallas pairing plugin. Generate a QR code on the plugin page and scan it from **My Devices** on your iPhone or iPad. Hand the Mac a task and its attachments, and follow its progress on the device that sent it. [Pallas iPhone DSH Plugin](https://github.com/deemo0666/pallas-iphone-dsh-plugin)
+- **Group chats** put your devices in one conversation once a Mac is paired. Tap **+** next to **Group Chats** in the drawer, add devices, and @-mention a device to give it a task. Each device works with its own Pallas, and its reply and files come back to the group.
 
 **My Devices** discovers devices on the same local network. To connect across networks, join the paired devices to the same Tailscale network.
 
@@ -46,7 +62,15 @@ Set up a Twilio number for outgoing calls and an OpenAI API key in **Settings �
 
 With permission, Pallas can look up calendar events and contacts, create events and reminders, prepare text or email drafts, and run your existing Shortcuts.
 
-Schedule recurring work. iOS can notify you when it’s due or run the task in the background when the system allows. Work that needs the screen waits for you to open Pallas. You can view past runs and edit the notes Pallas follows next time.
+Schedule recurring work. With a Shortcuts automation, a task starts on time even when the phone is locked. Otherwise iOS can notify you when it’s due or run the task in the background when the system allows. Work that needs the screen waits for you to open Pallas. You can view past runs and edit the **How-To Notes** Pallas follows next time.
+
+<img src="assets/screenshot-schedule.jpg" width="300" alt="A daily morning message with the weather and a reminder, run once to preview it">
+
+### Browse the web for you
+
+> “Find the return form on this store’s website and fill it in for my last order.”
+
+Pallas opens pages in its built-in browser, clicks, fills in forms and submits them, and you can watch it work live in the chat. Tap **Take Over** to do a step yourself, then **Hand Back to Pallas**. When a page asks you to sign in, you sign in yourself, and AutoFill offers your saved passwords.
 
 ### Control other apps
 
@@ -71,9 +95,15 @@ Then tap **Try Phone Control** under **Settings › Capabilities › Phone Contr
 
 <img src="assets/local-terminal.webp" width="360" alt="The Pallas cat typing at a phone terminal">
 
-The first time the local engine calls bash, Pallas starts an arm64 Linux virtual machine and mounts the workspace. QEMU interprets the guest’s instructions, and later runs can resume from a snapshot. The VM includes bash, Python, Node.js, npm, curl, git and ripgrep for running scripts, cleaning up Excel spreadsheets and generating documents.
+The first time the local engine calls bash, Pallas starts an arm64 Linux virtual machine and mounts the workspace. QEMU interprets the guest’s instructions, and later runs can resume from a snapshot. The VM includes bash, Python, Node.js, npm, curl, git and ripgrep, with pandas, NumPy, Matplotlib, DuckDB, PyArrow and Polars preinstalled, for running scripts, cleaning up Excel spreadsheets and generating documents.
 
 The workspace, attachments and output live in the app. You can grant Pallas access to read, write and search other folders. Install DSH plugins from npm or import them from a computer. Skills can be imported from a GitHub link or a local package.
+
+### Charts and mini apps in replies
+
+<img src="assets/screenshot-chart.jpg" width="300" alt="A reply with a chart of a year of US gas prices and the CSV file it came from">
+
+Replies can include charts and diagrams, Mermaid, and math. Pallas can also make a small interactive app right in the reply. The **Library** collects the **Outputs** of every chat, files and apps alike, and opens them for a quick look.
 
 ### Connect to a remote DSH host
 
@@ -96,8 +126,11 @@ The demo ran over 5G. The job took about six and a half minutes, and all three o
 
 ## More features
 
-- **Memory and history search** help you pick up where you left off. You can view, edit and restore the memories Pallas saves.
-- **Chat** supports streaming, expandable reasoning and tool details, sub-agent transcripts, and a built-in browser. Pin, file or archive conversations, and use the split layout on iPad. API keys are stored in the system Keychain.
+- **History search** finds what you talked about before.
+- **Chat** supports streaming, expandable reasoning and tool details, and sub-agent transcripts. **Select Text** and **Quote** let you pick out part of a message, and you can save images and videos to Photos. Attachments have no size limit. Pin, file or archive conversations, and use the split layout on iPad. API keys are stored in the system Keychain.
+- **Permissions**: one level under **Settings › Permissions** decides when Pallas asks before acting, and **Full Auto** lets a conversation run without asking.
+- **Plugins** install from one **Add Plugin** entry, or browse the **Plugin Market**.
+- **Storage** shows what is taking space in the app and lets you clear it.
 - **Siri, Shortcuts and widgets** can open chats or start tasks. Press-to-talk and continued replies in the background are available from iOS 26.
 - **Sharing and replay** support export as text, an image, Markdown or offline HTML, encrypted share links, and continuing a replay in a new chat.
 - **Activity Review** is in testing in development builds. It captures screen text while you record so Pallas can review what you did and where you got stuck in a new chat.
