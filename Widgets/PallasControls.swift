@@ -44,6 +44,7 @@ struct RecordScreenControl: ControlWidget {
     }
 }
 
+#if !APP_STORE
 struct StopPhoneControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "PallasStopPhone") {
@@ -54,4 +55,5 @@ struct StopPhoneControl: ControlWidget {
         .displayName("停下手机操控")
     }
 }
+#endif
 #endif

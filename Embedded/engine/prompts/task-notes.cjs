@@ -15,4 +15,26 @@ One short note per correction, in the person's language, written as an instructi
     content: 'For add and patch: the complete note, one short instruction for the next run',
     old_text: 'For patch and remove: a short piece of the note, appearing only once',
   },
+  // Added to a run's [SCHEDULE REMINDER] message.
+  frame: notesJSON => `[TASK NOTES]\nHow to run these tasks, kept from the person's corrections of earlier runs. Follow them.\ntask_notes_json: ${notesJSON}`,
+  // What the task_notes tool answers.
+  header: (id, name, count, limit, list) => `Notes of task ${JSON.stringify(id)}${name ? ` (${JSON.stringify(name)})` : ''} [${count}/${limit}]:\n` + (list || '(none)'),
+  errors: {
+    unknownTask: id => `no scheduled task has schedule_id ${JSON.stringify(id)}`,
+    severalTasks: ids => `this conversation ran several tasks (${ids.join(', ')}); pass schedule_id`,
+    noTask: 'no task run in this conversation is known; pass schedule_id, from the [SCHEDULE REMINDER] message or the schedule tools',
+    notFound: needle => `no note contains ${JSON.stringify(needle)}`,
+    ambiguous: (needle, hits) => `${JSON.stringify(needle)} is in ${hits} notes; quote a longer piece found in only one`,
+    action: 'action must be add, patch, remove or list',
+    content: 'content is required',
+    tooLong: (limit, length) => `a note is at most ${limit} characters; this one is ${length}. Shorten it. Nothing was written.`,
+    refused: why => `refused: content ${why}`,
+    full: limit => `this task already has ${limit} notes. Patch one to cover this too, or remove one that no longer holds, then retry. Nothing was written.`,
+    oldText: 'old_text is required: a short piece of the note to change',
+    duplicate: 'another note already says exactly this; remove this one instead',
+  },
+  results: {
+    already: 'Already noted; nothing written.',
+    done: action => `${{ add: 'Noted', patch: 'Updated', remove: 'Removed' }[action]}. The task's next run reads these notes.`,
+  },
 };

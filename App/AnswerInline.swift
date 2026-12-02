@@ -10,24 +10,39 @@ struct AnswerTextRenderer: TextRenderer {
 
     func draw(layout: Text.Layout, in context: inout GraphicsContext) {
         for line in layout {
-            for run in line where run[InlineCodeSpan.self] != nil {
-                let box = run.typographicBounds.rect.insetBy(dx: 0, dy: -1)
-                let shape = RoundedRectangle(cornerRadius: 5, style: .continuous).path(in: box)
+            var box: CGRect?
+            func drawBox(_ rect: CGRect) {
+                let shape = RoundedRectangle(cornerRadius: 5, style: .continuous).path(in: rect.insetBy(dx: 0, dy: -1))
                 context.fill(shape, with: .color(ChatColors.codeWell))
                 context.stroke(shape, with: .color(ChatColors.codeWellBorder), lineWidth: 0.5)
             }
+            for run in line {
+                if run[InlineCodeSpan.self] != nil {
+                    let rect = run.typographicBounds.rect
+                    box = box?.union(rect) ?? rect
+                } else if let rect = box { drawBox(rect); box = nil }
+            }
+            if let box { drawBox(box) }
         }
         guard fade > 0 else {
             for line in layout { context.draw(line) }
             return
         }
-        var slices: [Text.Layout.RunSlice] = []
-        for line in layout { for run in line { for slice in run { slices.append(slice) } } }
-        let total = slices.count
-        for (index, slice) in slices.enumerated() {
-            var copy = context
-            copy.opacity = min(1, Double(total - index) / max(1, fade))
-            copy.draw(slice)
+        var remaining = layout.reduce(0) { $0 + $1.reduce(0) { $0 + $1.count } }
+        for line in layout {
+            for run in line {
+                if Double(remaining - run.count) >= fade {
+                    context.draw(run)
+                    remaining -= run.count
+                } else {
+                    for slice in run {
+                        var copy = context
+                        copy.opacity = min(1, Double(remaining) / fade)
+                        copy.draw(slice)
+                        remaining -= 1
+                    }
+                }
+            }
         }
     }
 }
@@ -46,7 +61,19 @@ enum AnswerInline {
 
     /// The inline Markdown of a reply. A link written as code is still a link: models often put
     /// the page to open in backticks.
-    static func parse(_ markdown: String) -> AttributedString? {
+    private final class Parsed: NSObject {
+        let value: AttributedString
+        init(_ value: AttributedString) { self.value = value }
+    }
+    private static let cache: NSCache<NSString, Parsed> = {
+        let cache = NSCache<NSString, Parsed>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 2 * 1024 * 1024
+        return cache
+    }()
+
+    static func parse(_ markdown: String, cache shouldCache: Bool = true) -> AttributedString? {
+        if let hit = cache.object(forKey: markdown as NSString) { return hit.value }
         guard var parsed = try? AttributedString(markdown: markdown, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else {
             return nil
         }
@@ -56,6 +83,9 @@ enum AnswerInline {
         }
         // Underlined, so a link reads as something to tap and not only as coloured words.
         for run in parsed.runs where run.link != nil { parsed[run.range].underlineStyle = .single }
+        if shouldCache {
+            cache.setObject(Parsed(parsed), forKey: markdown as NSString, cost: markdown.utf8.count)
+        }
         return parsed
     }
 
@@ -66,11 +96,8 @@ enum AnswerInline {
         for run in parsed.runs {
             var piece = AttributedString(parsed[run.range])
             if run.inlinePresentationIntent?.contains(.code) == true {
-                // Narrow no-break spaces either side give the block its margins and keep them on
-                // the code's line (a thin space would wrap away and leave an empty block behind).
-                piece = AttributedString("\u{202F}") + piece + AttributedString("\u{202F}")
-                piece.inlinePresentationIntent = nil
-                let code = Text(piece).font(codeFont).foregroundColor(ChatColors.ink)
+                piece.inlinePresentationIntent?.remove(.code)
+                let code = Text(piece).font(codeFont)
                 if #available(iOS 18.0, *) {
                     result = Text("\(result)\(code.customAttribute(InlineCodeSpan()))")
                 } else {

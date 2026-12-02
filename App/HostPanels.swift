@@ -1,20 +1,18 @@
 import SwiftUI
 
 enum HostPanel: String, Identifiable, CaseIterable {
-    case details = "对话详情", deliverables = "产出的文件", sessions = "设备上的对话", search = "搜索对话", models = "切换模型", files = "文件", workspaces = "文件夹", plugins = "插件清单", actions = "工具记录", tasks = "自动化任务", goal = "计划与目标", terminal = "终端", export = "导出对话", subagents = "子任务", config = "运行参数", bundles = "插件", skills = "技能", bots = "AI 团队", permission = "权限", jobs = "后台命令"
+    case details = "对话详情", deliverables = "产出的文件", search = "搜索对话", models = "切换模型", files = "文件", workspaces = "文件夹", plugins = "插件清单", tasks = "自动化任务", goal = "计划与目标", terminal = "终端", export = "导出对话", subagents = "子任务", config = "运行参数", bundles = "插件", skills = "技能", bots = "AI 团队", permission = "权限", jobs = "后台命令", apps = "应用", mcp = "MCP"
     var symbol: String {
         switch self {
         case .details: "info.circle"
         case .permission: "lock.shield"
         case .jobs: "gearshape.2"
         case .deliverables: "doc.on.doc"
-        case .sessions: "bubble.left.and.bubble.right"
         case .search: "magnifyingglass"
         case .models: "cpu"
         case .files: "doc.text.magnifyingglass"
         case .workspaces: "folder"
         case .plugins: "list.bullet.indent"
-        case .actions: "list.bullet.rectangle"
         case .tasks: "calendar.badge.clock"
         case .goal: "scope"
         case .terminal: "terminal"
@@ -24,6 +22,8 @@ enum HostPanel: String, Identifiable, CaseIterable {
         case .bundles: "puzzlepiece.extension"
         case .skills: "book"
         case .bots: "antenna.radiowaves.left.and.right"
+        case .apps: "square.grid.2x2"
+        case .mcp: "server.rack"
         }
     }
     var id: Self { self }
@@ -73,6 +73,8 @@ struct HostPanelView: View {
     var editingDefaults = false
     /// 由外壳推入：已经在根导航栈里，用系统的返回。
     var pushed = false
+    /// Back to the chat itself, past every page above it; without it the panel only closes.
+    var showChat: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var rows: [HostRow] = []
     @State private var note: String?
@@ -108,7 +110,7 @@ struct HostPanelView: View {
     /// 对话详情 and the entries that open it on one of its tabs.
     private var detailsTab: SessionTab? {
         switch panel {
-        case .details, .actions: .trajectory
+        case .details: .trajectory
         case .goal: .progress
         case .subagents: .subagents
         default: nil
@@ -122,7 +124,7 @@ struct HostPanelView: View {
 
     private var searchPrompt: String {
         switch panel {
-        case .sessions, .search: String(localized: "搜索对话")
+        case .search: String(localized: "搜索对话")
         case .skills: String(localized: "搜索技能")
         case .models: String(localized: "搜索模型")
         default: String(localized: "搜索插件")
@@ -135,11 +137,15 @@ struct HostPanelView: View {
 
     private var page: some View {
         content
-        .safeAreaInset(edge: .top, spacing: 0) {
+        .sheet(isPresented: Binding(get: { chat.interactions.first != nil }, set: { _ in })) {
             if let event = chat.interactions.first {
-                HostInteractionView(event: event, chat: chat).id(event["eventId"] as? String)
+                ScrollView { HostInteractionView(event: event, chat: chat).id(event["eventId"] as? String).padding() }
+                    .scrollDismissesKeyboard(.interactively)
+                    .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+                    .interactiveDismissDisabled()
             }
-        }.navigationTitle(heading)
+        }
+        .navigationTitle(heading)
         .task { await load() }
         .toolbar {
             if editingDefaults {
@@ -161,6 +167,7 @@ struct HostPanelView: View {
         }
     }
 
+
     @ViewBuilder private var content: some View {
         if let tab = detailsTab {
             SessionDetailsView(chat: chat, host: host, initial: tab) { dismiss() }
@@ -171,9 +178,12 @@ struct HostPanelView: View {
             case .config: HostSettings(host: host)
             case .bundles: HostPluginsScreen(host: host)
             case .tasks: HostTasks(host: host) { id in dismiss(); Task { await chat.openSession(id) } }
+            case .apps:
+                EmptyView()
             case .terminal: TerminalPanel(host: host)
             case .permission: HostPermissionView(host: host)
             case .jobs: HostJobsView(host: host)
+            case .mcp: McpServersPage(host: host)
             case .workspaces: HostWorkspacesView(host: host, chat: chat)
             case .files: WorkspaceBrowserPage(chat: chat, host: host)
             case .export: SessionExportView(chat: chat, host: host)
@@ -233,9 +243,6 @@ struct HostPanelView: View {
         List {
             if let note { Text(note).foregroundStyle(.red) }
             if loading { ProgressView() }
-            if panel == .sessions {
-                Button("新对话") { dismiss(); Task { await chat.openSession(nil) } }
-            }
             if panel == .models {
                 if editingDefaults {
                     if draftDefault?.remember != nil {
@@ -323,7 +330,7 @@ struct HostPanelView: View {
         }.disabled(loading || panel == .plugins || (panel == .models && !canEditModel))
         .accessibilityAddTraits(panel == .models && row.id == activeModelID ? .isSelected : [])
         .swipeActions {
-            if panel == .sessions || panel == .search { Button("重命名") { title = row.name; editingID = row.id } }
+            if panel == .search { Button("重命名") { title = row.name; editingID = row.id } }
         }
     }
 
@@ -401,7 +408,7 @@ struct HostPanelView: View {
 
     private func select(_ row: HostRow) {
         switch panel {
-        case .sessions, .search: dismiss(); Task { await chat.openSession(row.id) }
+        case .search: dismiss(); Task { await chat.openSession(row.id) }
         case .models: selectModel(row, effort: nil)
         default: break
         }
@@ -430,7 +437,7 @@ struct HostPanelView: View {
                 self.defaults = try await defaults.save(draftDefault, on: host)
                 if chat.connection === host { dismiss() }
             }
-            catch { self.defaults = nil; note = error.localizedDescription }
+            catch { note = error.localizedDescription }
         }
     }
 
@@ -486,7 +493,7 @@ struct HostPanelView: View {
         rows = []
         do {
             switch panel {
-            case .sessions, .search:
+            case .search:
                 let data = try await host.sessionList()
                 rows = (data["items"] as? [Object] ?? []).compactMap { item in
                     guard let id = item["sessionId"] as? String, item["origin"] as? String != "subagent" else { return nil }
@@ -535,6 +542,8 @@ struct HostPanelView: View {
 struct HostPluginBundle: Identifiable {
     enum Group { case installed, official, onDemand, hidden }
     let raw: Object
+    /// The bundle is listed by the engine on this iPhone, where some official bundles cannot run.
+    var onPhone = false
     var id: String { name }
     var name: String { raw["name"] as? String ?? "" }
     var official: Bool { raw["official"] as? Bool == true }
@@ -557,6 +566,8 @@ struct HostPluginBundle: Identifiable {
     var switchable: Bool { readOnlyReason == nil && (installed || optional) }
     var group: Group {
         if official && PluginPolicy.hiddenOfficial.contains(name) { return .hidden }
+        // Left out only while off: one switched on earlier keeps its switch, so it can be turned off.
+        if official, !enabled, PluginPolicy.uselessHere.contains(name) || onPhone && PluginPolicy.phoneUnsupported.contains(name) { return .hidden }
         if installed { return official ? .official : .installed }
         if optional { return .official }
         if isOnDemand { return .onDemand }
@@ -576,7 +587,7 @@ struct HostPluginBundle: Identifiable {
 }
 
 /// One market entry from dshfind's format-1 index.
-struct HostMarketPlugin: Identifiable {
+struct HostMarketPlugin: Identifiable, Hashable {
     let name: String
     let title: String
     let summary: String?
@@ -591,6 +602,21 @@ struct HostMarketPlugin: Identifiable {
     let repository: String?
     let haystack: String
     var id: String { name }
+
+    /// `owner/repo` of its plugin market page, lowercased.
+    var pageKey: String? {
+        guard case .page(let owner, let repo)? = homepage.flatMap(URL.init(string:)).flatMap(PluginShareCode.web) else { return nil }
+        return (owner + "/" + repo).lowercased()
+    }
+
+    /// `github.com/owner/repo` of its repository, lowercased.
+    var repositoryKey: String? {
+        guard var text = repository?.lowercased() else { return nil }
+        for prefix in ["git+", "https://", "http://", "www."] where text.hasPrefix(prefix) { text = String(text.dropFirst(prefix.count)) }
+        if text.hasSuffix("/") { text.removeLast() }
+        if text.hasSuffix(".git") { text.removeLast(4) }
+        return text
+    }
 }
 
 /// The market catalog: categories and every plugin.
@@ -613,9 +639,22 @@ struct HostMarketCatalog {
         return parse(root, rows)
     }
 
+    /// The version npm tags `latest`, or nil when npm does not answer in time.
+    static func npmLatest(_ name: String) async -> String? {
+        guard let url = URL(string: "https://registry.npmjs.org/" + name.replacingOccurrences(of: "/", with: "%2F") + "/latest") else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 8)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let version = (try? JSONSerialization.jsonObject(with: data) as? Object)?["version"] as? String,
+              version.range(of: #"^\d+\.\d+\.\d+$"#, options: .regularExpression) != nil else { return nil }
+        return version
+    }
+
     private static let webCategories: Set<String> = ["ui", "skin", "skins", "theme", "themes", "client", "clients", "web", "webui", "web-ui"]
 
-    static func parse(_ root: Object, _ rows: [Object]) -> Self {
+    /// `newer`: npm versions (by package name) to offer instead of the index's when they are newer.
+    static func parse(_ root: Object, _ rows: [Object], newer: [String: String] = [:]) -> Self {
         let declared = ((root["metadata"] as? Object)?["categories"] as? Object) ?? [:]
         var categories: [(id: String, title: String)] = []
         for (id, value) in declared {
@@ -629,7 +668,9 @@ struct HostMarketCatalog {
                 guard let version = entry["version"] as? String, let source = entry["source"] as? Object else { return nil }
                 return (version, source)
             }.sorted { $0.0.compare($1.0, options: .numeric) == .orderedDescending }
-            guard let (version, source) = versions.first else { continue }
+            guard var (version, source) = versions.first else { continue }
+            if let latest = newer[name], source["type"] as? String == "npm",
+               latest.compare(version, options: .numeric) == .orderedDescending { version = latest }
             let spec: String
             switch source["type"] as? String {
             case "npm": spec = name + "@" + version
@@ -638,6 +679,7 @@ struct HostMarketCatalog {
                 spec = "git+" + (url.hasSuffix(".git") ? url : url + ".git") + "#" + commit + ((source["path"] as? String).map { "&path:/" + $0 } ?? "")
             default: continue
             }
+            if PluginPolicy.notOffered.contains(name) { continue }
             let meta = row["metadata"] as? Object ?? [:]
             let category = meta["category"] as? String
             let labels = meta["labels"] as? [String] ?? []
@@ -672,6 +714,11 @@ final class HostPluginStore: ObservableObject {
     @Published var failures: [String: String] = [:]
     /// The raw code and diagnostic behind a failure, shown folded under 详情.
     @Published var details: [String: String] = [:]
+    /// Why an install spec cannot go on this host, read from its package.json; "" when it can.
+    @Published private(set) var refusals: [String: String] = [:]
+    private var checking: Set<String> = []
+    private var staging: [String: Task<PluginPackage.Staged, Error>] = [:]
+    private var cancelledInstalls: Set<String> = []
     private var installs: [String: String] = [:]
     private static var activeChanges: [ObjectIdentifier: Set<String>] = [:]
 
@@ -701,7 +748,8 @@ final class HostPluginStore: ObservableObject {
     func refresh() async {
         do {
             let value = try await host.rpcValue("pluginManager/listBundles", args: [:])
-            bundles = (value as? [Object] ?? []).map(HostPluginBundle.init)
+            let phone = stagesOnlinePackages
+            bundles = (value as? [Object] ?? []).map { HostPluginBundle(raw: $0, onPhone: phone) }
             listError = nil
         } catch {
             if bundles == nil { listError = HostError.explain(error) } else { notice = String(localized: "刷新失败：") + error.localizedDescription }
@@ -719,6 +767,25 @@ final class HostPluginStore: ObservableObject {
     }
 
     func bundle(named name: String) -> HostPluginBundle? { bundles?.first { $0.name == name } }
+
+    /// Why `spec` cannot be installed, from its package.json; nil when it can or could not be read
+    /// (the install checks again). Remembered per spec.
+    func refusal(spec: String, registry: String? = nil) async -> String? {
+        if let known = refusals[spec] { return known.isEmpty ? nil : known }
+        guard let manifest = try? await PluginPolicy.manifest(spec: spec, registry: registry) else { return nil }
+        let refusal = PluginPolicy.refusal(manifest)
+        refusals[spec] = refusal ?? ""
+        return refusal
+    }
+
+    /// Starts reading a market row's package.json; the list drops the row if the app would refuse it.
+    func check(_ plugin: HostMarketPlugin) {
+        guard refusals[plugin.spec] == nil, checking.insert(plugin.spec).inserted else { return }
+        Task {
+            _ = await refusal(spec: plugin.spec, registry: plugin.registry)
+            checking.remove(plugin.spec)
+        }
+    }
 
     /// The plugin manager's refusal in words a person can act on. The code and the
     /// diagnostic are `detail`'s, never part of this sentence.
@@ -741,6 +808,12 @@ final class HostPluginStore: ObservableObject {
         let parts = [error["code"] as? String, error["diagnostic"] as? String]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         return parts.isEmpty ? nil : parts.joined(separator: "\n")
+    }
+
+    /// A market plugin that cannot run in this device's own engine; shown as 需要电脑 instead of 安装.
+    /// One already installed keeps its status, so it can still be updated or removed.
+    func needsComputer(_ plugin: HostMarketPlugin) -> Bool {
+        stagesOnlinePackages && !PluginPolicy.worksOnDevice.contains(plugin.name) && status(of: plugin) == nil
     }
 
     /// `installed`, `update` or nil (not installed).
@@ -785,11 +858,14 @@ final class HostPluginStore: ObservableObject {
 
     /// `replacing` removes the installed version first (the person agreed to that); the new
     /// version is downloaded and checked before the old one goes.
-    func install(name: String, title: String, spec: String, registry: String?, replacing: Bool = false) async {
+    func install(name: String, title: String, spec: String, registry: String?, replacing: Bool = false, expectedIntegrity: String? = nil) async {
         guard beginChange(name) else { return }
         failures[name] = nil; details[name] = nil
         defer { endChange(name) }
+        cancelledInstalls.remove(name)
+        defer { staging[name] = nil; cancelledInstalls.remove(name) }
         if let refusal = await PluginPolicy.refusal(spec: spec, registry: registry) { failures[name] = refusal; return }
+        guard !cancelledInstalls.contains(name) else { failures[name] = String(localized: "已取消安装"); return }
         #if os(macOS)
         if let version = registryVersion(name: name, spec: spec) {
             await updateRegistry(name: name, title: title, version: version, registry: registry)
@@ -802,8 +878,13 @@ final class HostPluginStore: ObservableObject {
         // 本机引擎起不了 pnpm：App 下载并暂存，引擎按已构建目录导入。
         var staged: URL?
         if stagesOnlinePackages, !spec.hasPrefix("/") {
-            do { staged = try await PluginDownload.stage(spec: spec, registry: registry).folder }
+            let download = Task { [spec, registry, expectedIntegrity] in
+                try await PluginDownload.stage(spec: spec, registry: registry, expectedIntegrity: expectedIntegrity)
+            }
+            staging[name] = download
+            do { staged = try await download.value.folder }
             catch {
+                if cancelledInstalls.contains(name) { failures[name] = String(localized: "已取消安装"); return }
                 failures[name] = error.localizedDescription
                 details[name] = (error as? PluginDownload.Failure)?.code
                 return
@@ -811,6 +892,7 @@ final class HostPluginStore: ObservableObject {
             spec = staged!.path; registry = nil
         }
         defer { if let staged { try? FileManager.default.removeItem(at: staged) } }
+        guard !cancelledInstalls.contains(name) else { failures[name] = String(localized: "已取消安装"); return }
         let localPath = spec.hasPrefix("/")
         var enabled = true
         #if os(macOS)
@@ -875,6 +957,7 @@ final class HostPluginStore: ObservableObject {
             #endif
         }
         #if os(iOS)
+        // The sentence's translations carry the space their language puts between sentences.
         if replace, failures[name] != nil { failures[name] = (failures[name] ?? "") + String(localized: "旧版本已卸载，可以重新安装。") }
         #endif
         await refreshAfterChange()
@@ -925,12 +1008,12 @@ final class HostPluginStore: ObservableObject {
     private func reportRestoration(_ result: Object?, name: String) {
         if let result, result["error"] == nil, ["applied", "restart-required"].contains(result["application"] as? String ?? "") {
             failures[name] = (failures[name] ?? String(localized: "已取消安装")) + " " + String(localized: "旧版本已恢复。")
-        } else { failures[name] = (failures[name] ?? String(localized: "已取消安装")) + " " + String(localized: "旧版本已卸载，可以重新安装。") }
+        } else { failures[name] = (failures[name] ?? String(localized: "已取消安装")) + String(localized: "旧版本已卸载，可以重新安装。") }
     }
     #endif
 
     func cancel(_ name: String) async {
-        guard let request = installs[name] else { return }
+        guard let request = installs[name] else { cancelledInstalls.insert(name); staging[name]?.cancel(); return }
         _ = try? await host.rpc("pluginManager/cancelInstall", args: ["requestId": request])
     }
 
@@ -992,28 +1075,35 @@ private struct PluginBadge: View {
     }
 }
 
-/// 插件: 已安装 (third-party bundles, then 官方, toggle only) and 插件市场; 导入 in the toolbar
-/// holds the three ways to bring a plugin in from outside the market.
+/// 插件: 已安装 (third-party bundles, then 官方, toggle only) and 插件市场; + in the toolbar
+/// adds one from a link, a file or a QR code.
 struct HostPluginsScreen: View {
     let host: Harness
     private enum Tab: String { case installed = "已安装", market = "插件市场" }
     @StateObject private var store: HostPluginStore
     /// Set right before the page is shown to land on 插件市场 (设置 › 手机操控 › 去插件市场).
     static var startOnMarket = false
+    /// With it: what the market's search field starts with, to have one plugin in front.
+    static var startQuery = ""
     @State private var tab: Tab
-    @State private var query = ""
+    @State private var query: String
+    @FocusState private var searchFocused: Bool
     @State private var category: String?
     @State private var opened: String?
-    @State private var importingShare = false
-    @State private var importingArchive = false
-    @State private var importingFolder = false
+    @State private var marketDetail: HostMarketPlugin?
+    @State private var adding = false
+    /// Starts the phone-control setup in the chat, from 手机操控's page once it is installed here.
+    private let startPhoneSetup: (() -> Void)?
 
-    init(host: Harness, initialBundle: String? = nil) {
+    init(host: Harness, initialBundle: String? = nil, startPhoneSetup: (() -> Void)? = nil) {
         self.host = host
+        self.startPhoneSetup = startPhoneSetup
         _store = StateObject(wrappedValue: HostPluginStore(host: host))
         _tab = State(initialValue: Self.startOnMarket ? .market : .installed)
+        _query = State(initialValue: Self.startOnMarket ? Self.startQuery : "")
         _opened = State(initialValue: initialBundle)
         Self.startOnMarket = false
+        Self.startQuery = ""
     }
 
     var body: some View {
@@ -1022,32 +1112,34 @@ struct HostPluginsScreen: View {
             HStack(spacing: 14) {
                 tabs
                 Spacer(minLength: 8)
-                importMenu
+                addButton
             }.padding(.horizontal, 16).padding(.vertical, 8)
             #endif
             rows
         }
         .background(ChatColors.canvas.ignoresSafeArea())
         .toolbar {
-            ToolbarItem(placement: .screenLeading) {
+            ToolbarItem(placement: .primaryAction) {
                 Button { Task { await reload() } } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("刷新")
             }
             #if os(iOS)
-            ToolbarItem(placement: .topBarTrailing) { importMenu }
+            ToolbarItem(placement: .topBarTrailing) { addButton }
             #endif
         }
-        .sheet(isPresented: $importingShare) {
-            PluginShareInputSheet(host: host, store: store) { name in importingShare = false; opened = name }
+        .sheet(isPresented: $adding) {
+            PluginAddSheet(host: host, store: store) { name in adding = false; opened = name }
         }
-        .sheet(isPresented: $importingArchive) {
-            PluginArchiveImportSheet(host: host, store: store) { name in importingArchive = false; opened = name }
-        }
-        .modifier(LocalPluginImport(store: store, picking: $importingFolder))
         .refreshable { await reload() }
         .task { await store.refresh() }
-        .task(id: tab) { if tab == .market, store.market == nil { await store.loadMarket() } }
+        .task(id: tab) {
+            guard tab == .market else { return }
+            if store.market == nil { await store.loadMarket() }
+            // The top of the list is read up front, so it opens without rows that then disappear.
+            for plugin in store.market?.plugins.filter({ !$0.webOnly }).prefix(40) ?? [] where store.status(of: plugin) == nil { store.check(plugin) }
+        }
         .navigationTitle("插件")
-        .navigationDestination(item: $opened) { HostPluginBundleDetail(store: store, name: $0) }
+        .navigationDestination(item: $opened) { HostPluginBundleDetail(store: store, name: $0, startPhoneSetup: startPhoneSetup) }
+        .navigationDestination(item: $marketDetail) { HostMarketPluginDetail(store: store, plugin: $0, startPhoneSetup: startPhoneSetup) }
     }
 
     private var rows: some View {
@@ -1062,6 +1154,7 @@ struct HostPluginsScreen: View {
             case .market: marketRows
             }
         }.groupedList().scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
     }
 
     private var tabs: some View {
@@ -1071,17 +1164,8 @@ struct HostPluginsScreen: View {
         }.pickerStyle(.segmented).accessibilityIdentifier("pluginsTabs")
     }
 
-    private var importMenu: some View {
-        Menu {
-            Button { importingShare = true } label: { Label("分享链接或分享码", systemImage: "square.and.arrow.down") }
-                .accessibilityIdentifier("pluginImportShare")
-            Button { importingArchive = true } label: { Label("离线插件包", systemImage: "shippingbox") }
-                .accessibilityIdentifier("pluginImportArchive")
-            if host.usesEmbeddedEngine {
-                Button { importingFolder = true } label: { Label("电脑上的插件文件夹", systemImage: "folder") }
-                    .accessibilityIdentifier("pluginImportFolder")
-            }
-        } label: { Text("导入") }.accessibilityIdentifier("pluginImportMenu")
+    private var addButton: some View {
+        Button { adding = true } label: { Label("添加插件", systemImage: "plus") }.accessibilityIdentifier("pluginAdd")
     }
 
     private func reload() async {
@@ -1123,7 +1207,7 @@ struct HostPluginsScreen: View {
         #else
         let line = busy ? String(localized: "安装中") : !error.isEmpty ? error : [bundle.version, bundle.summary].compactMap { $0 }.joined(separator: " · ")
         #endif
-        return NavigationLink { HostPluginBundleDetail(store: store, name: bundle.name) } label: {
+        return NavigationLink { HostPluginBundleDetail(store: store, name: bundle.name, startPhoneSetup: startPhoneSetup) } label: {
             HStack(spacing: 12) {
                 PluginAvatar(title: bundle.title)
                 VStack(alignment: .leading, spacing: 3) {
@@ -1155,6 +1239,8 @@ struct HostPluginsScreen: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(ChatColors.muted)
                 TextField("搜索插件", text: $query).noAutomaticCapitalization().autocorrectionDisabled()
+                    .focused($searchFocused).submitLabel(.search)
+                    .onSubmit { searchFocused = false }
                 if !query.isEmpty {
                     Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(ChatColors.muted) }
                         .buttonStyle(.plain).accessibilityLabel("清除")
@@ -1166,7 +1252,8 @@ struct HostPluginsScreen: View {
             let matching = market.plugins.filter { plugin in
                 (category == nil || plugin.category == category) && (terms.isEmpty || terms.allSatisfy { plugin.haystack.contains($0) })
             }
-            let shown = matching.filter { !$0.webOnly }
+            // A plugin whose package.json the app refuses (an interface plugin) leaves the list once read.
+            let shown = matching.filter { !$0.webOnly && (store.status(of: $0) != nil || store.refusals[$0.spec]?.isEmpty != false) }
             let trimmed = query.trimmingCharacters(in: .whitespaces)
             Section {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -1199,7 +1286,7 @@ struct HostPluginsScreen: View {
     private func chip(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title).font(.subheadline).padding(.horizontal, 12).padding(.vertical, 6)
-                .foregroundStyle(selected ? Color.white : ChatColors.ink)
+                .foregroundStyle(selected ? ChatColors.onAccent : ChatColors.ink)
                 .background(selected ? Color.accentColor : ChatColors.chip, in: Capsule())
                 .overlay(Capsule().strokeBorder(ChatColors.line, lineWidth: selected ? 0 : 0.6))
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
@@ -1213,9 +1300,17 @@ struct HostPluginsScreen: View {
         #else
         let line = failed.map { $0 + String(localized: " · 点开查看") } ?? [plugin.author, plugin.summary].compactMap { $0 }.joined(separator: " · ")
         #endif
-        let label = store.working.contains(plugin.name) ? String(localized: "安装中") : status == "installed" ? String(localized: "已安装") : status == "update" ? String(localized: "更新") : String(localized: "安装")
-        let tint: Color = status == "installed" ? ChatColors.muted : .accentColor
-        return NavigationLink { HostMarketPluginDetail(store: store, plugin: plugin) } label: {
+        let computer = store.needsComputer(plugin)
+        let label = store.working.contains(plugin.name) ? String(localized: "安装中") : computer ? String(localized: "需要电脑") : status == "installed" ? String(localized: "已安装") : status == "update" ? String(localized: "更新") : String(localized: "安装")
+        let tint: Color = status == "installed" || computer ? ChatColors.muted : .accentColor
+        return Button {
+            // iOS remembers the first responder when pushing the detail and restores it on Back.
+            searchFocused = false
+            #if os(iOS)
+            SidePanels.dismissKeyboard()
+            #endif
+            marketDetail = plugin
+        } label: {
             HStack(spacing: 12) {
                 PluginAvatar(title: plugin.title)
                 VStack(alignment: .leading, spacing: 3) {
@@ -1228,8 +1323,10 @@ struct HostPluginsScreen: View {
                 Spacer(minLength: 6)
                 Text(label).font(.caption.weight(.semibold)).foregroundStyle(tint)
                     .padding(.horizontal, 12).padding(.vertical, 5).background(tint.opacity(0.13), in: Capsule())
-            }
-        }
+                Image(systemName: "chevron.forward").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain).onAppear { if status == nil { store.check(plugin) } }
     }
 }
 
@@ -1237,6 +1334,7 @@ struct HostPluginsScreen: View {
 struct HostPluginBundleDetail: View {
     @ObservedObject var store: HostPluginStore
     let name: String
+    var startPhoneSetup: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var removing = false
 
@@ -1272,12 +1370,9 @@ struct HostPluginBundleDetail: View {
                 Section {
                     if let version = bundle.version { LabeledContent("版本", value: version) }
                     if let update {
-                        NavigationLink { HostMarketPluginDetail(store: store, plugin: update) } label: { LabeledContent("有更新", value: update.version) }
+                        NavigationLink { HostMarketPluginDetail(store: store, plugin: update, startPhoneSetup: startPhoneSetup) } label: { LabeledContent("有更新", value: update.version) }
                     }
                 }.listRowBackground(ChatColors.chip)
-                if let home = store.host.localEngineHome, bundle.installed, bundle.availability == "profile" {
-                    Section { LocalPluginShare(name: name, home: home) }.listRowBackground(ChatColors.chip)
-                }
                 if bundle.isOnDemand, let spec = bundle.installSpec {
                     Section {
                         Button(busy ? "安装中…" : "安装") {
@@ -1304,6 +1399,8 @@ struct HostPluginBundleDetail: View {
             }
         }.scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
         .navigationTitle("插件详情").inlineNavigationTitle()
+        .toolbar { ToolbarItem(placement: .primaryAction) { shareButton } }
+        .task { if store.market == nil { await store.loadMarket() } }
         .confirmationDialog("卸载「\(store.bundle(named: name)?.title ?? name)」？", isPresented: $removing, titleVisibility: .visible) {
             Button("卸载", role: .destructive) {
                 guard let bundle = store.bundle(named: name) else { return }
@@ -1314,12 +1411,35 @@ struct HostPluginBundleDetail: View {
             }
         } message: { Text("插件会从这台设备上移除，它保存的数据和设置不会删除。") }
     }
+
+    /// A market plugin goes as its market page; one only this device has goes as a package file.
+    /// Official bundles come with every install, so they have nothing to share.
+    @ViewBuilder private var shareButton: some View {
+        if let bundle = store.bundle(named: name), !bundle.official {
+            if let listed = store.market?.plugins.first(where: { $0.name == name }) {
+                PluginShareButton(plugin: listed)
+            } else if let home = store.host.localEngineHome, bundle.installed, bundle.availability == "profile" {
+                LocalPluginShare(name: name, home: home)
+            }
+        }
+    }
+}
+
+/// Shares a market plugin's page link, which the recipient pastes into 添加插件.
+struct PluginShareButton: View {
+    let plugin: HostMarketPlugin
+    var body: some View {
+        ShareLink(item: PluginShareCode.shareURL(plugin), subject: Text(verbatim: plugin.title), message: Text(verbatim: plugin.title)) {
+            Label("分享", systemImage: "square.and.arrow.up")
+        }.accessibilityIdentifier("pluginShare")
+    }
 }
 
 /// 插件详情 of a market entry: what it is, where it comes from, 安装 / 更新到 x.
 struct HostMarketPluginDetail: View {
     @ObservedObject var store: HostPluginStore
     let plugin: HostMarketPlugin
+    var startPhoneSetup: (() -> Void)? = nil
     /// nil while checking; "" when it may be installed.
     @State private var refusal: String?
     @State private var confirmingReplace = false
@@ -1358,6 +1478,8 @@ struct HostMarketPluginDetail: View {
                     }
                 } else if status == "installed" {
                     Text("已安装").foregroundStyle(ChatColors.muted).frame(maxWidth: .infinity)
+                } else if store.needsComputer(plugin) {
+                    Text("需要电脑").foregroundStyle(ChatColors.muted).frame(maxWidth: .infinity)
                 } else if refusal == nil {
                     ProgressView().frame(maxWidth: .infinity)
                 } else if refusal?.isEmpty == false {
@@ -1384,6 +1506,8 @@ struct HostMarketPluginDetail: View {
             }
             Button("取消", role: .cancel) {}
         } message: { Text("会先卸载旧版本，再安装新版本。插件保存的数据和设置会保留。") }
+        .toolbar { ToolbarItem(placement: .primaryAction) { PluginShareButton(plugin: plugin) } }
         .task { refusal = await PluginPolicy.refusal(spec: plugin.spec, registry: plugin.registry) ?? "" }
     }
 }
+

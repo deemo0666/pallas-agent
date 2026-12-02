@@ -51,16 +51,20 @@ private struct TaskStepView: View {
     let state: PallasTaskAttributes.ContentState
 
     var body: some View {
-        if let asking = state.asking {
+        if let asking = state.asking, let token = state.token {
             VStack(alignment: .leading, spacing: 8) {
                 Text(verbatim: asking).font(.body.weight(.medium)).lineLimit(2)
                 HStack(spacing: 10) {
-                    Button(intent: DenyStepIntent()) {
+                    Button(intent: DenyStepIntent(token: token)) {
                         Text("不允许").frame(maxWidth: .infinity)
                     }
                     .tint(.gray)
-                    Button(intent: AllowStepIntent()) {
-                        Text("允许").frame(maxWidth: .infinity)
+                    Group {
+                        if state.owner == true {
+                            Button(intent: AllowOwnerStepIntent(token: token)) { Text("允许").frame(maxWidth: .infinity) }
+                        } else {
+                            Button(intent: AllowStepIntent(token: token)) { Text("允许").frame(maxWidth: .infinity) }
+                        }
                     }
                     .tint(.blue)
                 }
@@ -68,7 +72,19 @@ private struct TaskStepView: View {
             }
         } else {
             VStack(alignment: .leading, spacing: 6) {
-                Text(verbatim: state.step).font(.body).lineLimit(1)
+                HStack(spacing: 8) {
+                    Text(verbatim: state.step).font(.body).lineLimit(1)
+                    Spacer(minLength: 4)
+                    #if !APP_STORE
+                    Button(intent: StopPhoneActivityIntent()) {
+                        Label("停止", systemImage: "stop.circle.fill")
+                            .labelStyle(.iconOnly)
+                            .font(.title3)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.red)
+                    #endif
+                }
                 ProgressView(value: state.progress).tint(.blue)
             }
         }

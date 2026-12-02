@@ -12,17 +12,33 @@ jobs:
     runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
       - name: Use the newest Xcode
         run: |
           xcode=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
           sudo xcode-select -s "$xcode"
           xcodebuild -version
+      - name: Check localizations
+        run: python3 Tools/Localization/strings.py check
+      - name: Test the exported search tools
+        run: |
+          rustup target add aarch64-apple-ios
+          python3 Embedded/build.py
+          node Tests/search.mjs
       - name: Generate the project
         run: |
           brew install xcodegen
           xcodegen generate
-      - name: Build for the iOS Simulator
-        run: >
-          xcodebuild -project PallasCore.xcodeproj -scheme PallasCore
-          -destination 'generic/platform=iOS Simulator' ARCHS=arm64 ONLY_ACTIVE_ARCH=YES
-          CODE_SIGNING_ALLOWED=NO -quiet build
+      - name: Run CoreRegression on an iPhone simulator
+        run: |
+          device=$(xcrun simctl list devices available -j | jq -er '
+            first(.devices | to_entries[] | select(.key | contains(".iOS-")) | .value[]
+              | select(.deviceTypeIdentifier | contains(".iPhone-")) | .udid)')
+          xcodebuild test -project PallasCore.xcodeproj -scheme PallasCore \
+            -destination "platform=iOS Simulator,id=$device" -parallel-testing-enabled NO \
+            -only-testing:CoreRegression ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO

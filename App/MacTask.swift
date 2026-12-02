@@ -62,6 +62,8 @@ final class MacTask: ObservableObject {
         let callId: String?
         /// The calling conversation's approval policy: "never" under full access.
         let approval: String?
+        /// The calling conversation's permission (Embedded/engine/permission.cjs).
+        var permission: String? = nil
     }
 
     /// One file to send along: an image the person attached (`path`, in the engine's attachment
@@ -114,18 +116,18 @@ final class MacTask: ObservableObject {
     static func pick(_ wanted: String?, from hosts: [HostProfile]) throws -> HostProfile {
         func label(_ host: HostProfile) -> String { host.name.isEmpty ? host.address : host.name }
         guard !hosts.isEmpty else {
-            throw HostError(String(localized: "还没有连接过电脑，先在「我的电脑」里连接一次。"), code: "mac_no_host")
+            throw HostError(String(localized: "还没有连接过电脑，先在「我的设备」里连接一次。"), code: "mac_no_host")
         }
         let names = hosts.map(label).joined(separator: String(localized: "、"))
         if let wanted = wanted?.trimmingCharacters(in: .whitespacesAndNewlines), !wanted.isEmpty {
             let matches = hosts.filter { label($0).caseInsensitiveCompare(wanted) == .orderedSame || $0.address.caseInsensitiveCompare(wanted) == .orderedSame }
             guard matches.count == 1 else {
-                throw HostError(String(localized: "没找到这个名字的电脑。连接过的电脑：") + names, code: "mac_host_unknown")
+                throw HostError(String(localized: "没找到这个名字的电脑。连接过的电脑：") + names, code: "mac_host_unknown", subject: names)
             }
             return matches[0]
         }
         guard hosts.count == 1 else {
-            throw HostError(String(localized: "连接过多台电脑，请说明用哪一台：") + names, code: "mac_host_ambiguous")
+            throw HostError(String(localized: "连接过多台电脑，请说明用哪一台：") + names, code: "mac_host_ambiguous", subject: names)
         }
         return hosts[0]
     }
@@ -146,17 +148,18 @@ final class MacTask: ObservableObject {
         live[key] = Live(task: task, sessionID: request.sessionId, callID: request.callId, host: name)
         defer { update(key) { $0.stage = .finished } }
         guard !profile.fingerprint.isEmpty else {
-            throw HostError(String(localized: "这台电脑还没有核对过身份，先在「我的电脑」里连接一次。"), code: "mac_host_untrusted")
+            throw HostError(String(localized: "这台电脑还没有核对过身份，先在「我的设备」里连接一次。"), code: "mac_host_untrusted")
         }
 
         let filesToSend = request.files ?? []
         guard filesToSend.count <= 12 else {
-            throw HostError(String(localized: "一次最多发送 12 个文件。"), code: "mac_invalid_arguments")
+            throw HostError(String(localized: "一次最多发送 12 个文件。"), code: "mac_too_many_files")
         }
         let outgoing = try filesToSend.map(roots.resolve)
 
-        // Full access in this conversation, or 自动允许: no question for the task nor for the computer's approvals.
-        let automatic = UserDefaults.standard.bool(forKey: Self.autoAllowKey) || request.approval == "never"
+        // A task for a computer reaches another machine: it asks unless the conversation's permission lets it
+        // through (PermissionCenter), and then the computer's own approvals go through too.
+        let automatic = PermissionCenter.decide(.outward, ConversationPermission(request.permission, approval: request.approval)) == .allow
         if !automatic {
             update(key) { $0.stage = .asking }
             // One short sentence in the dialog and the notification; the whole instruction is under the step's row.
@@ -168,7 +171,12 @@ final class MacTask: ObservableObject {
             switch answer {
             case .allowed: break
             case .denied: throw HostError(String(localized: "没有得到允许，电脑上什么都没做。"), code: "mac_denied")
-            case .timedOut: throw HostError(String(localized: "等了太久没有回答，电脑上什么都没做。"), code: "mac_confirm_timeout")
+            case .timedOut:
+                #if os(iOS)
+                throw HostError(String(localized: "等你确认"), code: "approval_pending")
+                #else
+                throw HostError(String(localized: "等了太久没有回答，电脑上什么都没做。"), code: "mac_confirm_timeout")
+                #endif
             #if os(iOS)
             case .unavailable: throw HostError(String(localized: "Pallas Agent 不在前台，通知也没打开，没法问你。"), code: "mac_confirm_unavailable")
             #endif
@@ -215,7 +223,7 @@ final class MacTask: ObservableObject {
             do { receipts.append(try await Self.upload(file, to: host)) }
             catch {
                 try Task.checkCancellation()
-                throw HostError(String(localized: "文件没能传到电脑：") + file.name, code: "mac_upload_failed", detail: error.localizedDescription)
+                throw HostError(String(localized: "文件没能传到电脑：") + file.name, code: "mac_upload_failed", detail: error.localizedDescription, subject: file.name)
             }
         }
         try Task.checkCancellation()
@@ -359,7 +367,7 @@ final class MacTask: ObservableObject {
             let path = url.resolvingSymlinksInPath().standardizedFileURL
             let prefix = base.hasSuffix("/") ? base : base + "/"
             guard path.path.hasPrefix(prefix), (try? path.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
-                throw HostError(String(localized: "找不到要发送的文件：") + shown, code: "mac_file_missing")
+                throw HostError(String(localized: "找不到要发送的文件：") + shown, code: "mac_file_missing", subject: shown)
             }
             return path
         }
@@ -371,7 +379,7 @@ final class MacTask: ObservableObject {
                 return Resolved(url: url, name: ["", ".", ".."].contains(name) ? url.lastPathComponent : name)
             }
             guard let given = file.workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines), !given.isEmpty else {
-                throw HostError(String(localized: "要发送的文件没有路径。"), code: "mac_invalid_arguments")
+                throw HostError(String(localized: "要发送的文件没有路径。"), code: "mac_file_no_path")
             }
             let absolute: URL
             if let alias, given.hasPrefix(alias + "/") {
@@ -381,7 +389,7 @@ final class MacTask: ObservableObject {
                     $0.hasSuffix("/") ? $0 : $0 + "/"
                 }
                 guard prefixes.contains(where: { given.hasPrefix($0) }) else {
-                    throw HostError(String(localized: "只能发送 Pallas Agent 文件夹里的文件：") + given, code: "mac_file_outside")
+                    throw HostError(String(localized: "只能发送 Pallas Agent 文件夹里的文件：") + given, code: "mac_file_outside", subject: given)
                 }
                 absolute = URL(fileURLWithPath: given)
             } else {

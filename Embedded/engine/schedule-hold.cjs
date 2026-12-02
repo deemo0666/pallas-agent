@@ -18,6 +18,7 @@
 // A wrong guess costs time, not the run: a task let through that then reaches for the phone waits
 // inside that step (`beforePhone`) until the app is in front, and goes on from there.
 const fs = require('node:fs');
+const { onRuntime } = require('./schedule-runtime.cjs');
 const wrapped = Symbol('dsh.ios.scheduleHold');
 const kept = 3, most = 500;
 
@@ -71,6 +72,9 @@ exports.create = function (initial) {
     target[wrapped] = true;
     target.deliverDue = async function (group, batch) {
       const waiting = group.filter(task => held(task.record.id)).map(task => task.record.id);
+      for (const task of group) if (waiting.includes(task.record.id)) {
+        initial.heldTask?.(task.record.id, task.target?.sessionId, task.record.title);
+      }
       if (!waiting.length) return deliver.call(this, group, batch);
       const going = group.filter(task => !waiting.includes(task.record.id));
       return going.length ? [...waiting, ...await deliver.call(this, going, batch)] : waiting;
@@ -79,20 +83,7 @@ exports.create = function (initial) {
 
   return {
     held, screenFree, usedScreen,
-    /**
-     * The `schedule` service; its runtime may be set later, at the end of its own start. Keeps any
-     * accessor already on it (task-notes.cjs wraps the same runtime).
-     */
-    attach(service) {
-      const prior = Object.getOwnPropertyDescriptor(service, 'runtime');
-      let current = service.runtime;
-      Object.defineProperty(service, 'runtime', {
-        configurable: true, enumerable: true,
-        get: () => prior?.get ? prior.get.call(service) : current,
-        set: value => { if (prior?.set) prior.set.call(service, value); else current = value; wrap(value); },
-      });
-      wrap(service.runtime);
-    },
+    attach(service) { onRuntime(service, wrap); },
     /** A change of either fact; leaving the hold runs what became due meanwhile. */
     set(change) {
       const before = away();
@@ -134,6 +125,7 @@ exports.create = function (initial) {
         waiters.add(done);
         signal?.addEventListener('abort', stop, { once: true });
       });
+      initial.continued?.(run);
     },
   };
 };

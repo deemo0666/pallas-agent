@@ -16,9 +16,11 @@ struct PallasTaskAttributes: ActivityAttributes {
         /// The key step waiting for the person's answer, and the `PhoneConfirmation` token that answers it.
         var asking: String?
         var token: String?
+        /// Allowing the step needs the device owner (付款和发送要刷脸): its 允许 asks for Face ID or the passcode.
+        var owner: Bool?
 
-        init(step: String, progress: Double, asking: String? = nil, token: String? = nil) {
-            (self.step, self.progress, self.asking, self.token) = (step, progress, asking, token)
+        init(step: String, progress: Double, asking: String? = nil, token: String? = nil, owner: Bool? = nil) {
+            (self.step, self.progress, self.asking, self.token, self.owner) = (step, progress, asking, token, owner)
         }
     }
 

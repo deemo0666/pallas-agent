@@ -12,6 +12,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const P = require('./prompts/task-notes.cjs');
+const S = require('./prompts/scheduled-tasks.cjs');
+const { onRuntime } = require('./schedule-runtime.cjs');
 
 const LIMIT = { notes: 8, length: 300 };
 const wrapped = Symbol('dsh.ios.taskNotes');
@@ -80,7 +82,7 @@ exports.create = function (options) {
       if (kept.length) notes[id] = kept;
     }
     if (!Object.keys(notes).length) return text;
-    return `${text}\n\n[TASK NOTES]\nHow to run these tasks, kept from the person's corrections of earlier runs. Follow them.\ntask_notes_json: ${JSON.stringify(notes)}`;
+    return `${text}\n\n${P.frame(JSON.stringify(notes))}`;
   }
 
   function wrap(target) {
@@ -102,33 +104,32 @@ exports.create = function (options) {
   }
   function header(id, notes) {
     const name = title(id);
-    return `Notes of task ${JSON.stringify(id)}${name ? ` (${JSON.stringify(name)})` : ''} [${notes.length}/${LIMIT.notes}]:\n`
-      + (notes.length ? notes.map((note, i) => `${i + 1}. ${note}`).join('\n') : '(none)');
+    return P.header(id, name, notes.length, LIMIT.notes, notes.map((note, i) => `${i + 1}. ${note}`).join('\n'));
   }
   /** The task a call is about: the one named, or the one whose run is in this conversation. */
   function target(args, sessionID) {
     const named = typeof args?.schedule_id === 'string' ? args.schedule_id.trim() : '';
     if (named) {
       const live = tasks();
-      if (live?.length && !live.some(task => task?.record?.id === named)) throw new Error(`no scheduled task has schedule_id ${JSON.stringify(named)}`);
+      if (live?.length && !live.some(task => task?.record?.id === named)) throw new Error(P.errors.unknownTask(named));
       return named;
     }
     const ids = lastRun.get(sessionID) ?? [];
     if (ids.length === 1) return ids[0];
-    if (ids.length > 1) throw new Error(`this conversation ran several tasks (${ids.join(', ')}); pass schedule_id`);
-    throw new Error('no task run in this conversation is known; pass schedule_id, from the [SCHEDULE REMINDER] message or the schedule tools');
+    if (ids.length > 1) throw new Error(P.errors.severalTasks(ids));
+    throw new Error(P.errors.noTask);
   }
   function locate(notes, needle) {
     const hits = notes.map((note, i) => note.includes(needle) ? i : -1).filter(i => i >= 0);
-    if (!hits.length) throw new Error(`no note contains ${JSON.stringify(needle)}`);
-    if (hits.length > 1) throw new Error(`${JSON.stringify(needle)} is in ${hits.length} notes; quote a longer piece found in only one`);
+    if (!hits.length) throw new Error(P.errors.notFound(needle));
+    if (hits.length > 1) throw new Error(P.errors.ambiguous(needle, hits.length));
     return hits[0];
   }
 
   /** One tool call; returns the text the model reads, throws for a refused call. */
   function apply(args, sessionID) {
     const action = args?.action;
-    if (!['add', 'patch', 'remove', 'list'].includes(action)) throw new Error('action must be add, patch, remove or list');
+    if (!['add', 'patch', 'remove', 'list'].includes(action)) throw new Error(P.errors.action);
     const id = target(args, sessionID);
     const all = load();
     const notes = notesFor(all, id);
@@ -136,42 +137,32 @@ exports.create = function (options) {
     const content = typeof args.content === 'string' ? args.content.trim().replace(/\s*\n\s*/g, ' ') : '';
     const needle = typeof args.old_text === 'string' ? args.old_text.trim() : '';
     if (action !== 'remove') {
-      if (!content) throw new Error('content is required');
-      if (length(content) > LIMIT.length) throw new Error(`a note is at most ${LIMIT.length} characters; this one is ${length(content)}. Shorten it. Nothing was written.`);
+      if (!content) throw new Error(P.errors.content);
+      if (length(content) > LIMIT.length) throw new Error(P.errors.tooLong(LIMIT.length, length(content)));
       const why = options.refusal?.(content);
-      if (why) throw new Error(`refused: content ${why}`);
+      if (why) throw new Error(P.errors.refused(why));
     }
     let next;
     if (action === 'add') {
-      if (notes.includes(content)) return `Already noted; nothing written.\n${header(id, notes)}`;
-      if (notes.length >= LIMIT.notes) throw new Error(`this task already has ${LIMIT.notes} notes. Patch one to cover this too, or remove one that no longer holds, then retry. Nothing was written.`);
+      if (notes.includes(content)) return `${P.results.already}\n${header(id, notes)}`;
+      if (notes.length >= LIMIT.notes) throw new Error(P.errors.full(LIMIT.notes));
       next = [...notes, content];
     } else {
-      if (!needle) throw new Error('old_text is required: a short piece of the note to change');
+      if (!needle) throw new Error(P.errors.oldText);
       const index = locate(notes, needle);
       if (action === 'remove') next = notes.toSpliced(index, 1);
       else {
-        if (notes.some((note, i) => i !== index && note === content)) throw new Error('another note already says exactly this; remove this one instead');
+        if (notes.some((note, i) => i !== index && note === content)) throw new Error(P.errors.duplicate);
         next = notes.toSpliced(index, 1, content);
       }
     }
     all[id] = next;
     save(all);
-    const verb = { add: 'Noted', patch: 'Updated', remove: 'Removed' }[action];
-    return `${verb}. The task's next run reads these notes.\n${header(id, next)}`;
+    return `${P.results.done(action)}\n${header(id, next)}`;
   }
 
-  /** The runtime may be set later; retain accessors installed by schedule-hold.cjs. */
   function attach(service) {
-    if (!service) return;
-    const prior = Object.getOwnPropertyDescriptor(service, 'runtime');
-    let current = service.runtime;
-    Object.defineProperty(service, 'runtime', {
-      configurable: true, enumerable: true,
-      get: () => prior?.get ? prior.get.call(service) : current,
-      set: value => { if (prior?.set) prior.set.call(service, value); else current = value; wrap(value); },
-    });
-    wrap(service.runtime);
+    onRuntime(service, wrap);
   }
 
   function observedIDs(event) {
@@ -191,6 +182,19 @@ exports.create = function (options) {
       name: 'pallas:task_notes',
       order: ctx.systemPrompt.getSectionOrder('TOOL_READ'),
       text: ({scope}) => ctx.tools.get('task_notes', scope) ? P.system : '',
+      interpolate: false,
+    });
+    // What to tell the person about a long task when it is set up (DueTasks.swift runNow: iOS lets a
+    // run from Shortcuts work about half a minute, and a run left open goes on when the app is opened).
+    ctx.systemPrompt.section({
+      name: 'pallas:scheduled_tasks',
+      order: ctx.systemPrompt.getSectionOrder('TOOL_READ'),
+      text: ({scope}) => {
+        if (!ctx.tools.get('schedule_create', scope) && !ctx.tools.get('schedule_edit', scope)) return '';
+        const parts = [S.system];
+        if (ctx.tools.get('mac_task', scope)) parts.push(S.computer);
+        return parts.join('\n');
+      },
       interpolate: false,
     });
     ctx.tools.register(defineTool({

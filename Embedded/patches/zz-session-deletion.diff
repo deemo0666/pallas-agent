@@ -1,7 +1,7 @@
 # Permanent session deletion: fenced JSONL lifecycle, derived-state cleanup, and workspace/deleteSession.
 --- a/node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js
 +++ b/node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js
-@@ -562,6 +562,8 @@
+@@ -571,6 +571,8 @@
  		if (status !== previousStatus) this.dispatch.emit("agent/status", { status });
  	}
  	send(message, target, wakeup) {
@@ -10,8 +10,8 @@
  		const wakingAfterAbort = wakeup && this.phase.kind !== "idle" && this.phase.abort.signal.aborted;
  		const resolvedTarget = wakingAfterAbort ? "next-turn" : target;
  		this.inbox.splice(resolvedTarget, Infinity, 0, [message]);
-@@ -584,6 +586,8 @@
- 		if (this.phase.kind !== "idle") this.phase.abort.abort(cause);
+@@ -596,6 +598,8 @@
+ 		}
  	}
  	runMaintenance(job) {
 +		if (this.dshLocalDeleting) throw new Error("session is being deleted");
@@ -19,17 +19,17 @@
  		if (this.phase.kind !== "idle") throw new Error(`agent "${this.id}" already has active work`);
  		const done = Promise.withResolvers();
  		const maintenance = {
-@@ -616,6 +620,8 @@
- 	*   the inbox insertion so a reentrant cancel cannot reclassify it.
+@@ -629,6 +633,8 @@
  	*/
  	wakeDriver(wakeAfterAbort = false) {
+ 		if (this.lifetimeSignal.aborted) return;
 +		if (this.dshLocalDeleting) throw new Error("session is being deleted");
 +		this.loopCtx.get("sessionPersistence")?.dshLocalDeletion?.assertAdmit(this.id);
  		if (this.phase.kind !== "idle") {
  			if (abortedCancelCause(this.phase.abort.signal)?.kind !== "disposed" && (this.phase.kind === "maintenance" || wakeAfterAbort)) this.phase.wakeRequested = true;
  			return;
-@@ -1452,6 +1458,18 @@
- 	* @param options - acquired Session/write handle, loop options, start source, parent Agent, setup, and cancellation.
+@@ -1465,6 +1471,18 @@
+ 	* @param options - acquired Session/write handle, loop options, start source, setup, and cancellation.
  	* @returns the initialized Agent and its shared disposer.
  	*/
 +	dshLocalDeletionVersion = 1;
@@ -45,18 +45,19 @@
 +		await agent.dshLocalDispose();
 +	}
  	async initializeAgent(ownerCtx, options) {
- 		const { session, agentOptions, source, stored, setup, signal: callerSignal, parentAgent } = options;
+ 		const { session, agentOptions, source, stored, setup, signal: callerSignal } = options;
  		const id = session.id;
-@@ -1518,6 +1536,8 @@
+@@ -1535,6 +1553,9 @@
  		};
  		const untrack = this.ownership.track(dispose);
  		try {
-+			ownerCtx.get("sessionPersistence")?.dshLocalDeletion?.assertAdmit(id);
-+			if (parentAgent !== void 0) ownerCtx.get("sessionPersistence")?.dshLocalDeletion?.assertAdmit(parentAgent.id);
++			const deletion = ownerCtx.get("sessionPersistence")?.dshLocalDeletion;
++			deletion?.assertAdmit(id);
++			deletion?.assertParent(session.header);
  			assertAgentOptions(agentOptions);
  			ownerCtx.fiber.assertActive();
  			/* v8 ignore next -- unreachable backstop for factory ownership */
-@@ -1561,6 +1581,7 @@
+@@ -1578,6 +1599,7 @@
  			/* v8 ignore next -- a synchronous effect exhausts the generator before returning */
  			if (machine === void 0) throw new Error(`agent "${id}" lifecycle did not construct its driver`);
  			const agent = machine;

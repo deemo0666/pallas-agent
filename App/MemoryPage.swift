@@ -25,7 +25,7 @@ struct MemoryFiles {
         case user, memory
         var id: String { rawValue }
         var file: String { self == .user ? "USER.md" : "MEMORY.md" }
-        var limit: Int { self == .user ? 1375 : 2200 }
+        var limit: Int { self == .user ? 4000 : 8000 }
         var title: String { self == .user ? String(localized: "关于你") : String(localized: "笔记") }
     }
 
@@ -97,6 +97,9 @@ struct MemoryFiles {
         try write(Data(content.utf8), name: target.file)
     }
 
+    var ownerRules: String { (try? String(contentsOf: directory.appending(path: "RULES.md"), encoding: .utf8)) ?? "" }
+    func saveOwnerRules(_ rules: String) throws { try write(Data(rules.prefix(4000).utf8), name: "RULES.md") }
+
     private func write(_ data: Data, name: String) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let url = directory.appending(path: name)
@@ -140,24 +143,31 @@ struct MemoryPage: View {
     @State private var settings: MemoryFiles.Settings
     @State private var entries: [MemoryFiles.Target: [MemoryFiles.Entry]] = [:]
     @State private var editing: MemoryEdit?
+    @State private var removing: MemoryEdit?
     @State private var dreamState = MemoryDream.State()
+    @State private var editingRules = false
+    @State private var rules = ""
     @State private var confirmRestore = false
     @State private var editIssue: String?
     @ObservedObject private var dream: MemoryDream
     private var files: MemoryFiles { dream.files }
+    /// Opened for one of the two files (Pallas's home page: 关于你, 笔记): only its entries, under its name.
+    private let only: MemoryFiles.Target?
 
-    init(dream: MemoryDream) {
+    init(dream: MemoryDream, only: MemoryFiles.Target? = nil) {
         self.dream = dream
+        self.only = only
         _settings = State(initialValue: dream.files.settings())
     }
 
     #if os(iOS)
-    init() { self.init(dream: .shared) }
+    init(only: MemoryFiles.Target? = nil) { self.init(dream: .shared, only: only) }
     #endif
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
+                if only == nil {
                 SettingsCard {
                     SettingsToggleRow(symbol: "brain", title: String(localized: "记忆"),
                                       isOn: Binding(get: { settings.enabled }, set: { changeSetting(\.enabled, to: $0) }))
@@ -175,6 +185,9 @@ struct MemoryPage: View {
                                 if dream.running { ProgressView() }
                             }.padding(.horizontal, 16)
                         }.buttonStyle(SettingsRowStyle()).disabled(dream.running).accessibilityIdentifier("memoryDreamNow")
+                        if dream.running {
+                            Button("取消") { dream.abort() }.frame(minHeight: 44)
+                        }
                         if dreamState.hasBackup {
                             SettingsDivider()
                             Button { confirmRestore = true } label: {
@@ -188,15 +201,39 @@ struct MemoryPage: View {
                             .accessibilityIdentifier("memoryDreamIssue")
                     }
                 }
-                ForEach(MemoryFiles.Target.allCases) { target in
+                SettingsCard {
+                    Button { rules = files.ownerRules; editingRules = true } label: {
+                        SettingsRowLabel(symbol: "list.bullet.clipboard", title: String(localized: "我的规矩")).padding(.horizontal, 16)
+                    }
+                }
+                }
+                ForEach(only.map { [$0] } ?? MemoryFiles.Target.allCases) { target in
                     section(target)
                 }
             }.padding(16)
         }
-        .settingsPage(String(localized: "记忆"))
+        .sheet(isPresented: $editingRules) {
+            NavigationStack {
+                TextEditor(text: $rules).padding().navigationTitle("我的规矩")
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("取消") { editingRules = false } }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("保存") {
+                                do { try files.saveOwnerRules(rules); editingRules = false }
+                                catch { editIssue = error.localizedDescription; editingRules = false }
+                            }.disabled(rules.count > 4000)
+                        }
+                    }
+            }
+        }
+        .settingsPage(only?.title ?? String(localized: "记忆"))
         #if os(iOS)
         .navigationBarTitleDisplayMode(.large)
         #endif
+        .confirmationDialog("删除记忆？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible, presenting: removing) { edit in
+            Button("删除", role: .destructive) { if let entry = edit.entry { remove(edit.target, entry) } }
+            Button("取消", role: .cancel) {}
+        } message: { edit in Text(verbatim: String((edit.entry?.text ?? "").prefix(160))) }
         .onAppear(perform: reload)
         .onChange(of: scenePhase) { _, phase in if phase == .active { reload() } }
         .onChange(of: dream.running) { _, running in if !running { reload() } }
@@ -244,7 +281,7 @@ struct MemoryPage: View {
                         .padding(.horizontal, 16).padding(.vertical, 8).contentShape(Rectangle())
                 }.buttonStyle(SettingsRowStyle())
                     .contextMenu {
-                        Button(role: .destructive) { remove(target, entry) } label: { Label("删除", systemImage: "trash") }
+                        Button(role: .destructive) { removing = MemoryEdit(target: target, entry: entry) } label: { Label("删除", systemImage: "trash") }
                     }
                     .accessibilityIdentifier("memoryEntry-\(target.rawValue)-\(entry.index)")
                 SettingsDivider(inset: 16)
@@ -293,6 +330,8 @@ struct MemoryEdit: Identifiable {
 private struct MemoryEntryEditor: View {
     let files: MemoryFiles
     let edit: MemoryEdit
+    @State private var deleting = false
+    @State private var discard = false
     @Environment(\.dismiss) private var dismiss
     @State private var draft = ""
     @State private var issue: String?
@@ -303,12 +342,12 @@ private struct MemoryEntryEditor: View {
                 TextEditor(text: $draft).frame(minHeight: 120).accessibilityIdentifier("memoryDraft")
                 if let issue { Text(issue).foregroundStyle(.red) }
                 if edit.entry != nil {
-                    Button("删除", role: .destructive) { save("") }.accessibilityIdentifier("memoryDelete")
+                    Button("删除", role: .destructive) { deleting = true }.accessibilityIdentifier("memoryDelete")
                 }
             }
             .navigationTitle(edit.target.title).inlineNavigationTitle()
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { if dirty { discard = true } else { dismiss() } } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save(draft) }
                         .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -320,8 +359,18 @@ private struct MemoryEntryEditor: View {
         #if os(iOS)
         .presentationDetents([.medium, .large])
         #endif
+        .formKeyboard()
+        .interactiveDismissDisabled(dirty)
+        .confirmationDialog("删除记忆？", isPresented: $deleting, titleVisibility: .visible) {
+            Button("删除", role: .destructive) { save("") }
+        }
+        .confirmationDialog("放弃更改？", isPresented: $discard, titleVisibility: .visible) {
+            Button("放弃更改", role: .destructive) { dismiss() }
+        }
         .onAppear { draft = edit.entry?.text ?? "" }
     }
+
+    private var dirty: Bool { draft != (edit.entry?.text ?? "") }
 
     private func save(_ text: String) {
         do {
@@ -526,15 +575,13 @@ final class MemoryDream: ObservableObject {
         }
         Task {
             _ = await request("auto")
-            UIApplication.shared.endBackgroundTask(leaving)
-            leaving = .invalid
+            if leaving != .invalid { UIApplication.shared.endBackgroundTask(leaving); leaving = .invalid }
         }
     }
 
     /// iOS is taking the time back: the engine stops its model call, and this side stops waiting.
     func abort() {
-        guard pending != nil else { return }
-        cancelRequest(reason: "expired")
+        if pending != nil { cancelRequest(reason: "expired") }
         if leaving != .invalid { UIApplication.shared.endBackgroundTask(leaving); leaving = .invalid }
     }
 

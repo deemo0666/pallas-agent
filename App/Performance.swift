@@ -124,7 +124,7 @@ final class PerformanceSettings {
     /// What the panel animations ask the display for.
     var panelFrameRange: CAFrameRateRange {
         // 系统 asks for the usual 60 Hz: a link that declares nothing got only 13–25 frames a
-        // second for the drawer on wode16.
+        // second for the drawer on an iPhone 16.
         if refresh == .system || lightweight { return CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60) }
         return CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
     }
@@ -167,7 +167,8 @@ final class RefreshRateHold {
     func apply(hold: Bool) {
         if hold, link == nil {
             let link = CADisplayLink(target: target, selector: #selector(Target.step(_:)))
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120)
+            // Allow ProMotion to ramp down to 24 Hz at idle while staying at 120 Hz during motion.
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 120, preferred: 120)
             link.add(to: .main, forMode: .common)
             self.link = link
         } else if !hold {

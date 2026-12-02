@@ -5,6 +5,15 @@ struct ToolFileChange: Codable {
     let before: String?
     let after: String
 
+    private enum CodingKeys: String, CodingKey { case path, before, after }
+    private final class Counts {
+        let lock = NSLock()
+        var value: (added: Int, removed: Int)?
+        var computedPatch = false
+        var patch: [(prefix: String, text: String)]?
+    }
+    private let counts = Counts()
+
     init?(_ item: Object) {
         guard let path = item["path"] as? String, let after = item["newText"] as? String,
               item["oldText"] is NSNull || item["oldText"] is String else { return nil }
@@ -26,6 +35,16 @@ struct ToolFileChange: Codable {
 
     // Harness supplies individual contextual hunks. For larger inputs display both originals directly.
     var patch: [(prefix: String, text: String)]? {
+        counts.lock.withLock {
+            if !counts.computedPatch {
+                counts.patch = makePatch()
+                counts.computedPatch = true
+            }
+            return counts.patch
+        }
+    }
+
+    private func makePatch() -> [(prefix: String, text: String)]? {
         guard (before?.utf8.count ?? 0) + after.utf8.count <= 96 * 1024 else { return nil }
         let old = lines(before ?? ""), new = lines(after)
         guard old.count + new.count <= 1000 else { return nil }
@@ -48,8 +67,33 @@ struct ToolFileChange: Codable {
 
     /// Lines added and removed; without a computable patch, every old line is removed and every new one added.
     var stats: (added: Int, removed: Int) {
-        if let patch { return (patch.filter { $0.prefix == "+" }.count, patch.filter { $0.prefix == "−" }.count) }
-        return (lines(after).count, lines(before ?? "").count)
+        if let cached = counts.lock.withLock({ counts.value }) { return cached }
+        let value: (added: Int, removed: Int)
+        if let patch {
+            value = (patch.filter { $0.prefix == "+" }.count, patch.filter { $0.prefix == "−" }.count)
+        } else {
+            func count(_ text: String) -> Int {
+                text.utf8.reduce(0) { $0 + ($1 == 10 ? 1 : 0) } + (text.isEmpty || text.hasSuffix("\n") ? 0 : 1)
+            }
+            value = (count(after), count(before ?? ""))
+        }
+        counts.lock.withLock { counts.value = value }
+        return value
+    }
+
+    /// Read just the visible page when a large file is shown as two originals.
+    func firstLines(_ limit: Int) -> [(prefix: String, text: String)] {
+        if let patch { return Array(patch.prefix(limit)) }
+        var page: [(String, String)] = []
+        for (prefix, source) in [("−", before ?? ""), ("+", after)] {
+            var rest = source[...]
+            while !rest.isEmpty && page.count < limit {
+                let end = rest.firstIndex(of: "\n") ?? rest.endIndex
+                page.append((prefix, String(rest[..<end])))
+                rest = end == rest.endIndex ? rest[end...] : rest[rest.index(after: end)...]
+            }
+        }
+        return page
     }
 
     /// Diff lines for display: the patch, or every old line removed and every new one added.
@@ -66,6 +110,15 @@ struct ChatStep: Identifiable, Codable {
     var state: String
     var files: [ToolFileChange]?
     var images: [HostImage]?
+
+    private enum CodingKeys: String, CodingKey { case id, name, arguments, result, state, files, images }
+    private final class FileInputs {
+        let lock = NSLock()
+        let argsLock = NSLock()
+        var arguments: (raw: String, parsed: Object?)?
+        var last: (name: String, arguments: String, changes: [ToolFileChange])?
+    }
+    private let fileInputs = FileInputs()
     var sharedResult: String {
         let changes = (files ?? []).map { file in
             let body: String
@@ -77,11 +130,17 @@ struct ChatStep: Identifiable, Codable {
     }
 
     var summary: String? {
-        guard let args = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? Object else { return nil }
+        guard let args else { return nil }
         if let path = args["file_path"] as? String { return (path as NSString).lastPathComponent }
-        return (args["description"] ?? args["command"] ?? args["query"]) as? String
+        return (args["description"] ?? args["command"] ?? args["query"] ?? args["url"]) as? String
     }
 
+    /// The address a browser_open step asked for, whatever came of it.
+    var openedPageArgument: URL? {
+        guard name == "browser_open", let fields = try? JSONDecoder().decode([String: String].self, from: Data(arguments.utf8)),
+              let raw = fields["url"], let url = URL(string: raw), BrowserRoute.accepts(url) else { return nil }
+        return url
+    }
     var openedPage: URL? {
         guard name == "browser_open", state == "ok",
               let fields = try? JSONDecoder().decode([String: String].self, from: Data(arguments.utf8)),
@@ -168,6 +227,7 @@ extension ChatStep {
         case "apple_calendar": "calendar"
         case "apple_contacts": "person.crop.circle"
         case "compose_message": "message"
+        case "apple_photos": "photo.badge.plus"
         case "session_search": "magnifyingglass"
         case "plugin_manager": "puzzlepiece.extension"
         case "mac_task": "desktopcomputer"
@@ -177,7 +237,14 @@ extension ChatStep {
         }
     }
 
-    var args: Object? { try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? Object }
+    var args: Object? {
+        fileInputs.argsLock.withLock {
+            if let cached = fileInputs.arguments, cached.raw == arguments { return cached.parsed }
+            let parsed = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? Object
+            fileInputs.arguments = (arguments, parsed)
+            return parsed
+        }
+    }
 
     func arg(_ key: String) -> String? { args?[key] as? String }
 
@@ -319,6 +386,7 @@ extension ChatStep {
             }
         case "apple_contacts": return String(localized: "查找联系人")
         case "compose_message": return arg("kind") == "email" ? String(localized: "写邮件") : String(localized: "写短信")
+        case "apple_photos": return String(localized: "存到照片")
         case "session_search": return String(localized: "搜索历史对话")
         case "plugin_manager":
             switch arg("action") {
@@ -352,6 +420,26 @@ extension ChatStep {
     var path: String? { arg("file_path") ?? arg("path") }
     var command: String? { isTerminal ? arg("command") : nil }
     /// What the model said this command is for.
+    /// What the step does, for a glance (the line under Pallas's portrait): words a person reads, never a raw command,
+    /// pattern or long path. A command says what it is for, or only 「运行命令」; a file step names the file; a page names
+    /// its site. The full detail stays in the step's own row.
+    func plainLine(in workspace: String) -> String {
+        func join(_ parts: String?...) -> String { parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ") }
+        let file = path.map { ($0 as NSString).lastPathComponent }
+        switch name {
+        case "bash", "pwsh": return commandPurpose ?? verb
+        case "memory": return String(localized: "正在整理记忆")
+        case "read", "write", "edit", "read_image", "str_replace_editor",
+             "word_create", "excel_create", "ppt_create", "word_update", "excel_update", "ppt_update": return join(verb, file)
+        case "grep", "glob", "job_output", "job_kill", "working_directory": return verb
+        case "web_fetch", "browser_open":
+            let host = arg("url").flatMap { URL(string: $0)?.host() }?.replacingOccurrences(of: #"^www\."#, with: "", options: .regularExpression)
+            return join(verb, host)
+        default:
+            return summaryIsCode ? verb : join(verb, summary(in: workspace))
+        }
+    }
+
     var commandPurpose: String? {
         guard ["bash", "pwsh"].contains(name), let text = arg("description")?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
         return text
@@ -433,6 +521,9 @@ extension ChatStep {
         case "apple_calendar": return line(arg("title") ?? arg("query") ?? "")
         case "apple_contacts": return line(arg("query") ?? "")
         case "compose_message": return line((args?["to"] as? [String])?.joined(separator: ", ") ?? arg("to") ?? "")
+        case "apple_photos":
+            let paths = (args?["paths"] as? [String]) ?? arg("paths").map { [$0] } ?? []
+            return line(paths.map { ($0 as NSString).lastPathComponent }.joined(separator: ", "))
         case "session_search": return line(arg("query") ?? arg("pattern") ?? arg("keyword") ?? "")
         case "plugin_manager": return ["list_plugins", "list_bundles"].contains(arg("action") ?? "") ? "" : line(arg("target") ?? "")
         case "schedule_create", "schedule_edit", "schedule_list", "schedule_view": return line(arg("title") ?? "")
@@ -473,6 +564,15 @@ extension ChatStep {
     /// The edits this call made: the host's `meta.diffs`, else the old/new text in the arguments.
     var fileChanges: [ToolFileChange] {
         if let files, !files.isEmpty { return files }
+        return fileInputs.lock.withLock {
+            if let saved = fileInputs.last, saved.name == name, saved.arguments == arguments { return saved.changes }
+            let changes = changesFromArguments()
+            fileInputs.last = (name, arguments, changes)
+            return changes
+        }
+    }
+
+    private func changesFromArguments() -> [ToolFileChange] {
         guard let path else { return [] }
         if name == "edit", let old = arg("old_string"), let new = arg("new_string") { return [ToolFileChange(path: path, before: old, after: new)] }
         if name == "str_replace_editor", arg("command") == "str_replace", let old = arg("old_str"), let new = arg("new_str") {
@@ -493,7 +593,10 @@ extension ChatStep {
         guard state == "ok", kind == .edit else { return nil }
         let changes = fileChanges
         guard !changes.isEmpty else { return nil }
-        return changes.reduce((0, 0)) { sum, change in (sum.0 + change.stats.added, sum.1 + change.stats.removed) }
+        return changes.reduce((0, 0)) { sum, change in
+            let counts = change.stats
+            return (sum.0 + counts.added, sum.1 + counts.removed)
+        }
     }
 }
 
@@ -503,6 +606,13 @@ struct ToolEntry: Identifiable {
     let step: ChatStep
     let status: ToolStatus
     var approval: Object?
+
+    func disclosure(in selection: Binding<Set<UUID>>?) -> Binding<Bool>? {
+        guard let selection else { return nil }
+        return Binding(get: { selection.wrappedValue.contains(id) }, set: { open in
+            if open { selection.wrappedValue.insert(id) } else { selection.wrappedValue.remove(id) }
+        })
+    }
 }
 
 /// 「操作手机 6 步 · 改了 2 个文件 · 读了 4 个文件」 for three or more consecutive calls.
@@ -751,10 +861,23 @@ struct ToolRowView: View {
     var chat: Conversation?
     var approval: Object?
     var title: String?
-    @State private var expanded = false
+    var disclosure: Binding<Bool>?
+    @State private var localExpansion = false
+    private var expanded: Bool { disclosure?.wrappedValue ?? localExpansion }
+    @Environment(\.showChatBrowser) private var showBrowser
+
+    /// A browser step opens the browser: on the page it is on now (the model may have gone on since),
+    /// or on the step's own page after a relaunch.
+    private var browserPage: URL? {
+        guard step.name.hasPrefix("browser_") else { return nil }
+        return BrowserTools.shared.web.url ?? step.openedPage
+    }
 
     private func tapped() {
-        withAnimation(Motion.collapseCurve) { expanded.toggle() }
+        if let url = browserPage, let showBrowser { showBrowser(url); return }
+        withAnimation(Motion.collapseCurve) {
+            if let disclosure { disclosure.wrappedValue.toggle() } else { localExpansion.toggle() }
+        }
     }
 
     var body: some View {
@@ -809,6 +932,7 @@ struct ToolDetailWell: View {
     var workspace = ""
     var host: Harness?
     @AppStorage("chatTypeSize") private var typeSize = ChatTypeSize.standard
+    @ScaledMetric(relativeTo: .body) private var detailPoints: CGFloat = 12.5
     @Environment(\.showChatBrowser) private var showBrowser
 
     private enum Part {
@@ -833,7 +957,10 @@ struct ToolDetailWell: View {
         let text = step.result.trimmingCharacters(in: .whitespacesAndNewlines)
         switch status {
         case .failed:
-            result.append((String(localized: "出错原因"), .mono(text.isEmpty ? String(localized: "失败") : text, error: true)))
+            // A tool this app runs says what went wrong in English for the model; the person reads the
+            // sentence for its code in their own language (ToolErrors).
+            let shown = ToolErrors.personText(for: text) ?? text
+            result.append((String(localized: "出错原因"), .mono(shown.isEmpty ? String(localized: "失败") : shown, error: true)))
         case .succeeded:
             let changes = step.kind == .edit ? step.diffChanges : []
             if !changes.isEmpty {
@@ -883,13 +1010,13 @@ struct ToolDetailWell: View {
         case .mono(let text, let prompt, let error):
             ScrollView {
                 (prompt ? Text(verbatim: "$ ").foregroundStyle(ChatColors.muted) + Text(verbatim: text) : Text(verbatim: text))
-                    .font(.system(size: 12.5, design: .monospaced))
+                    .font(.system(size: detailPoints * typeSize.factor, design: .monospaced))
                     .foregroundStyle(error ? Color.red : ChatColors.ink)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }.frame(maxHeight: 280).fixedSize(horizontal: false, vertical: true)
         case .note(let text):
-            Text(text).font(.footnote).foregroundStyle(ChatColors.muted)
+            Text(text).font(.system(size: detailPoints * typeSize.factor)).foregroundStyle(ChatColors.muted)
         case .diff(let changes):
             ScrollView { DiffLinesView(changes: changes) }.frame(maxHeight: 280).fixedSize(horizontal: false, vertical: true)
         case .images:
@@ -902,16 +1029,18 @@ struct ToolDetailWell: View {
 struct DiffLinesView: View {
     let changes: [ToolFileChange]
     var wrap = true
+    @State private var limits: [Int: Int] = [:]
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(changes.indices, id: \.self) { index in
                 if changes.count > 1 {
                     Text(verbatim: String(localized: "@@ 第 \(index + 1)/\(changes.count) 处修改 @@"))
                         .font(.system(size: 11.5, design: .monospaced)).foregroundStyle(ChatColors.muted)
                         .padding(.vertical, 4).frame(maxWidth: .infinity, alignment: .leading)
                 }
-                let lines = changes[index].displayLines
-                ForEach(lines.indices, id: \.self) { i in
+                let limit = limits[index, default: 120]
+                let lines = changes[index].firstLines(limit + 1)
+                ForEach(0..<min(limit, lines.count), id: \.self) { i in
                     let line = lines[i]
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(verbatim: line.prefix == " " ? " " : line.prefix)
@@ -926,6 +1055,10 @@ struct DiffLinesView: View {
                     .frame(maxWidth: wrap ? .infinity : nil, alignment: .leading)
                     .background(line.prefix == "+" ? Color.green.opacity(0.12) : line.prefix == "−" ? Color.red.opacity(0.12) : Color.clear)
                 }
+                if lines.count > limit {
+                    Button("读取更多行") { limits[index] = limit + 120 }
+                        .frame(minHeight: 44)
+                }
             }
         }.textSelection(.enabled)
     }
@@ -938,11 +1071,12 @@ struct ToolGroupView: View {
     var workspace = ""
     var host: Harness?
     var chat: Conversation?
+    var opened: Binding<Set<UUID>>?
     @State private var expanded = false
 
     var body: some View {
         let summary = ToolSummary.label(entries)
-        let shown = entries.filter { $0.status.active || $0.approval != nil }
+        let shown = entries.filter { $0.status.active || $0.approval != nil || opened?.wrappedValue.contains($0.id) == true }
         let tail = shown.isEmpty && live ? Array(entries.suffix(1)) : shown
         VStack(alignment: .leading, spacing: 0) {
             Button {
@@ -969,7 +1103,7 @@ struct ToolGroupView: View {
                 StreamThread {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(entries) { entry in
-                            ToolRowView(step: entry.step, status: entry.status, workspace: workspace, host: host, chat: chat, approval: entry.approval)
+                            ToolRowView(step: entry.step, status: entry.status, workspace: workspace, host: host, chat: chat, approval: entry.approval, disclosure: entry.disclosure(in: opened))
                         }
                     }
                 }.transition(.reveal())
@@ -977,7 +1111,7 @@ struct ToolGroupView: View {
                 // The live batch under the summary: the rows swap with a short crossfade as calls start and end.
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(tail) { entry in
-                        ToolRowView(step: entry.step, status: entry.status, workspace: workspace, host: host, chat: chat, approval: entry.approval)
+                        ToolRowView(step: entry.step, status: entry.status, workspace: workspace, host: host, chat: chat, approval: entry.approval, disclosure: entry.disclosure(in: opened))
                             .transition(.opacity)
                     }
                 }
@@ -996,6 +1130,7 @@ struct ThinkingRow: View {
     /// When this row started thinking on screen, and how long it took; unknown for rows loaded from history.
     @State private var began: Date?
     @State private var took: TimeInterval?
+    @ScaledMetric(relativeTo: .body) private var thinkingPoints: CGFloat = 14.5
     @AppStorage("chatTypeSize") private var typeSize = ChatTypeSize.standard
 
     private var title: String {
@@ -1038,7 +1173,7 @@ struct ThinkingRow: View {
             if expanded {
                 StreamThread {
                     // The full text: the answer's type, 0.9× and in the secondary colour.
-                    ChatAnswer(text: text.trimmingCharacters(in: .whitespacesAndNewlines), font: .system(size: 14.5))
+                    ChatAnswer(text: text.trimmingCharacters(in: .whitespacesAndNewlines), font: .system(size: thinkingPoints * typeSize.factor))
                         .foregroundStyle(ChatColors.secondary).textSelection(.enabled)
                 }.padding(.top, 4).padding(.bottom, 8)
                 .transition(.reveal())
@@ -1050,7 +1185,6 @@ struct ThinkingRow: View {
             if new, began == nil { began = Date() }
             if old && !new {
                 if let began { took = Date().timeIntervalSince(began) }
-                expanded = false
             }
         }
     }
@@ -1059,6 +1193,7 @@ struct ThinkingRow: View {
 /// A finished turn's process folded into one line:「已完成 · 操作手机 6 步 · 改了 2 个文件」.
 struct TurnProcessView<Content: View>: View {
     let label: String
+    var failed = false
     @ViewBuilder let content: () -> Content
     @State private var expanded = false
 
@@ -1068,7 +1203,7 @@ struct TurnProcessView<Content: View>: View {
                 withAnimation(Motion.collapseCurve) { expanded.toggle() }
             } label: {
                 HStack(spacing: StreamRow.gap) {
-                    Image(systemName: "checkmark.circle").font(.system(size: 17)).foregroundStyle(ChatColors.tertiary)
+                    Image(systemName: failed ? "exclamationmark.circle" : "checkmark.circle").font(.system(size: 17)).foregroundStyle(failed ? Color.orange : ChatColors.tertiary)
                         .frame(width: StreamRow.lead, height: StreamRow.lead)
                     Text(label).font(StreamRow.label).foregroundStyle(ChatColors.secondary).lineLimit(1)
                     Spacer(minLength: 4)

@@ -11,14 +11,24 @@
  	* Validate the current directory and restore the original project when it disappeared.
 --- a/node_modules/@deepseek-ai/dsh-sandbox-policy/lib/index.js
 +++ b/node_modules/@deepseek-ai/dsh-sandbox-policy/lib/index.js
-@@ -66,6 +66,7 @@
- */
- /** Preserve execution-world spelling; enforcing providers resolve filesystem identity on their host. */
- function resolveWorkspaceRoot(path) {
-+	path = globalThis[Symbol.for("dsh.local.workspace")].physical(path);
- 	if (!isAbsolute(path) || path.includes("\0")) throw new Error("sandbox-policy: workspace root must be an absolute execution-world path without NUL bytes");
- 	return path;
- }
+@@ -134,7 +134,7 @@
+ 	constructor(ctx, config) {
+ 		super(ctx, "sandboxPolicy");
+ 		this.defaultMode = config.mode;
+-		const workspaceRoot = config.workspaceRoot ?? process.cwd();
++		const workspaceRoot = globalThis[Symbol.for("dsh.local.workspace")].physical(config.workspaceRoot ?? process.cwd());
+ 		if (!isExecutionWorldPath(workspaceRoot)) throw new Error("sandbox-policy: workspace root must be an absolute execution-world path without NUL bytes");
+ 		this.workspaceRoot = workspaceRoot;
+ 		this.additionalWritableRoots = resolveAdditionalWritableRoots(config.additionalWritableRoots);
+@@ -184,7 +184,7 @@
+ 	}
+ 	/** The session's recorded cwd, or the configured root, as the workspace-write boundary. */
+ 	sessionWorkspaceRoot(session) {
+-		const cwd = session?.header.cwd;
++		const cwd = globalThis[Symbol.for("dsh.local.workspace")].physical(session?.header.cwd);
+ 		if (cwd === void 0) return this.workspaceRoot;
+ 		if (!isExecutionWorldPath(cwd)) throw new SandboxInvalidRootError(cwd, "the Session working directory must be an absolute execution-world path without NUL bytes", "sandbox workspace root");
+ 		return cwd;
 --- a/node_modules/@deepseek-ai/dsh-fs-local/lib/index.js
 +++ b/node_modules/@deepseek-ai/dsh-fs-local/lib/index.js
 @@ -166,6 +166,8 @@

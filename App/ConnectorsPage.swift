@@ -15,13 +15,14 @@ struct ConnectorsPage: View {
     private var more: [ConnectorID] { ConnectorID.available.filter { !installed.contains($0) } }
 
     var body: some View {
+        let _ = revision
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 SettingsCard(title: String(localized: "在这台手机上找到")) { rows(found) }
                 if !more.isEmpty {
                     SettingsCard(title: String(localized: "更多连接器")) { rows(more) }
                 }
-            }.padding(.horizontal, 16).padding(.top, 8).id(revision)
+            }.padding(.horizontal, 16).padding(.top, 8)
         }
         .settingsPage(String(localized: "连接器"))
         .navigationBarTitleDisplayMode(.large)

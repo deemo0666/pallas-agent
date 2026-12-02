@@ -5,7 +5,13 @@ import UniformTypeIdentifiers
 import zlib
 
 extension UTType {
-    static let dshConversation = UTType(importedAs: "io.github.maao514.dshlocal.conversation", conformingTo: .json)
+    /// The `.dshlocal` file type, as Info.plist declares it (UTImportedTypeDeclarations); each build names its own.
+    static let dshConversation = UTType(importedAs: conversationIdentifier, conformingTo: .json)
+    static var conversationIdentifier: String {
+        let declared = (Bundle.main.object(forInfoDictionaryKey: "UTImportedTypeDeclarations") as? [[String: Any]])?
+            .compactMap { $0["UTTypeIdentifier"] as? String }.first { $0.hasSuffix(".conversation") }
+        return declared ?? (Bundle.main.bundleIdentifier ?? "pallas") + ".conversation"
+    }
 }
 
 struct ReplayEvent: Identifiable {

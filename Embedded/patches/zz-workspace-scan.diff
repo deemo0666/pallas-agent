@@ -1,0 +1,394 @@
+--- a/node_modules/@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js
++++ b/node_modules/@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js
+@@ -2302,7 +2302,8 @@
+ /** Loader schema for the JSONL artifact's physical encoding. */
+ const JsonlCompressionSchema = z.union([z.const("zstd"), z.const("none")]).default(DEFAULT_COMPRESSION);
+ /** Default maximum listing filesystem operations in flight per backend. */
+-const DEFAULT_LIST_CONCURRENCY = 3;
++// iOS: listing reads hundreds of small files whose latency, not their processing, held up the start.
++const DEFAULT_LIST_CONCURRENCY = 16;
+ /** Deep-freeze acyclic stored JSON; its arrays contain only indexed JSON values. */
+ function freezeStoredEvent(event) {
+ 	const pending = [event];
+@@ -3683,29 +3684,43 @@
+ 		let headers;
+ 		let changed = false;
+ 		let timer;
++		// The logs this process listed. Only their headers are kept: the app's container, and with it
++		// every log path, moves with each reinstall, and a cache that kept every path it ever saw grew
++		// to 180 MB and was read and rewritten whole at every start.
++		const used = /* @__PURE__ */ new Set();
+ 		const known = () => {
+ 			if (headers !== void 0) return headers;
+ 			try {
+-				headers = new Map(JSON.parse(dshLocalReadFileSync(file, "utf8")));
++				const text = dshLocalReadFileSync(file, "utf8");
++				// One left over from before the pruning: start over rather than parse it.
++				headers = text.length > 16e6 ? /* @__PURE__ */ new Map() : new Map(JSON.parse(text));
++				if (text.length > 16e6) changed = true;
+ 			} catch {
+ 				headers = /* @__PURE__ */ new Map();
+ 			}
+ 			return headers;
++		};
++		const save = () => {
++			timer = void 0;
++			const all = known();
++			if (!changed && all.size === used.size) return;
++			changed = false;
++			const kept = [...all].filter(([path]) => used.has(path));
++			headers = new Map(kept);
++			try {
++				dshLocalWriteFileSync(file + ".tmp", JSON.stringify(kept), { mode: 384 });
++				dshLocalRenameSync(file + ".tmp", file);
++			} catch {}
+ 		};
++		const schedule = () => {
++			if (timer !== void 0) return;
++			timer = setTimeout(save, 5e3);
++			timer.unref?.();
++		};
+ 		const remember = (path, identity, metadata) => {
+ 			known().set(path, [identity, metadata ?? null]);
+ 			changed = true;
+-			if (timer !== void 0) return;
+-			timer = setTimeout(() => {
+-				timer = void 0;
+-				if (!changed) return;
+-				changed = false;
+-				try {
+-					dshLocalWriteFileSync(file + ".tmp", JSON.stringify([...known()]), { mode: 384 });
+-					dshLocalRenameSync(file + ".tmp", file);
+-				} catch {}
+-			}, 5e3);
+-			timer.unref?.();
++			schedule();
+ 		};
+ 		const readGenerationHeader = JsonlSessionPersistence.prototype.readGenerationHeader;
+ 		JsonlSessionPersistence.prototype.readGenerationHeader = async function(selected, expectedId, signal) {
+@@ -3718,8 +3733,13 @@
+ 			} catch {
+ 				return readGenerationHeader.call(this, selected, expectedId, signal);
+ 			}
++			used.add(selected.sourcePath);
+ 			const entry = known().get(selected.sourcePath);
+-			if (entry !== void 0 && entry[0] === identity) return entry[1] === null ? void 0 : structuredClone(entry[1]);
++			if (entry !== void 0 && entry[0] === identity) {
++				// Entries of paths no longer listed are dropped at the next save.
++				if (known().size > used.size) schedule();
++				return entry[1] === null ? void 0 : structuredClone(entry[1]);
++			}
+ 			// A refusal (unsupported or corrupt log) is not remembered: it is thrown again next time.
+ 			const metadata = await readGenerationHeader.call(this, selected, expectedId, signal);
+ 			remember(selected.sourcePath, identity, metadata);
+@@ -3727,6 +3747,19 @@
+ 		};
+ 	}
+ }
++/**
++* iOS: every finished listing is offered to the workspace registry, which starts from the headers the
++* last start kept and takes the first fresh listing as its index (patches/zz-workspace-scan.diff).
++*/
++{
++	const list = JsonlSessionPersistence.prototype.list;
++	JsonlSessionPersistence.prototype.list = async function(options) {
++		const snapshots = await list.call(this, options);
++		const adopt = globalThis[Symbol.for("dsh.local.sessionListing")];
++		if (adopt !== void 0) try { adopt(snapshots.map((snapshot) => snapshot.header)); } catch {}
++		return snapshots;
++	};
++}
+ const name = "session-persistence-jsonl";
+ /** Loader schema for the backend's root, physical encoding, and listing concurrency. */
+ const Config = z.object({
+--- a/node_modules/@deepseek-ai/dsh-workspace/lib/index.js
++++ b/node_modules/@deepseek-ai/dsh-workspace/lib/index.js
+@@ -1,5 +1,6 @@
+ import { randomUUID } from "node:crypto";
+ import { mkdir, realpath, stat } from "node:fs/promises";
++import { readFileSync as dshLocalReadFileSync, renameSync as dshLocalRenameSync, writeFileSync as dshLocalWriteFileSync } from "node:fs";
+ import { Service } from "@deepseek-ai/cordis";
+ import { posix, win32 } from "node:path";
+ import { z } from "zod";
+@@ -45,6 +46,68 @@
+ * @param path - The path to canonicalize.
+ * @returns the canonical absolute path.
+ */
++/** Index one header into `maps` (the registry's own maps, or a set being built) from its resolved cwd. */
++function indexHeaderInto(maps, header, outcome) {
++	maps.headers.set(header.id, header);
++	maps.sessionPaths.delete(header.id);
++	maps.missingSessionPaths.delete(header.id);
++	if (header.cwd === void 0) {
++		maps.invalidSessionPaths.set(header.id, "header has no cwd");
++		return;
++	}
++	if (outcome.error === void 0) {
++		if (!outcome.directory) {
++			maps.invalidSessionPaths.set(header.id, `cwd '${header.cwd}' is not a directory`);
++			return;
++		}
++		maps.sessionPaths.set(header.id, outcome.path);
++		maps.invalidSessionPaths.delete(header.id);
++	} else {
++		const error = outcome.error;
++		if (fullyQualifiedWorkspacePath(header.cwd) && error instanceof Error && "code" in error && error.code === "ENOENT") maps.missingSessionPaths.add(header.id);
++		maps.invalidSessionPaths.set(header.id, `cwd '${header.cwd}' does not resolve`);
++	}
++}
++/** iOS: where the session headers the registry last indexed are kept between starts (Caches). */
++function dshLocalIndexFile() {
++	return process.env.DSH_IOS_WORKSPACE_INDEX;
++}
++/** The headers the last start kept, or undefined when there are none for this engine home. */
++function dshLocalRememberedHeaders() {
++	const file = dshLocalIndexFile();
++	if (file === void 0) return void 0;
++	try {
++		const saved = JSON.parse(dshLocalReadFileSync(file, "utf8"));
++		if (saved?.version !== 1 || saved.home !== process.env.DSH_HOME || !Array.isArray(saved.headers)) return void 0;
++		return saved.headers.filter((header) => header !== null && typeof header === "object" && typeof header.id === "string");
++	} catch {
++		return void 0;
++	}
++}
++let dshLocalRememberTimer;
++let dshLocalRememberSource;
++/** Keep the registry's headers for the next start, a few seconds after the last change. */
++function dshLocalRememberHeaders(headers) {
++	const file = dshLocalIndexFile();
++	if (file === void 0) return;
++	dshLocalRememberSource = headers;
++	if (dshLocalRememberTimer !== void 0) return;
++	dshLocalRememberTimer = setTimeout(() => {
++		dshLocalRememberTimer = void 0;
++		try {
++			dshLocalWriteFileSync(file + ".tmp", JSON.stringify({ version: 1, home: process.env.DSH_HOME, headers: [...dshLocalRememberSource.values()] }), { mode: 384 });
++			dshLocalRenameSync(file + ".tmp", file);
++		} catch {}
++	}, 3e3);
++	dshLocalRememberTimer.unref?.();
++}
++/** A session cwd's canonical path and whether it is a directory, or the error resolving it threw. */
++function resolveSessionCwd(cwd) {
++	return (async () => {
++		const path = await realpathNormalize(cwd);
++		return { path, directory: (await stat(globalThis[Symbol.for("dsh.local.workspace")].physical(path))).isDirectory() };
++	})().catch((error) => ({ error }));
++}
+ async function realpathNormalize(path) {
+ 	if (!fullyQualifiedWorkspacePath(path)) throw new TypeError(`Workspace path is not fully qualified: '${path}'`);
+ 	return globalThis[Symbol.for("dsh.local.workspace")].stable(await realpath(globalThis[Symbol.for("dsh.local.workspace")].physical(path)));
+@@ -383,6 +446,7 @@
+ 			});
+ 			this.headers.delete(id);
+ 			this.sessionPaths.delete(id);
++			if (dshLocalIndexFile() !== void 0) dshLocalRememberHeaders(this.headers);
+ 			this.missingSessionPaths.delete(id);
+ 			this.invalidSessionPaths.delete(id);
+ 		});
+@@ -399,15 +463,72 @@
+ 		this.state = domain.global.get();
+ 		await this.recoverPendingMutation();
+ 		this.validateStoredState(this.state);
++		let indexed = true;
+ 		if (!this.state.initialized) {
+ 			const headers = await this.listStoredHeaders();
+ 			await this.replaceHeaderIndex(headers);
+ 			await this.bootstrap(headers);
+-		} else if (this.table.size > 0) await this.replaceHeaderIndex(await this.listStoredHeaders());
++		} else if (this.table.size > 0) {
++			// iOS: the headers the last start knew stand in until the first listing after this start
++			// arrives (dshLocalAdopt), instead of every start waiting for a listing of all sessions.
++			const remembered = dshLocalRememberedHeaders();
++			if (remembered === void 0) await this.replaceHeaderIndex(await this.listStoredHeaders());
++			else {
++				await this.replaceHeaderIndex(remembered);
++				this.dshLocalAwaitListing();
++			}
++		} else indexed = false;
+ 		await this.indexLiveSessions();
+ 		this.validateStoredState(this.requireState());
+ 		this.rebuildEntities();
+ 		this.reportFilteredCandidates();
++		if (dshLocalIndexFile() !== void 0) dshLocalRememberHeaders(this.headers);
++		// dsh local: every stored and attached session's header, for session/list's first page
++		// (dshLocalRecent in dsh-api-session-controller). Without stored headers indexed there is none.
++		if (indexed) {
++			const sessionHeaders = () => this.headers;
++			globalThis[Symbol.for("dsh.local.sessionHeaders")] = sessionHeaders;
++			this.ctx.effect(() => () => {
++				if (globalThis[Symbol.for("dsh.local.sessionHeaders")] === sessionHeaders) globalThis[Symbol.for("dsh.local.sessionHeaders")] = void 0;
++			}, "workspace.dshLocalSessionHeaders");
++		}
++	}
++	/**
++	* iOS: take the next session listing (whoever asks for one, usually the app's first session/list
++	* right after it connects) as the index. Built beside the current maps and swapped in whole, so a
++	* membership check never sees a half-built index. Without a listing within a few seconds, one is made.
++	*/
++	dshLocalAwaitListing() {
++		let adopted = false;
++		const adopt = async (headers) => {
++			if (adopted) return;
++			adopted = true;
++			globalThis[Symbol.for("dsh.local.sessionListing")] = void 0;
++			const next = { headers: /* @__PURE__ */ new Map(), sessionPaths: /* @__PURE__ */ new Map(), missingSessionPaths: /* @__PURE__ */ new Set(), invalidSessionPaths: /* @__PURE__ */ new Map() };
++			const deletion = this.ctx.sessionPersistence.dshLocalDeletion;
++			const kept = headers.filter((header) => !deletion?.deleted(header.id));
++			const resolved = /* @__PURE__ */ new Map();
++			for (const header of kept) if (header.cwd !== void 0 && !resolved.has(header.cwd)) resolved.set(header.cwd, resolveSessionCwd(header.cwd));
++			await Promise.all(resolved.values());
++			for (const header of kept) indexHeaderInto(next, header, header.cwd === void 0 ? void 0 : await resolved.get(header.cwd));
++			// Sessions this engine opened meanwhile keep their entries: the listing may predate them.
++			for (const [id, header] of this.headers) if (!next.headers.has(id) && this.ctx.get("sessions")?.get(id) !== void 0) {
++				next.headers.set(id, header);
++				if (this.sessionPaths.has(id)) next.sessionPaths.set(id, this.sessionPaths.get(id));
++			}
++			this.headers = next.headers;
++			this.sessionPaths = next.sessionPaths;
++			this.missingSessionPaths = next.missingSessionPaths;
++			this.invalidSessionPaths = next.invalidSessionPaths;
++			dshLocalRememberHeaders(this.headers);
++		};
++		globalThis[Symbol.for("dsh.local.sessionListing")] = (headers) => {
++			adopt(headers).catch((error) => this.ctx.logger.warn(`workspace: adopting a session listing failed: ${String(error)}`));
++		};
++		const timer = setTimeout(() => {
++			if (!adopted) this.listStoredHeaders().catch(() => {});
++		}, 8e3);
++		timer.unref?.();
+ 	}
+ 	/**
+ 	* Create or reuse a workspace for an existing directory. The fully qualified
+@@ -892,9 +1013,15 @@
+ 		await this.indexHeaders(headers);
+ 	}
+ 	async indexHeaders(headers) {
+-		for (const header of headers) await this.indexHeader(header);
++		// Each distinct cwd is resolved once, all at the same time: a phone keeps hundreds of sessions in
++		// a handful of folders, and one serial realpath and stat per session held up the engine's start.
++		// The index is still written in the listing's order.
++		const resolved = new Map();
++		for (const header of headers) if (header.cwd !== void 0 && !resolved.has(header.cwd)) resolved.set(header.cwd, resolveSessionCwd(header.cwd));
++		await Promise.all(resolved.values());
++		for (const header of headers) await this.indexHeader(header, resolved.get(header.cwd));
+ 	}
+-	async indexHeader(header) {
++	async indexHeader(header, resolving) {
+ 		this.headers.set(header.id, header);
+ 		this.sessionPaths.delete(header.id);
+ 		this.missingSessionPaths.delete(header.id);
+@@ -902,18 +1029,8 @@
+ 			this.invalidSessionPaths.set(header.id, "header has no cwd");
+ 			return;
+ 		}
+-		try {
+-			const path = await realpathNormalize(header.cwd);
+-			if (!(await stat(globalThis[Symbol.for("dsh.local.workspace")].physical(path))).isDirectory()) {
+-				this.invalidSessionPaths.set(header.id, `cwd '${header.cwd}' is not a directory`);
+-				return;
+-			}
+-			this.sessionPaths.set(header.id, path);
+-			this.invalidSessionPaths.delete(header.id);
+-		} catch (error) {
+-			if (fullyQualifiedWorkspacePath(header.cwd) && error instanceof Error && "code" in error && error.code === "ENOENT") this.missingSessionPaths.add(header.id);
+-			this.invalidSessionPaths.set(header.id, `cwd '${header.cwd}' does not resolve`);
+-		}
++		indexHeaderInto(this, header, await (resolving ?? resolveSessionCwd(header.cwd)));
++		if (dshLocalIndexFile() !== void 0) dshLocalRememberHeaders(this.headers);
+ 	}
+ 	/** Every stored session's header, projected from the persistence snapshot listing. */
+ 	async listStoredHeaders() {
+--- a/node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js
++++ b/node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js
+@@ -2770,6 +2770,8 @@
+ 	ctx;
+ 	workSliceMs;
+ 	listMetadata;
++	/** dsh local: headers of Sessions this run let go, which the registry's index may lack (dshLocalRecent). */
++	dshLocalDetached = /* @__PURE__ */ new Map();
+ 	/**
+ 	* @param ctx - Host context carrying Session, query, persistence, and projection services.
+ 	* @param workSliceMs - Resolved positive integral list-work budget in milliseconds.
+@@ -2868,6 +2870,56 @@
+ 			}
+ 		}
+ 		signal?.throwIfAborted();
++		items.sort((left, right) => right.updatedAt - left.updatedAt);
++		return items;
++	}
++	/**
++	* dsh local: the most recently active conversations without listing every stored one. The workspace
++	* registry's header index (patches/zz-workspace-scan.diff) stands in for the listing, so no log is
++	* read. `limit` counts conversations a person started (not blank, not a subagent's); every attached
++	* Session is included as well, newest first. Undefined when no complete index is available.
++	* @param limit - how many stored conversations to include.
++	* @returns Session summaries ordered by activity, or `undefined`.
++	*/
++	dshLocalRecent(limit) {
++		const known = globalThis[Symbol.for("dsh.local.sessionHeaders")]?.();
++		if (known === void 0) return void 0;
++		const deletion = this.ctx.get("sessionPersistence")?.dshLocalDeletion;
++		const cache = this.ctx.get("sessionProjectionCache");
++		const items = this.ctx.sessions.list().map((session) => this.summaryFor(session));
++		const seen = new Set(items.map((item) => item.sessionId));
++		// The order comes from this list's own cached `sessionListMetadata` row (stateVersion 1, viewed
++		// as stored), read from the cache's table with the cache's lifecycle match. The regular lookup
++		// also stats a deletion marker on disk and parses the row, which over a thousand sessions is
++		// most of the time; only the rows chosen go through that.
++		const cold = [];
++		const add = (header, stored) => {
++			if (seen.has(header.id) || header.cwd === void 0 || header.origin === "subagent") return;
++			seen.add(header.id);
++			let metadata;
++			try {
++				const record = cache?.requireTable().get(header.id);
++				const identity = record?.identity;
++				if (identity !== void 0 && identity.formatVersion === header.version && identity.createdAt === header.createdAt && identity.cwd === header.cwd && (identity.isSeeded ?? false) === header.isSeeded) {
++					const row = record.rows?.sessionListMetadata;
++					if (row?.ver === 1 && typeof row.val?.blank === "boolean" && (row.val.lastPromptAt === null || typeof row.val.lastPromptAt === "number")) metadata = row.val;
++				} else if (!stored) return; // one let go this run is shown once its log holds a turn
++			} catch {}
++			if (metadata?.blank === true) return;
++			cold.push({ header, at: updatedAt(header, metadata) });
++		};
++		for (const header of known.values()) add(header, true);
++		for (const header of this.dshLocalDetached.values()) add(header, false);
++		cold.sort((left, right) => right.at - left.at);
++		let taken = 0;
++		for (const { header } of cold) {
++			if (taken >= limit) break;
++			if (deletion?.deleted(header.id)) continue;
++			const item = this.summarizeCold({ header });
++			if (item.blank) continue;
++			items.push(item);
++			taken++;
++		}
+ 		items.sort((left, right) => right.updatedAt - left.updatedAt);
+ 		return items;
+ 	}
+@@ -3926,6 +3978,10 @@
+ 			});
+ 			ctx.on("session/disposed", (session) => {
+ 				ctx.emit("api-session/removed", session.id);
++			});
++			// dsh local: see ApiSessionList.dshLocalRecent.
++			ctx.on("session/disposed", (session) => {
++				this.listState.dshLocalDetached.set(session.id, session.header);
+ 			});
+ 			const publishAgentAvailability = ({ agent }) => {
+ 				if (ctx.sessions.get(agent.id) === agent.session) ctx.emit("api-session/added", this.listState.summaryFor(agent.session));
+@@ -3988,7 +4044,11 @@
+ 		* @returns visible Session summaries ordered by activity.
+ 		*/
+ 		async list(_request, signal) {
+-			return { items: (await this.listState.list(signal)).filter((item) => this.ctx.remoteAccess.allows({
++			// dsh local: `cursor: "recent:<n>"` asks for the most recent conversations first (dshLocalRecent);
++			// the app draws those, then asks for the whole list.
++			const recent = /^recent:(\d{1,4})$/.exec(typeof _request?.cursor === "string" ? _request.cursor : "");
++			const first = recent === null ? void 0 : this.listState.dshLocalRecent(Number(recent[1]));
++			return { items: (first ?? await this.listState.list(signal)).filter((item) => this.ctx.remoteAccess.allows({
+ 				kind: "session",
+ 				id: item.sessionId
+ 			})) };

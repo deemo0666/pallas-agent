@@ -224,7 +224,7 @@ final class DeepSeekAccount: ObservableObject {
         // The person reads what did not work and that trying later may; the codes go to the log.
         func refused(_ why: String) -> HostError {
             Log.connection.error("deepseek account refused: \(why, privacy: .public)")
-            return HostError(String(localized: "没能") + stage + String(localized: "，请稍后再试。"))
+            return HostError(String(localized: "没能\(stage)，请稍后再试。"))
         }
         let http = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard http == 200 else { throw refused("http \(http)") }

@@ -70,7 +70,7 @@ struct NotificationOfferCard: View {
                     .accessibilityIdentifier("notifyOfferLater")
                 Spacer()
                 Button("打开通知") { withAnimation(Motion.std(Motion.standard)) { offer.accept() } }
-                    .buttonStyle(.borderedProminent).controlSize(.small)
+                    .prominentButton().controlSize(.small)
                     .accessibilityIdentifier("notifyOfferAccept")
             }
         }

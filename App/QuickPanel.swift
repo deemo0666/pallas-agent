@@ -12,7 +12,7 @@ enum QuickEntry: String, CaseIterable, Identifiable {
         case .plugins: String(localized: "插件")
         case .settings: String(localized: "设置")
         case .settingsSearch: String(localized: "搜索设置")
-        case .features: String(localized: "全部功能")
+        case .features: String(localized: "资料库")
         case .browser: String(localized: "内置浏览器")
         case .hosts: String(localized: "切换设备")
         case .share: String(localized: "分享与恢复")
@@ -138,6 +138,8 @@ struct QuickPanel: View {
     let close: () -> Void
     let expand: () -> Void
     var configure: (() -> Void)? = nil
+    /// 本机: the task list (opens a task's conversation).
+    var openTask: ((String) -> Void)? = nil
     @AppStorage(QuickEntry.enabledKey) private var enabled = QuickEntry.defaultEnabled
     @AppStorage(QuickEntry.orderKey) private var order = ""
     private var entries: [QuickEntry] {

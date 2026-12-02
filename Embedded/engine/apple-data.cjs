@@ -1,4 +1,5 @@
 // The native app handles EventKit, Contacts and message drafts and replies over the engine pipe.
+const nativeReply = require('./native-tool-reply.cjs');
 const { randomUUID } = require('node:crypto');
 const P = require('./prompts/apple-data.cjs');
 const { approvalPolicy } = require('./mac-host.cjs');
@@ -50,6 +51,11 @@ const TOOLS = [
       to: { type: 'array', items: text }, cc: { type: 'array', items: text }, subject: text, body: text, reply_to: text,
     },
   },
+  {
+    // Images and videos into Photos, where other apps' photo pickers find them. Not on the Mac.
+    name: 'apple_photos', prompt: P.photos, phoneOnly: true,
+    parameters: { action: { ...text, required: true, enum: ['save'] }, paths: { type: 'array', items: text, required: true } },
+  },
 ];
 
 exports.bridge = function bridge(send, { desktop = false } = {}) {
@@ -73,10 +79,10 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
           const id = randomUUID();
           exec.signal?.throwIfAborted();
           return new Promise((resolve, reject) => {
-            const abort = () => cancel('apple_data_cancelled');
+            const abort = () => cancel(P.cancelled);
             // Above the two minutes a question to the person waits; a message form stays open longer.
             const limit = tool.name === 'compose_message' ? 15 * 60000 : tool.name === 'email' ? 240000 : 180000;
-            const timer = setTimeout(() => cancel(`internal_error: the app did not answer within ${limit / 1000} seconds`), limit);
+            const timer = setTimeout(() => cancel(P.timedOut(limit / 1000)), limit);
             function cancel(code) {
               try { send({ appleDataCancel: id }); } catch {}
               finish(new Error(code));
@@ -93,10 +99,11 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
               // The conversation's turn: one 「这一轮都允许」 covers that turn's later writes of the same kind.
               const session = exec.agent?.session;
               const turn = session?.id ? ctx.agents?.turnBoundaryOf?.(session)?.lastTurn : undefined;
-              send({ appleDataRequest: id, tool: tool.name, args: clean(args),
+              send({ appleDataRequest: id, sessionId: session?.id, tool: tool.name, args: clean(args),
                 ...(['number', 'string'].includes(typeof turn) ? { turn: `${session.id}#${turn}` } : {}),
                 ...(desktop ? { approval: approvalPolicy(exec.agent?.session) } : {}),
-                ...(require('./full-auto.cjs').isOn(exec.agent?.session?.id) ? { auto: true } : {}) });
+                ...(require('./full-auto.cjs').isOn(exec.agent?.session?.id) ? { auto: true } : {}),
+                permission: require('./permission.cjs').permissionOf(session) });
             } catch (error) { finish(error); }
           });
         },
@@ -105,7 +112,7 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
   }
   function receive(reply) {
     if (typeof reply?.appleDataReply !== 'string') return;
-    pending.get(reply.appleDataReply)?.(reply.error ? new Error(reply.error) : null, String(reply.value ?? ''));
+    nativeReply.finish(pending.get(reply.appleDataReply), reply);
   }
   return { register, receive };
 };
@@ -117,5 +124,5 @@ exports.install = function install(send) {
     previous?.(ctx, defineTool);
     register(ctx, defineTool);
   };
-  return line => { if (line.startsWith('{')) receive(JSON.parse(line)); };
+  return message => receive(message);
 };

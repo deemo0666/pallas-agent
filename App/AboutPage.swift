@@ -158,6 +158,9 @@ struct AboutSettingsPage: View {
                     }.accessibilityIdentifier("aboutNewRelease")
                 }
                 updateRow
+                if case .failed(let reason)? = updates.outcome {
+                    Text(reason).font(.callout).foregroundStyle(SettingsStyle.warning).fixedSize(horizontal: false, vertical: true)
+                }
                 Toggle("每日自动检查", isOn: $daily).accessibilityIdentifier("aboutDailyCheck")
                 if let last = updates.lastChecked {
                     LabeledContent("上次检查", value: last.formatted(date: .abbreviated, time: .shortened))
@@ -193,7 +196,7 @@ struct AboutSettingsPage: View {
         switch updates.outcome {
         case .upToDate?: (String(localized: "已是最新"), SettingsStyle.ok)
         case .noRelease?: (String(localized: "还没有发布"), nil)
-        case .failed(let why)?: (why, SettingsStyle.warning)
+        case .failed?: (nil, SettingsStyle.warning)
         case .newer?, nil: (nil, nil)
         }
     }

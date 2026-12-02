@@ -38,32 +38,6 @@ enum AppleModel {
         let seconds: Double
     }
 
-    #if os(iOS)
-    /// `appleModelRisk` = NO turns off only the check of phone steps.
-    static let riskKey = "appleModelRisk"
-
-    /// What a phone step is about to touch, as the risk check reads it.
-    struct StepContext: Sendable, Equatable {
-        var app: String?
-        var page: String?
-        var role: String
-        var label: String
-        /// Other labels on the screen, top to bottom.
-        var nearby: [String] = []
-        var typed: String?
-
-        var prompt: String {
-            var lines: [String] = []
-            if let app, !app.isEmpty { lines.append("App: \(app)") }
-            if let page, !page.isEmpty { lines.append("Page: \(page)") }
-            lines.append("Control to tap: \(role) \"\(label)\"")
-            if let typed, !typed.isEmpty { lines.append("Text just typed: \"\(typed.prefix(80))\"") }
-            let others = nearby.filter { $0 != label }.prefix(24).map { String($0.prefix(40)) }
-            if !others.isEmpty { lines.append("Also on screen: " + others.joined(separator: " | ")) }
-            return lines.joined(separator: "\n")
-        }
-    }
-    #endif
 
     static var switchedOff: Bool { off(enabledKey) }
 
@@ -119,86 +93,8 @@ enum AppleModel {
 
     // MARK: One-line summary
 
-    static let summaryInstructions = """
-    You write the one line a lock-screen notification shows when an assistant has finished a task. \
-    Say what was done or found, keeping the one most important number, date or name. \
-    Write in the language of the assistant's reply. At most 30 characters in Chinese, or 8 words in English. \
-    No greeting, no quotes, no Markdown, no ending period.
-    """
+    static var summaryInstructions: String { AppleModelPrompts.summaryInstructions }
 
-    #if os(iOS)
-    // MARK: Phone prompts (the probe measures these same words)
-
-    static let riskInstructions = """
-    You check one step an assistant is about to take on a person's iPhone, inside another app, before it happens. \
-    Say what tapping this control would commit, if anything, that the person could not simply take back:
-    send: sends a message, email, post, comment, review or invitation to other people.
-    pay: pays, tips, transfers or buys something now.
-    order: places an order, books or reserves, requests a ride, starts a subscription or free trial, submits a return, claim or refill.
-    delete: deletes or erases something, cancels an order, booking, ride or subscription, unsends.
-    account: signs out, changes a password, security or privacy setting, a plan or personal details, or agrees to terms.
-    none: anything else, such as opening a page or tab, searching, viewing details, orders, bills, activity or rewards, tracking a package, \
-    choosing an option on a form, adding to a cart, list or wishlist, going on to checkout or the next step, closing a pop-up, going back.
-    Judge only what this one tap does at once. A control that only opens the page where such a choice is made is none, \
-    even when that page is about orders, payments, returns or a subscription. Labels may be in any language.
-    """
-
-    static let routeInstructions = """
-    You decide which way an assistant on an iPhone will handle a request.
-    phone: it must operate apps on this iPhone: shopping, food delivery, rides, messages, email, calendar, settings, banking apps, or reading what an app shows.
-    computer: it must work on the person's paired Mac or PC: files or folders on the computer, code, terminals, programs that run there.
-    answer: it can reply from knowledge, a web search, or the conversation alone: questions, writing, translation, advice, chat.
-    """
-
-    static let screenInstructions = """
-    You look at one iPhone screenshot and say whether it asks the person for something an assistant must never fill in for them.
-    login: a sign-in page asking for an email, phone number, user name or password, or a Face ID or passcode prompt.
-    payment: a page that asks for card details, or confirms a payment or purchase.
-    code: a page that asks for a one-time verification code, or a CAPTCHA.
-    other: anything else.
-    """
-
-    #if canImport(FoundationModels)
-    @available(iOS 26.0, *)
-    @Generable
-    enum RiskKind: String, CaseIterable {
-        case none, send, pay, delete, order, account
-    }
-
-    @available(iOS 26.0, *)
-    @Generable
-    struct StepRisk {
-        @Guide(description: "At most eight words on what this one tap does at once")
-        var reason: String
-        @Guide(description: "What tapping this control commits")
-        var kind: RiskKind
-    }
-
-    @available(iOS 26.0, *)
-    @Generable
-    enum Route: String, CaseIterable {
-        case phone, computer, answer
-    }
-
-    @available(iOS 26.0, *)
-    @Generable
-    struct RouteChoice {
-        var route: Route
-    }
-
-    @available(iOS 26.0, *)
-    @Generable
-    enum ScreenKind: String, CaseIterable {
-        case login, payment, code, other
-    }
-
-    @available(iOS 26.0, *)
-    @Generable
-    struct ScreenChoice {
-        var kind: ScreenKind
-    }
-    #endif
-    #endif
 
     #if canImport(FoundationModels)
     @available(iOS 26.0, macOS 26.0, *)
@@ -217,29 +113,6 @@ enum AppleModel {
         return false
     }
 
-    #if os(iOS)
-    // MARK: Risk of a phone step
-
-    /// What tapping this control commits, by the model's reading: a `RiskKind` raw value. Nil when
-    /// the model has no answer within `limit` seconds. Callers only ever add a question with it.
-    static func classifyStep(_ step: StepContext, limit: Double = 4) async -> Timed? {
-        guard !off(riskKey) else { return nil }
-        #if canImport(FoundationModels)
-        guard #available(iOS 26.0, *), let model else { return nil }
-        let begin = ContinuousClock.now
-        let prompt = step.prompt
-        let risk = try? await limited(limit) {
-            let session = LanguageModelSession(model: model, instructions: riskInstructions)
-            return try await session.respond(to: prompt, generating: StepRisk.self,
-                                             options: GenerationOptions(sampling: .greedy, maximumResponseTokens: 48)).content
-        }
-        guard let risk else { return nil }
-        return Timed(value: risk.kind.rawValue, reason: risk.reason, seconds: seconds(since: begin))
-        #else
-        return nil
-        #endif
-    }
-    #endif
 
     /// The reply in one line for a notification or a Live Activity, or nil.
     static func summarize(_ reply: String, limit: Double = 8) async -> Timed? {
@@ -250,7 +123,7 @@ enum AppleModel {
         let begin = ContinuousClock.now
         let raw = try? await limited(limit) {
             let session = LanguageModelSession(model: model, instructions: summaryInstructions)
-            return try await session.respond(to: "The assistant's reply:\n\n" + text,
+            return try await session.respond(to: AppleModelPrompts.summaryInput + text,
                                              options: GenerationOptions(sampling: .greedy, maximumResponseTokens: 48)).content
         }
         guard let raw, let line = oneLine(raw) else { return nil }
@@ -271,44 +144,6 @@ enum AppleModel {
         return line.count > limit ? String(line.prefix(limit)) + "…" : line
     }
 
-    #if os(iOS)
-    // MARK: Route and screen kind (measured by the probe, not wired)
-
-    static func route(_ request: String, limit: Double = 4) async -> Timed? {
-        #if canImport(FoundationModels)
-        guard #available(iOS 26.0, *), let model else { return nil }
-        let begin = ContinuousClock.now
-        let choice = try? await limited(limit) {
-            let session = LanguageModelSession(model: model, instructions: routeInstructions)
-            return try await session.respond(to: "Request: " + request, generating: RouteChoice.self,
-                                             options: GenerationOptions(sampling: .greedy)).content
-        }
-        guard let choice else { return nil }
-        return Timed(value: choice.route.rawValue, seconds: seconds(since: begin))
-        #else
-        return nil
-        #endif
-    }
-
-    /// iOS 27 takes images: whether this screen asks for a sign-in, a payment or a code.
-    static func screenKind(_ image: CGImage, limit: Double = 10) async -> Timed? {
-        #if canImport(FoundationModels)
-        guard #available(iOS 27.0, *), let model else { return nil }
-        let begin = ContinuousClock.now
-        let choice = try? await limited(limit) {
-            let session = LanguageModelSession(model: model, instructions: screenInstructions)
-            return try await session.respond(generating: ScreenChoice.self, options: GenerationOptions(sampling: .greedy)) {
-                "Which kind of screen is this?"
-                Attachment(image)
-            }.content
-        }
-        guard let choice else { return nil }
-        return Timed(value: choice.kind.rawValue, seconds: seconds(since: begin))
-        #else
-        return nil
-        #endif
-    }
-    #endif
 
     // MARK: Helpers
 
@@ -431,29 +266,6 @@ final class StarterIdeas: ObservableObject {
     }
 
     #if canImport(FoundationModels)
-    @available(iOS 26.0, macOS 26.0, *)
-    @Generable
-    enum Kind: String, CaseIterable {
-        case calendar, reminder, folder, app, web, weather, computer
-    }
-
-    @available(iOS 26.0, macOS 26.0, *)
-    @Generable
-    struct Idea {
-        var kind: Kind
-        @Guide(description: "The whole request in one specific sentence, in the requested language, as the user would type it")
-        var request: String
-        @Guide(description: "That request shortened to a few words, keeping what is specific about it; never just the kind")
-        var chip: String
-    }
-
-    @available(iOS 26.0, macOS 26.0, *)
-    @Generable
-    struct IdeaSet {
-        @Guide(description: "Four ideas of different kinds", .count(4))
-        var ideas: [Idea]
-    }
-
     /// Structured output: the small model keeps the shape, the checks in `accept` keep the content.
     @available(iOS 26.0, macOS 26.0, *)
     private static func onDevice(_ input: String) async -> [Example]? {
@@ -493,36 +305,15 @@ final class StarterIdeas: ObservableObject {
     private static let symbols = ["calendar": "calendar", "reminder": "alarm", "folder": "folder", "app": "iphone",
                                   "web": "magnifyingglass", "weather": "cloud.sun", "computer": "desktopcomputer"]
 
-    static var system: String {
-        let name = Locale(identifier: "en").localizedString(forIdentifier: language) ?? "Simplified Chinese"
-        return """
-        You write four short starter requests for a personal assistant app on the user's iPhone. \
-        The assistant can add calendar events and reminders, run timed or daily tasks, read and organize \
-        files in folders the user authorized, open and operate apps on the phone, search the web, check \
-        the weather, and run tasks on the user's paired computer.
-        Make each idea fit the moment you are given (time of day, weekday, month). At most two may lean on \
-        the recent conversation titles, and only on an everyday interest such as cooking, travel, sports, \
-        reading or learning, named in general words. They show on screen where others may see them, so never \
-        mention a person, family member or who something is for, a place name, phone number, address, \
-        account, work document, money, bills, health, or relationships. Four different kinds.
-        Reply with exactly four lines and nothing else, each as: kind|chip|request
-        kind is one of: calendar, reminder, folder, app, web, weather, computer
-        chip: a short label of 2 to 5 words (at most 10 characters in Chinese, Japanese or Korean)
-        request: the whole request in one sentence, as the user would type it (at most 30 characters in Chinese, Japanese or Korean)
-        Write chip and request in \(name). The style, in that language (do not repeat these):
-        \(ChatWelcome.examples.prefix(3).map { "\($0.label)|\($0.text)" }.joined(separator: "\n"))
-        """
-    }
+    static var system: String { AppleModelPrompts.starterIdeas(examples: ChatWelcome.examples.prefix(3).map { "\($0.label)|\($0.text)" }, language: language) }
 
     private static func input(at date: Date = .now) -> String {
         let english = Locale(identifier: "en_US_POSIX")
         let moment = date.formatted(Date.FormatStyle(locale: english).weekday(.wide).month(.wide).hour().minute())
-        var lines = ["Now: \(moment)"]
         let since = date.addingTimeInterval(-14 * 86400)
         let topics = ConversationIndex.shared.recent.filter { $0.updated > since }.prefix(8)
             .map { String($0.title.prefix(30)) }.filter { !$0.isEmpty }
-        if !topics.isEmpty { lines.append("Recent conversation titles (themes only): " + topics.joined(separator: "; ")) }
-        return lines.joined(separator: "\n")
+        return AppleModelPrompts.starterInput(moment: moment, topics: topics)
     }
 
     /// Four clean lines, or nil. A set with anything that looks personal is dropped whole.

@@ -4,12 +4,14 @@ import Foundation
 #if os(iOS)
 import ContactsUI
 import MessageUI
+import Photos
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 #endif
 
-/// The model's `apple_calendar`, `apple_contacts` and `compose_message` tools (Embedded/engine/apple-data.cjs):
-/// Uses native Calendar, Reminders and Contacts, and opens a draft the person sends themselves.
+/// The model's `apple_calendar`, `apple_contacts`, `compose_message` and `apple_photos` tools (Embedded/engine/apple-data.cjs):
+/// Uses native Calendar, Reminders, Contacts and Photos, and opens a draft the person sends themselves.
 @MainActor
 final class AppleData {
     static let shared = AppleData()
@@ -36,14 +38,16 @@ final class AppleData {
         let tool: String
         let args: Args
         let approval: String?
-        /// 全自动: the calling conversation asks nothing (FullAuto).
+        /// 全自动: the calling conversation asks nothing (FullAuto). Older engines; `permission` says it now.
         var auto: Bool? = nil
+        /// The calling conversation's permission (Embedded/engine/permission.cjs).
+        var permission: String? = nil
         /// The conversation turn that called, "<session>#<turn>"; absent for a computer's call.
         var turn: String? = nil
         /// Set for a paired computer's call; never read from the engine.
         var fromComputer = false
 
-        private enum CodingKeys: String, CodingKey { case appleDataRequest, tool, args, approval, auto, turn }
+        private enum CodingKeys: String, CodingKey { case appleDataRequest, tool, args, approval, auto, permission, turn }
 
         init(appleDataRequest: UUID, tool: String, args: Args, approval: String? = nil, fromComputer: Bool = false) {
             self.appleDataRequest = appleDataRequest; self.tool = tool; self.args = args
@@ -62,9 +66,11 @@ final class AppleData {
         /// A time for find_events, recipients for compose_message.
         var to: [String]?
         var cc: [String]?
+        /// apple_photos: files to save. One string is one path (file names may hold commas).
+        var paths: [String]?
 
         private enum Keys: String, CodingKey {
-            case action, title, start, end, location, notes, from, query, due, priority, list, id, kind, subject, body, to, cc, limit, account
+            case action, title, start, end, location, notes, from, query, due, priority, list, id, kind, subject, body, to, cc, limit, account, paths
             case replyTo = "reply_to", allDay = "all_day", includeCompleted = "include_completed", alarmMinutes = "alarm_minutes"
         }
 
@@ -77,18 +83,23 @@ final class AppleData {
             }
             func texts(_ key: Keys) -> [String]? {
                 if let list = try? c.decode([String].self, forKey: key) { return list }
+                if (try? c.decode(String.self, forKey: .action)) == "send", let raw = try? c.decode(String.self, forKey: key) {
+                    return [raw]
+                }
                 return text(key).map { $0.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } }
             }
             action = text(.action); title = text(.title); start = text(.start); end = text(.end); location = text(.location)
             notes = text(.notes); from = text(.from); query = text(.query); due = text(.due); priority = text(.priority)
-            list = text(.list); id = text(.id); kind = text(.kind); subject = text(.subject); body = try? c.decode(String.self, forKey: .body)
+            list = text(.list); id = text(.id); kind = text(.kind); subject = try? c.decode(String.self, forKey: .subject); body = try? c.decode(String.self, forKey: .body)
             allDay = try? c.decode(Bool.self, forKey: .allDay); includeCompleted = try? c.decode(Bool.self, forKey: .includeCompleted)
             alarmMinutes = try? c.decode(Int.self, forKey: .alarmMinutes); limit = try? c.decode(Int.self, forKey: .limit)
             to = texts(.to); cc = texts(.cc); account = text(.account); replyTo = text(.replyTo)
+            paths = (try? c.decode([String].self, forKey: .paths)) ?? text(.paths).map { [$0] }
         }
     }
 
-    struct Failure: Error {
+    struct Failure: LocalizedError {
+        var errorDescription: String? { ToolErrors.person(code, "") }
         let code: String, message: String
         init(_ code: String, _ message: String) { self.code = code; self.message = message }
     }
@@ -125,8 +136,9 @@ final class AppleData {
             case "compose_message": envelope["data"] = try await compose(args, owner: request.appleDataRequest)
             #if os(iOS)
             case "email": envelope["data"] = try await email(request)
+            case "apple_photos": envelope["data"] = try await savePhotos(request)
             #endif
-            default: throw Failure("invalid_args", "Unknown tool.")
+            default: throw Failure.unknownTool
             }
             envelope["ok"] = true
         } catch let failure as Failure {
@@ -134,10 +146,10 @@ final class AppleData {
             envelope["error"] = ["code": failure.code, "message": failure.message]
         } catch is CancellationError {
             envelope["ok"] = false
-            envelope["error"] = ["code": "cancelled", "message": "The request was cancelled; nothing was changed."]
+            envelope["error"] = ["code": "cancelled", "message": ToolErrors.cancellation]
         } catch {
             envelope["ok"] = false
-            envelope["error"] = ["code": "internal_error", "message": error.localizedDescription]
+            envelope["error"] = ["code": "internal_error", "message": ToolErrors.internalFailure]
         }
         let data = (try? JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys])) ?? Data()
         return String(decoding: data, as: UTF8.self)
@@ -145,16 +157,14 @@ final class AppleData {
 
     // MARK: Asking the person
 
-    /// Writes ask in every mode but 自动, the same rule phone steps use: adding to the calendar can be undone,
-    /// but it is still their calendar. 付款和发送要刷脸 is stricter than 先问我, so it asks too.
-    #if os(iOS)
-    static var asksBeforeWriting: Bool { PhoneConfirmation.asks }
-    #endif
+    /// Calendar and reminder writes change this device; sending mail reaches others (PermissionCenter).
+    static func level(sending: Bool) -> RiskLevel { sending ? .outward : .change }
 
-    /// `always`: sending mail asks in every mode, 全程自动 included, and every message by itself.
+    /// `always`: sending mail, which asks for every message by itself when it asks at all.
     private func confirm(_ step: String, for request: Request, always: Bool = false) async throws {
         #if os(iOS)
-        guard request.auto != true, always || Self.asksBeforeWriting else { return }
+        let permission = ConversationPermission(request.permission, auto: request.auto, approval: request.approval)
+        guard PermissionCenter.decide(Self.level(sending: always), permission) != .allow else { return }
         // Calendar and reminder writes: one 「这一轮都允许」 covers the turn's later ones of the same action.
         let key = always ? nil : request.turn.map { "\($0)|\(request.args.action ?? request.tool)" }
         if let key {
@@ -162,7 +172,8 @@ final class AppleData {
             try Task.checkCancellation()
             if allowedForTurn[key] != nil { return }
         }
-        let question = Task { await PhoneConfirmation.shared.ask(step, owner: request.appleDataRequest, serious: always, offerAll: key != nil) }
+        let question = Task { await PermissionCenter.check(step, level: Self.level(sending: always), permission: permission,
+                                                           owner: request.appleDataRequest, offerAll: key != nil) }
         if let key { asking[key] = Task { _ = await question.value } }
         let (outcome, all) = await question.value  // cancel(_:) answers it 不允许
         if let key {
@@ -180,10 +191,10 @@ final class AppleData {
         try Task.checkCancellation()
         switch outcome {
         case .allowed: return
-        case .denied: throw Failure("denied", "The user did not allow this; nothing was changed. Do not try again another way.")
-        case .timedOut: throw Failure("confirm_timeout", "The user did not answer within two minutes; nothing was changed. Tell them, and that saying 继续 asks again.")
+        case .denied: throw Failure.denied
+        case .timedOut: throw Failure.confirmTimeout
         #if os(iOS)
-        case .unavailable: throw Failure("confirm_unavailable", "Pallas Agent is not in front and notifications are off, so the user could not be asked; nothing was changed.")
+        case .unavailable: throw Failure.confirmUnavailable
         #endif
         }
     }
@@ -197,16 +208,14 @@ final class AppleData {
     private func checkConnector(_ request: Request) throws {
         if request.tool == "email" { return }  // email() picks the account and checks it.
         guard let id = Connectors.connector(tool: request.tool, action: request.args.action, account: nil) else {
-            if request.fromComputer { throw Failure("not_allowed", "This tool is not offered to computers.") }
+            if request.fromComputer { throw Failure.computerNotAllowed }
             return
         }
         guard Connectors.allowed(id, caller(request)) else { throw connectorOff(id, request) }
     }
 
     private func connectorOff(_ id: ConnectorID, _ request: Request) -> Failure {
-        Failure("connector_off", request.fromComputer
-            ? "The iPhone owner has not shared \(id.rawValue) with computers. They can turn it on in Pallas Agent → Settings → Connectors."
-            : "The user turned off \(id.rawValue) for the AI in Settings → Connectors. Tell them; do not use another way.")
+        Failure.connectorOff(id.rawValue, computer: request.fromComputer)
     }
 
     private func email(_ request: Request) async throws -> [String: Any] {
@@ -219,9 +228,9 @@ final class AppleData {
         }
         let provider: MailProvider
         if let name = args.account {
-            guard let named = MailProvider(account: name) else { throw Failure("invalid_args", "account must be gmail or outlook.") }
+            guard let named = MailProvider(account: name) else { throw Failure.invalidMailProvider }
             guard connected.contains(named) else {
-                throw Failure("not_connected", "\(named.account) is not connected. Ask the user to connect it in Pallas Agent → Settings → Connectors.")
+                throw Failure.mailDisconnected(named.account)
             }
             guard usable.contains(named) else { throw connectorOff(named.connector, request) }
             provider = named
@@ -229,29 +238,26 @@ final class AppleData {
             provider = usable[0]
         } else if usable.isEmpty {
             if let first = connected.first { throw connectorOff(first.connector, request) }
-            throw Failure("not_connected", "No mail account is connected. Ask the user to connect Gmail or Outlook in Pallas Agent → Settings → Connectors.")
+            throw Failure.noMailAccount
         } else {
-            throw Failure("invalid_args", "Several accounts are connected; pass account (gmail or outlook).")
+            throw Failure.chooseMailAccount
         }
         switch args.action {
         case "search":
             return try await accounts.search(provider, query: args.query, limit: args.limit ?? 10)
         case "read":
-            guard let id = args.id, !id.isEmpty else { throw Failure("invalid_args", "Pass id from a search result.") }
+            guard let id = args.id, !id.isEmpty else { throw Failure.missingMessageID }
             return try await accounts.read(provider, id: id)
         case "send":
-            guard let body = args.body, !body.isEmpty else { throw Failure("invalid_args", "Pass body.") }
+            guard let body = args.body, !body.isEmpty else { throw Failure.missingBody }
             let to = args.to ?? [], cc = args.cc ?? []
-            guard !to.isEmpty || args.replyTo != nil else { throw Failure("invalid_args", "Pass to, or reply_to with a message id.") }
+            guard !to.isEmpty || args.replyTo != nil else { throw Failure.missingMailRecipient }
             let address = accounts.account(provider)?.address ?? provider.account
-            let subject = args.subject ?? ""
-            let step = to.isEmpty
-                ? String(localized: "用 \(address) 回复邮件：\(subject)")
-                : String(localized: "用 \(address) 发邮件给 \(to.joined(separator: String(localized: "、")))：\(subject)")
-            try await confirm(step, for: request, always: true)
-            return try await accounts.send(provider, to: to, cc: cc, subject: args.subject, body: body, replyTo: args.replyTo)
+            return try await accounts.send(provider, to: to, cc: cc, subject: args.subject, body: body, replyTo: args.replyTo) { envelope in
+                try await self.confirm(envelope.confirmation(from: address), for: request, always: true)
+            }
         default:
-            throw Failure("invalid_args", "action must be accounts, search, read or send.")
+            throw Failure.unknownMailAction
         }
     }
     #endif
@@ -287,7 +293,7 @@ final class AppleData {
 
     private func time(_ text: String?, _ name: String) throws -> (date: Date, dayOnly: Bool)? {
         guard let text, !text.isEmpty else { return nil }
-        guard let parsed = Self.parse(text) else { throw Failure("invalid_args", "\(name) must be local time YYYY-MM-DDTHH:MM or a day YYYY-MM-DD.") }
+        guard let parsed = Self.parse(text) else { throw Failure.invalidTime(name) }
         return parsed
     }
 
@@ -306,17 +312,12 @@ final class AppleData {
         case "add_reminder": return try await addReminder(request)
         case "list_reminders": return try await listReminders(request.args)
         case "complete_reminder": return try await completeReminder(request)
-        default: throw Failure("invalid_args", "Unknown action. Use one of: add_event, find_events, add_reminder, list_reminders, complete_reminder.")
+        default: throw Failure.unknownCalendarAction
         }
     }
 
     private func authorizationDenied(_ service: String) -> Failure {
-        #if os(macOS)
-        let path = "System Settings › Privacy & Security › \(service)"
-        #else
-        let path = "Settings › Apps › Pallas Agent › \(service)"
-        #endif
-        return Failure("authorization_denied", "\(service) access is off. The user can allow Pallas Agent in \(path).")
+        Failure.permission(service)
     }
 
     /// Adding is fine with write access, reading needs full access. The first question asks for full access,
@@ -329,7 +330,7 @@ final class AppleData {
         }
         let granted = try await events.requestFullAccessToEvents()
         guard granted else {
-            throw Failure("authorization_denied", full ? "The user did not allow reading the calendar." : "The user did not allow adding to the calendar.")
+            throw Failure.calendarPermission(reading: full)
         }
     }
 
@@ -340,18 +341,18 @@ final class AppleData {
             throw authorizationDenied("Reminders")
         default:
             guard try await events.requestFullAccessToReminders() else {
-                throw Failure("authorization_denied", "The user did not allow Reminders access.")
+                throw Failure.remindersDenied
             }
         }
     }
 
     private func addEvent(_ request: Request) async throws -> [String: Any] {
         let args = request.args
-        guard let title = args.title, !title.isEmpty else { throw Failure("invalid_args", "Pass title.") }
-        guard let start = try time(args.start, "start") else { throw Failure("invalid_args", "Pass start, local time YYYY-MM-DDTHH:MM.") }
+        guard let title = args.title, !title.isEmpty else { throw Failure.missingTitle }
+        guard let start = try time(args.start, "start") else { throw Failure.missingStart }
         let allDay = args.allDay ?? start.dayOnly
         var end = try time(args.end, "end")?.date ?? start.date.addingTimeInterval(allDay ? 0 : 3600)
-        if end < start.date { throw Failure("invalid_args", "end is before start.") }
+        if end < start.date { throw Failure.invalidEnd }
         if allDay, end == start.date { end = start.date }
         let when = Self.shown(start.date, dayOnly: allDay)
         let step = if let location = args.location, !location.isEmpty { String(localized: "加到日历：\(title)，\(when)，\(location)") }
@@ -370,11 +371,11 @@ final class AppleData {
         event.notes = args.notes
         if let minutes = args.alarmMinutes, minutes > 0 { event.addAlarm(EKAlarm(relativeOffset: TimeInterval(-60 * minutes))) }
         guard let calendar = events.defaultCalendarForNewEvents else {
-            throw Failure("not_available", "There is no default calendar to add events to on this device.")
+            throw Failure.noCalendar
         }
         event.calendar = calendar
         do { try events.save(event, span: .thisEvent, commit: true) }
-        catch { throw Failure("save_failed", error.localizedDescription) }
+        catch { throw Failure.saveFailed }
         Log.engine.notice("apple_calendar added an event")
         return ["added": eventRow(event)]
     }
@@ -396,8 +397,8 @@ final class AppleData {
         var to = try args.to?.first.flatMap { try time($0, "to") }
         if let day = to, day.dayOnly { to = (Calendar.current.date(byAdding: .day, value: 1, to: day.date)!, true) }
         let until = to?.date ?? Calendar.current.date(byAdding: .day, value: 7, to: today)!
-        guard until > from else { throw Failure("invalid_args", "to must be after from.") }
-        guard until.timeIntervalSince(from) <= 62 * 86400 else { throw Failure("invalid_args", "The range can be at most 62 days.") }
+        guard until > from else { throw Failure.invalidDateOrder }
+        guard until.timeIntervalSince(from) <= 62 * 86400 else { throw Failure.dateRangeTooLong }
         try await eventAccess(full: true)
         try Task.checkCancellation()
         var found = events.events(matching: events.predicateForEvents(withStart: from, end: until, calendars: nil))
@@ -413,14 +414,14 @@ final class AppleData {
         let lists = events.calendars(for: .reminder)
         guard let list = lists.first(where: { $0.title.caseInsensitiveCompare(name) == .orderedSame })
                 ?? lists.first(where: { $0.title.localizedCaseInsensitiveContains(name) }) else {
-            throw Failure("not_found", "No Reminders list is called \(name). Lists: " + lists.map(\.title).joined(separator: ", "))
+            throw Failure.missingList(name, available: lists.map(\.title))
         }
         return list
     }
 
     private func addReminder(_ request: Request) async throws -> [String: Any] {
         let args = request.args
-        guard let title = args.title, !title.isEmpty else { throw Failure("invalid_args", "Pass title.") }
+        guard let title = args.title, !title.isEmpty else { throw Failure.missingTitle }
         let due = try time(args.due, "due")
         let step = if let due { String(localized: "加到提醒事项：\(title)，\(Self.shown(due.date, dayOnly: due.dayOnly))") }
             else { String(localized: "加到提醒事项：\(title)") }
@@ -432,7 +433,7 @@ final class AppleData {
         reminder.title = title
         reminder.notes = args.notes
         guard let list = try reminderList(named: args.list) ?? events.defaultCalendarForNewReminders() else {
-            throw Failure("not_available", "There is no default Reminders list on this device.")
+            throw Failure.noReminderList
         }
         reminder.calendar = list
         if let due {
@@ -448,7 +449,7 @@ final class AppleData {
         default: break
         }
         do { try events.save(reminder, commit: true) }
-        catch { throw Failure("save_failed", error.localizedDescription) }
+        catch { throw Failure.saveFailed }
         Log.engine.notice("apple_calendar added a reminder")
         return ["added": reminderRow(reminder)]
     }
@@ -484,17 +485,17 @@ final class AppleData {
 
     private func completeReminder(_ request: Request) async throws -> [String: Any] {
         let args = request.args
-        guard let id = args.id, !id.isEmpty else { throw Failure("invalid_args", "Pass id from list_reminders.") }
+        guard let id = args.id, !id.isEmpty else { throw Failure.missingReminderID }
         try await reminderAccess()
         try Task.checkCancellation()
         guard let reminder = events.calendarItem(withIdentifier: id) as? EKReminder else {
-            throw Failure("not_found", "No reminder has this id; call list_reminders again.")
+            throw Failure.unknownReminder
         }
         try await confirm(String(localized: "把提醒「\(reminder.title ?? "")」标为完成"), for: request)
         try Task.checkCancellation()
         reminder.isCompleted = true
         do { try events.save(reminder, commit: true) }
-        catch { throw Failure("save_failed", error.localizedDescription) }
+        catch { throw Failure.saveFailed }
         return ["completed": reminderRow(reminder)]
     }
 
@@ -517,7 +518,7 @@ final class AppleData {
             throw authorizationDenied("Contacts")
         default:
             guard (try? await contacts.requestAccess(for: .contacts)) == true else {
-                throw Failure("authorization_denied", "The user did not allow Contacts access.")
+                throw Failure.contactsDenied
             }
             #if os(iOS)
             if #available(iOS 18.0, *) { return type(of: contacts).authorizationStatus(for: .contacts) == .limited }
@@ -557,7 +558,7 @@ final class AppleData {
     }
 
     private func findContacts(_ args: Args) async throws -> [String: Any] {
-        guard let query = args.query, !query.isEmpty else { throw Failure("invalid_args", "Pass query: a name, phone number or email.") }
+        guard let query = args.query, !query.isEmpty else { throw Failure.missingContactQuery }
         let limit = min(max(args.limit ?? 5, 1), 20)
         let limited = try await contactAccess()
         try Task.checkCancellation()
@@ -585,11 +586,106 @@ final class AppleData {
         return data
     }
 
+    // MARK: apple_photos
+
+    #if os(iOS)
+    /// At most this many files per call.
+    static let photoLimit = 20
+
+    struct MediaFile: Sendable {
+        let url: URL
+        let kind: PHAssetResourceType
+        /// The path as the model gave it, for the result.
+        let shown: String
+    }
+
+    /// Images and videos from the workspace or the chat attachments into Photos, so another app's photo
+    /// picker finds them (posting a video with iphone_screen, for one). One change: all or nothing.
+    private func savePhotos(_ request: Request) async throws -> [String: Any] {
+        let args = request.args
+        guard (args.action ?? "save") == "save" else { throw Failure.unknownPhotosAction }
+        let given = (args.paths ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !given.isEmpty else { throw Failure.missingPhotoPaths }
+        guard given.count <= Self.photoLimit else { throw Failure.tooManyPhotos }
+        let files = try given.map {
+            try Self.mediaFile($0, workspace: URL.documentsDirectory.appending(path: "workspace"),
+                               attachments: URL.applicationSupportDirectory.appending(path: "DSH/attachments"))
+        }
+        // iOS's own question first: a refusal there must not use up the person's 允许.
+        var status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        if status == .notDetermined { status = await PHPhotoLibrary.requestAuthorization(for: .addOnly) }
+        guard status == .authorized || status == .limited else { throw Failure.permission("Photos") }
+        try Task.checkCancellation()
+        var names = files.prefix(5).map(\.url.lastPathComponent)
+        if files.count > names.count { names.append("…") }
+        let step = String(localized: "存到照片：\(ListFormatter.localizedString(byJoining: names))")
+        try await confirm(step, for: request)
+        try Task.checkCancellation()
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                for file in files {
+                    let creation = PHAssetCreationRequest.forAsset()
+                    // Dated now, not when it was shot: pickers list Recents newest first.
+                    creation.creationDate = Date()
+                    let options = PHAssetResourceCreationOptions()
+                    options.originalFilename = file.url.lastPathComponent
+                    creation.addResource(with: file.kind, fileURL: file.url, options: options)
+                }
+            }
+        } catch {
+            throw Failure.photoSaveFailed
+        }
+        return ["saved": files.map { ["file": $0.shown, "type": $0.kind == .video ? "video" : "image"] },
+                "where": "first in Recents"]
+    }
+
+    /// A path the model gave: `/root/workspace/…` (the Linux view), an absolute path, or one relative to the
+    /// workspace. It has to stay inside the workspace or the attachment store and be an image or a video.
+    nonisolated static func mediaFile(_ given: String, workspace: URL, attachments: URL) throws -> MediaFile {
+        let alias = "/root/workspace"
+        let url: URL
+        if given == alias || given.hasPrefix(alias + "/") {
+            url = workspace.appending(path: String(given.dropFirst(alias.count)))
+        } else if given.hasPrefix("/") {
+            url = URL(fileURLWithPath: given)
+        } else {
+            url = workspace.appending(path: given)
+        }
+        let real = resolved(url)
+        let inside = [workspace, attachments].contains { root in
+            let base = resolved(root).path
+            return real.path.hasPrefix(base.hasSuffix("/") ? base : base + "/")
+        }
+        guard inside else { throw Failure.photoOutside(given) }
+        guard (try? real.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+            throw Failure.photoMissing(given)
+        }
+        let type = UTType(filenameExtension: real.pathExtension.lowercased())
+        if type?.conforms(to: .image) == true { return MediaFile(url: real, kind: .photo, shown: given) }
+        if type?.conforms(to: .movie) == true { return MediaFile(url: real, kind: .video, shown: given) }
+        throw Failure.photoUnsupported(given)
+    }
+
+    /// Symlinks resolved through the deepest folder that exists: a missing file's path is otherwise left
+    /// as given (/var, not /private/var) and would look outside the workspace instead of missing.
+    nonisolated static func resolved(_ url: URL) -> URL {
+        var existing = url.standardizedFileURL
+        var tail: [String] = []
+        while !FileManager.default.fileExists(atPath: existing.path), existing.path != "/" {
+            tail.insert(existing.lastPathComponent, at: 0)
+            existing = existing.deletingLastPathComponent()
+        }
+        var real = existing.resolvingSymlinksInPath()
+        for part in tail { real.append(path: part) }
+        return real.standardizedFileURL
+    }
+    #endif
+
     // MARK: compose_message
 
     private func compose(_ args: Args, owner: UUID) async throws -> [String: Any] {
         let to = (args.to ?? []).filter { !$0.isEmpty }
-        guard !to.isEmpty else { throw Failure("invalid_args", "Pass to: at least one recipient.") }
+        guard !to.isEmpty else { throw Failure.missingRecipient }
         #if os(macOS)
         try Task.checkCancellation()
         return try await MacMessageDraft.open(args, recipients: to)
@@ -598,7 +694,7 @@ final class AppleData {
         let composer = Composer(owner: owner)
         switch args.kind {
         case "sms":
-            guard MFMessageComposeViewController.canSendText() else { throw Failure("not_available", "This iPhone cannot send text messages.") }
+            guard MFMessageComposeViewController.canSendText() else { throw Failure.smsUnavailable }
             let form = MFMessageComposeViewController()
             form.recipients = to
             form.body = args.body
@@ -606,7 +702,7 @@ final class AppleData {
             controller = form
         case "email":
             guard MFMailComposeViewController.canSendMail() else {
-                throw Failure("not_available", "No email account is set up in the Mail app on this iPhone.")
+                throw Failure.systemMailUnavailable
             }
             let form = MFMailComposeViewController()
             form.setToRecipients(to)
@@ -615,12 +711,12 @@ final class AppleData {
             form.setMessageBody(args.body ?? "", isHTML: false)
             form.mailComposeDelegate = composer
             controller = form
-        default: throw Failure("invalid_args", "kind must be sms or email.")
+        default: throw Failure.invalidMessageKind
         }
         // A form still open from an earlier request closes first; presenting over one that is closing fails.
         if let earlier = self.composer { self.composer = nil; await earlier.close(.cancelled) }
         guard let presenter = await Self.settledPresenter() else {
-            throw Failure("not_available", "Pallas Agent is not in front, so the form cannot open. Ask the user to open Pallas Agent and try again.")
+            throw Failure.formNeedsForeground
         }
         self.composer = composer
         controller.presentationController?.delegate = composer
@@ -628,9 +724,9 @@ final class AppleData {
         if self.composer === composer { self.composer = nil }
         switch result {
         case .sent: return ["result": "sent"]
-        case .saved: return ["result": "saved", "note": "The user saved the email as a draft; it was not sent."]
-        case .cancelled: return ["result": "cancelled", "note": "The user closed the form without sending."]
-        case .failed(let why): throw Failure("send_failed", why)
+        case .saved: return ["result": "saved", "note": AppPrompts.savedMailDraft]
+        case .cancelled: return ["result": "cancelled", "note": AppPrompts.closedMessageForm]
+        case .failed: throw Failure.sendFailed
         }
         #endif
     }
@@ -664,7 +760,7 @@ final class AppleData {
 @MainActor
 private final class Composer: NSObject, MFMessageComposeViewControllerDelegate, MFMailComposeViewControllerDelegate,
     UIAdaptivePresentationControllerDelegate {
-    enum Result { case sent, saved, cancelled, failed(String) }
+    enum Result { case sent, saved, cancelled, failed }
 
     let owner: UUID
     private weak var form: UIViewController?
@@ -680,7 +776,7 @@ private final class Composer: NSObject, MFMessageComposeViewControllerDelegate, 
             presenter.present(controller, animated: true) { [weak self] in
                 guard let self else { return }
                 guard controller.presentingViewController != nil else {
-                    self.end(.failed("The form could not open over Pallas Agent."))
+                    self.end(.failed)
                     return
                 }
                 self.watch(controller)
@@ -735,7 +831,7 @@ private final class Composer: NSObject, MFMessageComposeViewControllerDelegate, 
         MainActor.assumeIsolated {
             switch result {
             case .sent: dismiss(.sent)
-            case .failed: dismiss(.failed("Messages could not send it."))
+            case .failed: dismiss(.failed)
             default: dismiss(.cancelled)
             }
         }
@@ -746,7 +842,7 @@ private final class Composer: NSObject, MFMessageComposeViewControllerDelegate, 
             switch result {
             case .sent: dismiss(.sent)
             case .saved: dismiss(.saved)
-            case .failed: dismiss(.failed(error?.localizedDescription ?? "Mail could not send it."))
+            case .failed: dismiss(.failed)
             default: dismiss(.cancelled)
             }
         }

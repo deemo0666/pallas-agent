@@ -491,7 +491,7 @@ struct TranscriptPanel: View {
                 Button { publish() } label: {
                     ZStack {
                         Text("生成链接").fontWeight(.semibold).opacity(busy ? 0 : 1)
-                        if busy { ProgressView().tint(.white) }
+                        if busy { ProgressView().tint(ChatColors.muted) }
                     }.frame(maxWidth: .infinity, minHeight: 36)
                 }.prominentButton().buttonBorderShape(.capsule).controlSize(.large)
                     .disabled(busy || file == nil || service.isEmpty || stopped != nil)
@@ -1041,6 +1041,7 @@ private struct ShareCardContent {
         switch tool {
         case "web_search": (String(localized: "联网搜索"), "magnifyingglass")
         case "web_fetch", "browser_open": (String(localized: "打开网页"), "globe")
+        case "browser_read", "browser_click", "browser_type", "browser_back", "browser_run_js": (String(localized: "操作网页"), "globe")
         case "bash", "pwsh": (String(localized: "运行命令"), "terminal")
         case "read", "read_image", "grep", "glob": (String(localized: "读取文件"), "doc.text")
         case "write", "edit", "str_replace_editor": (String(localized: "修改文件"), "pencil")
@@ -1183,8 +1184,9 @@ private struct ShareCardView: View {
                 if !pictures.isEmpty {
                     HStack(spacing: 6) {
                         ForEach(pictures.prefix(4).indices, id: \.self) { i in
-                            Image(platformImage: pictures[i]).resizable().scaledToFill().frame(width: 84, height: 84)
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                            Color.clear.aspectRatio(1, contentMode: .fit)
+                                .overlay { Image(platformImage: pictures[i]).resizable().scaledToFill() }
+                                .clipShape(RoundedRectangle(cornerRadius: 12)).frame(maxWidth: 84)
                         }
                     }
                 }
@@ -1438,7 +1440,7 @@ private struct ShareSaveBar: View {
             }.buttonStyle(.bordered).accessibilityIdentifier("shareSave")
             Button(action: share) {
                 HStack(spacing: 6) {
-                    if work == .sharing { ProgressView().tint(.white) } else { Image(systemName: "square.and.arrow.up") }
+                    if work == .sharing { ProgressView().tint(ChatColors.muted) } else { Image(systemName: "square.and.arrow.up") }
                     Text("分享").lineLimit(1)
                 }.frame(maxWidth: .infinity, minHeight: 36)
             }.prominentButton().accessibilityIdentifier("shareSend")

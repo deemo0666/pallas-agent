@@ -53,7 +53,12 @@ final class SidePanels {
     private(set) var quickShown = false
 
     @ObservationIgnored private var runs: [Side: Run] = [:]
-    @ObservationIgnored private var link: CADisplayLink?
+    @ObservationIgnored private let linkBox = LinkBox()
+
+    private final class LinkBox {
+        var link: CADisplayLink?
+        deinit { link?.invalidate() }
+    }
 
     private struct Run {
         let start: CFTimeInterval
@@ -139,14 +144,15 @@ final class SidePanels {
 
     private func run(_ side: Side, _ step: @escaping (Double) -> (CGFloat, Bool)) {
         runs[side] = Run(start: CACurrentMediaTime(), step: step)
-        guard link == nil else { return }
+        guard linkBox.link == nil else { return }
         let ticker = FrameTicker { [weak self] link in
-            MainActor.assumeIsolated { self?.tick(link.targetTimestamp) }
+            guard let self else { link.invalidate(); return }
+            MainActor.assumeIsolated { self.tick(link.targetTimestamp) }
         }
         let link = CADisplayLink(target: ticker, selector: #selector(FrameTicker.step(_:)))
         link.preferredFrameRateRange = PerformanceSettings.shared.panelFrameRange
         link.add(to: .main, forMode: .common)
-        self.link = link
+        linkBox.link = link
     }
 
     private func tick(_ now: CFTimeInterval) {
@@ -164,8 +170,8 @@ final class SidePanels {
     }
 
     private func stopLink() {
-        link?.invalidate()
-        link = nil
+        linkBox.link?.invalidate()
+        linkBox.link = nil
     }
 
     static func dismissKeyboard() {
@@ -303,8 +309,8 @@ struct SidePanelSwipe: UIViewRepresentable {
         private var touchIsOnControl: Bool {
             var view = touchView
             while let current = view {
-                if current is UIControl { return true }
-                if let text = current as? UITextView, text.isFirstResponder { return true }
+                if current is UIControl || current is UITextSelectionHandleView { return true }
+                if let text = current as? UITextView, text.isFirstResponder || text.selectedRange.length > 0 { return true }
                 view = current.superview
             }
             return false

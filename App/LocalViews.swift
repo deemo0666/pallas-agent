@@ -5,7 +5,7 @@ import WebKit
 // MARK: - 设置
 
 /// The hub's categories, each a page of its own. The raw values name the rows for UI tests
-/// (`settingsGroup.<raw>`) and keep their old spelling: `ai` is 对话, `hosts` is 高级.
+/// (`settingsGroup.<raw>`) and keep their old spelling: `ai` is 权限 (all the permissions, one page), `hosts` is 高级.
 enum SettingsCategory: String, CaseIterable, Identifiable {
     case account, abilities, ai, appearance, general, help, hosts
     var id: String { rawValue }
@@ -13,7 +13,7 @@ enum SettingsCategory: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .account: String(localized: "账号与模型")
-        case .ai: String(localized: "对话")
+        case .ai: String(localized: "权限")
         case .abilities: String(localized: "能力")
         case .appearance: String(localized: "外观")
         case .general: String(localized: "通用")
@@ -53,6 +53,8 @@ struct PreferencesView: View {
     /// 手机操控页的「去插件市场」和「回到对话里说一句」，由外壳接上。
     var openPluginMarket: (() -> Void)? = nil
     var askInChat: ((String) -> Void)? = nil
+    /// Sends a sentence in the chat on this phone and shows the chat: 开通手机操控 from 手机操控 and its plugin.
+    var sendInChat: ((String) -> Void)? = nil
     /// 本机运行 switched on or off: the shell connects to it or lets it go.
     var engineChanged: ((Bool) -> Void)? = nil
     /// The host in use is this phone's own engine.
@@ -68,6 +70,8 @@ struct PreferencesView: View {
     @AppStorage("settingsSearchRecent") private var recentText = ""
     @Environment(\.scenePhase) private var scenePhase
     @State private var query = ""
+    /// The search field shows once the magnifier in the top-right corner is tapped, as the drawer's does.
+    @State private var searchOpen = false
     @FocusState private var searchFocused: Bool
     @State private var route: SettingsTarget?
     @State private var category: SettingsCategory?
@@ -85,10 +89,10 @@ struct PreferencesView: View {
 
     private var host: Harness? { remote.connection }
     private var hostLabel: String { hostName ?? String(localized: "我的电脑") }
-    private var searching: Bool { searchFocused || !query.isEmpty }
+    private var searching: Bool { searchOpen || searchFocused || !query.isEmpty }
     private var recent: [String] { recentText.split(separator: "\n").map(String.init) }
     private var hostCount: Int {
-        ((try? JSONDecoder().decode([HostProfile].self, from: profileData)) ?? []).count
+        HostProfileCache.decode(profileData).count
     }
     /// Computers and paired phones / iPads, for 我的设备.
     private var deviceCount: Int {
@@ -102,20 +106,25 @@ struct PreferencesView: View {
     var body: some View {
         GeometryReader { proxy in
             let column = SplitLayout.column(for: proxy.size, regular: sizeClass == .regular)
-            Group {
-                if let column {
-                    HStack(spacing: 0) {
-                        hubColumn.frame(width: column)
-                        Rectangle().fill(ChatColors.line).frame(width: 0.5).ignoresSafeArea(edges: .bottom)
-                        splitDetail.frame(maxWidth: .infinity)
-                    }
-                } else {
-                    hubColumn
+            HStack(spacing: 0) {
+                hubColumn.frame(width: column)
+                if column != nil {
+                    Rectangle().fill(ChatColors.line).frame(width: 0.5).ignoresSafeArea(edges: .bottom)
+                    splitDetail.frame(maxWidth: .infinity)
                 }
             }.onChange(of: column != nil, initial: true) { _, on in split = on }
         }
         .settingsPage(String(localized: "设置"))
         .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    searchOpen = true
+                    Task { try? await Task.sleep(for: .milliseconds(80)); searchFocused = true }
+                } label: { LineGlyph(name: "search", size: 20) }
+                    .accessibilityLabel("搜索设置").accessibilityIdentifier("settingsSearch")
+            }
+        }
         .navigationDestination(item: $route) { destination($0) }
         .navigationDestination(item: $category) { categoryPage($0) }
         .task(id: host.map { ObjectIdentifier($0) }) { await loadFacts() }
@@ -129,8 +138,7 @@ struct PreferencesView: View {
     private var hubColumn: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                searchField.padding(.bottom, 14)
-                if searching { searchResults } else { hub }
+                if searching { searchField.padding(.bottom, 14); searchResults } else { hub }
             }.padding(.horizontal, 16).padding(.bottom, 20)
         }
         .scrollDismissesKeyboard(.interactively)
@@ -139,7 +147,7 @@ struct PreferencesView: View {
     /// The right column of the split view: the chosen category's rows (外观 is its own page).
     @ViewBuilder private var splitDetail: some View {
         if selected == .appearance {
-            ThemeSettings()
+            ThemeSettings(embedded: true)
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
@@ -166,7 +174,7 @@ struct PreferencesView: View {
             }.padding(.horizontal, 14).frame(minHeight: 44)
                 .background(ChatColors.segmentWell, in: Capsule())
             if searching {
-                Button("取消") { query = ""; searchFocused = false }.buttonStyle(.plain).foregroundStyle(Color.accentColor)
+                Button("取消") { query = ""; searchFocused = false; searchOpen = false }.buttonStyle(.plain).foregroundStyle(Color.accentColor)
             }
         }
     }
@@ -174,14 +182,16 @@ struct PreferencesView: View {
     @ViewBuilder private var searchResults: some View {
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             SettingsCard(title: String(localized: "常用")) {
-                HStack(spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
                     ForEach([String(localized: "深色模式"), String(localized: "权限"), String(localized: "字号")], id: \.self) { word in
                         Button { query = word } label: {
                             Text(word).font(.subheadline).padding(.horizontal, 14).frame(minHeight: 34)
                                 .background(ChatColors.segmentWell, in: Capsule())
                         }.buttonStyle(.plain)
                     }
-                }.padding(12)
+                    }.padding(12)
+                }
             }
             if !recent.isEmpty {
                 SettingsCard(title: String(localized: "最近")) {
@@ -221,7 +231,7 @@ struct PreferencesView: View {
     private func open(_ spot: SettingsSpot) {
         let word = query.trimmingCharacters(in: .whitespacesAndNewlines)
         recentText = ([word] + recent.filter { $0 != word }).prefix(5).joined(separator: "\n")
-        query = ""; searchFocused = false
+        query = ""; searchFocused = false; searchOpen = false
         switch spot.target {
         case .textSize, .foldTurns: if split { selected = .appearance } else { route = .theme }
         case .engine: if split { selected = .hosts } else { category = .hosts }
@@ -241,7 +251,11 @@ struct PreferencesView: View {
                 let value = categoryValue(group)
                 let chosen = split && selected == group
                 Button {
-                    if split { selected = group } else if group == .appearance { route = .theme } else { category = group }
+                    if split { selected = group }
+                    else if group == .appearance { route = .theme }
+                    // 权限 is one page: it opens straight away.
+                    else if group == .ai { route = .permission }
+                    else { category = group }
                 } label: {
                     SettingsRowLabel(symbol: group.symbol, title: group.title, value: value.text,
                                      valueColor: value.color, dot: value.dot, chevron: !split, selected: chosen).padding(.horizontal, 16)
@@ -269,7 +283,8 @@ struct PreferencesView: View {
         case .help:
             if let newer = UpdateChecker.shared.newer { (String(localized: "有新版 ") + newer.version, Color.accentColor, nil) }
             else { (version, nil, nil) }
-        case .ai, .abilities, .general, .hosts: (nil, nil, nil)
+        case .ai: (facts.permission, facts.permissionRisky ? SettingsStyle.warning : nil, nil)
+        case .abilities, .general, .hosts: (nil, nil, nil)
         }
     }
 
@@ -282,9 +297,14 @@ struct PreferencesView: View {
             stateCell("key", String(localized: "账号"),
                       signedIn ? String(localized: "已登录") : thirdPartyCount > 0 ? String(localized: "已填 API Key") : String(localized: "去登录"),
                       pending: !signedIn && thirdPartyCount == 0) {
-            route = onPhone && claudeSignedIn && !account.signedIn && !chatGPT.signedIn ? .claude
-                : onPhone && !account.signedIn ? .chatGPT : .account
-        }
+                if !signedIn && thirdPartyCount > 0 { route = .thirdParty; return }
+                if !signedIn {
+                    if split { selected = .account } else { category = .account }
+                    return
+                }
+                route = onPhone && claudeSignedIn && !account.signedIn && !chatGPT.signedIn ? .claude
+                    : onPhone && !account.signedIn ? .chatGPT : .account
+            }
                 .accessibilityIdentifier("setupAccount")
             stateCell("desktop", String(localized: "我的设备"),
                       onComputer ? String(localized: "已连接 ") + hostLabel : deviceCount > 0 ? String(localized: "\(deviceCount) 台") : String(localized: "去连接"),
@@ -346,6 +366,8 @@ struct PreferencesView: View {
             SettingsDivider()
             link(.models, "spark", String(localized: "模型")).accessibilityIdentifier("settingsModels")
         case .abilities:
+            link(.plugins, "blocks", String(localized: "插件"), value: facts.plugins.flatMap { $0 > 0 ? String(localized: "\($0) 个") : nil })
+            SettingsDivider()
             Button { openRemoteHosts?() } label: {
                 SettingsRowLabel(symbol: "desktop", title: String(localized: "我的设备"),
                                  value: deviceCount > 0 ? String(localized: "\(deviceCount) 台") : nil).padding(.horizontal, 16)
@@ -356,8 +378,6 @@ struct PreferencesView: View {
             #endif
             SettingsDivider()
             link(.webSearch, "globe", String(localized: "联网搜索"))
-            SettingsDivider()
-            link(.plugins, "blocks", String(localized: "插件"), value: facts.plugins.flatMap { $0 > 0 ? String(localized: "\($0) 个") : nil })
             if EmbeddedEngine.available {
                 SettingsDivider()
                 link(.memory, "brain", String(localized: "记忆"), value: MemoryFiles.phone.settings().enabled ? String(localized: "已开启") : String(localized: "未开启"))
@@ -378,6 +398,8 @@ struct PreferencesView: View {
             link(.notifications, "bell", String(localized: "通知"), value: notifyValue.text, valueColor: notifyValue.color)
             SettingsDivider()
             link(.privacy, "share", String(localized: "隐私与分享"))
+            SettingsDivider()
+            link(.storage, "box", String(localized: "存储空间")).accessibilityIdentifier("settingsStorage")
         case .help:
             link(.about, "info", String(localized: "关于"), value: UpdateChecker.shared.newer.map { String(localized: "有新版 ") + $0.version } ?? version)
         case .hosts:
@@ -437,6 +459,10 @@ struct PreferencesView: View {
         facts = next
     }
 
+    private func pluginsScreen(_ host: Harness) -> HostPluginsScreen {
+        HostPluginsScreen(host: host)
+    }
+
     @ViewBuilder private func destination(_ target: SettingsTarget) -> some View {
         switch target {
         case .account: DeepSeekAccountPage()
@@ -450,7 +476,7 @@ struct PreferencesView: View {
             if let host { HostWebSearchPage(host: host) }
             else { OfflineFeaturePage(title: String(localized: "联网搜索")) }
         case .plugins:
-            if let host { HostPluginsScreen(host: host).navigationTitle("插件") } else { OfflineFeaturePage(title: String(localized: "插件")) }
+            if let host { pluginsScreen(host).navigationTitle("插件") } else { OfflineFeaturePage(title: String(localized: "插件")) }
         case .folders: AuthorizedFoldersPage()
         case .theme: ThemeSettings()
         case .interface, .enterSends, .quickPanel, .tableTint: InterfaceSettings()
@@ -464,6 +490,7 @@ struct PreferencesView: View {
             #endif
         case .performance: PerformanceSettingsPage()
         case .engineStatus: EngineStatusPage(remote: remote)
+        case .storage: StoragePage(host: host)
         case .diagnostics: DiagnosticsPage(remote: remote)
         case .sharedLinks: SharedLinksView()
         case .engineParams:
@@ -498,8 +525,7 @@ struct LanguageRow: View {
         .buttonStyle(SettingsRowStyle())
         .accessibilityIdentifier("settingsLanguage")
         .alert(String(localized: "重新打开 Pallas Agent 后切换语言"), isPresented: $relaunch) {
-            Button(String(localized: "稍后"), role: .cancel) {}
-            Button(String(localized: "退出 App")) { exit(0) }
+            Button("稍后", role: .cancel) {}
         }
         .onAppear { choice = AppLanguageChoice.current }
     }

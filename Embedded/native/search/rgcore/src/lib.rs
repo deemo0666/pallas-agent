@@ -33,10 +33,19 @@ pub mod io;
 
 /// Runs ripgrep with `args` (without the program name) in `context`, and returns its exit
 /// status. Runs are one at a time: ripgrep keeps some state in statics.
+struct ResetContext;
+
+impl Drop for ResetContext {
+    fn drop(&mut self) {
+        io::set(None);
+    }
+}
+
 pub fn run_in(args: Vec<std::ffi::OsString>, context: std::sync::Arc<io::Context>) -> u8 {
     let _run = io::RUN.lock().unwrap_or_else(|e| e.into_inner());
     messages::reset();
     io::set(Some(context));
+    let _reset = ResetContext;
     let code = match run(flags::parse(args)) {
         Ok(code) => code,
         Err(err) => {

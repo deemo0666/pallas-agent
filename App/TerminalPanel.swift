@@ -31,6 +31,20 @@ final class ShellAttachment: ObservableObject {
     private var maxInput = 65536
     private var maxQueued = 262144
     private var preferredSize: (cols: Int, rows: Int)?
+
+    /// SwiftTerm calculates the actual font grid when its frame changes, including before the first attach.
+    func measureViewport(_ size: CGSize, fontSize: Double) {
+        guard active == nil, screen.superview == nil, size.width > 0, size.height > 100 else { return }
+        screen.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        #if os(iOS)
+        let chrome: CGFloat = 44 + 52
+        #else
+        let chrome: CGFloat = 44
+        #endif
+        screen.frame = CGRect(origin: .zero, size: CGSize(width: size.width, height: size.height - chrome))
+        let grid = screen.getTerminal()
+        preferredSize = (grid.cols, grid.rows)
+    }
     private var frameLimit = Int.max
     private var queuedBytes = 0
     private var closed = false
@@ -72,7 +86,7 @@ final class ShellAttachment: ObservableObject {
         let generation = selectionGeneration
         do {
             let id = UUID().uuidString
-            var request: Object = ["id": id, "cols": 80, "rows": 24]
+            var request: Object = ["id": id, "cols": preferredSize?.cols ?? screen.getTerminal().cols, "rows": preferredSize?.rows ?? screen.getTerminal().rows]
             if let shellPath { request["shellPath"] = shellPath }
             _ = try await host.rpc("terminal/create", args: ["agentId": host.sessionID, "request": request])
             guard generation == selectionGeneration, !closed else { creating = false; return }
@@ -108,6 +122,7 @@ final class ShellAttachment: ObservableObject {
             if retained[id] == nil {
                 let hold = try await host.stream("terminal/retain", args: ["sessionId": host.sessionID, "id": id])
                 guard generation == selectionGeneration else { hold.cancel(); return }
+                retained.removeValue(forKey: id)?.cancel()
                 retained[id] = hold
                 do {
                     let first = try await hold.next()
@@ -135,14 +150,18 @@ final class ShellAttachment: ObservableObject {
                     if let window = frame["inputWindow"] as? Object, let limit = window["maxBytes"] as? Int {
                         frameLimit = max(1, limit - (window["frameOverheadBytes"] as? Int ?? 0))
                     }
+                    let serverSize: (Int, Int)?
                     if let info = frame["info"] as? Object, let cols = info["cols"] as? Int, let rows = info["rows"] as? Int {
-                        let target = preferredSize ?? (cols, rows)
-                        screen.getTerminal().resize(cols: max(2, min(target.0, 1000)), rows: max(1, min(target.1, 500)))
-                        if preferredSize != nil, target != (cols, rows) {
-                            enqueue(["type": "resize", "cols": target.0, "rows": target.1])
-                        }
+                        serverSize = (cols, rows)
+                        screen.getTerminal().resize(cols: max(2, min(cols, 1000)), rows: max(1, min(rows, 500)))
+                    } else {
+                        serverSize = nil
                     }
                     screen.feed(text: "\u{001B}c" + (frame["screen"] as? String ?? ""))
+                    if let target = preferredSize, let serverSize, target != serverSize {
+                        screen.getTerminal().resize(cols: max(2, min(target.0, 1000)), rows: max(1, min(target.1, 500)))
+                        enqueue(["type": "resize", "cols": target.0, "rows": target.1])
+                    }
                     screen.getTerminal().setCursorStyle(.steadyBlock)
                 case "output": screen.feed(text: frame["data"] as? String ?? "")
                 case "state": updateState(frame)
@@ -167,7 +186,13 @@ final class ShellAttachment: ObservableObject {
             state = info["state"] as? String ?? ""
             exitCode = (info["exitCode"] as? NSNumber)?.intValue
         }
-        if !writable { pending.removeAll(); queuedBytes = 0 }
+        if !writable {
+            pending.removeAll()
+            queuedBytes = 0
+            index = ack
+            sender?.cancel()
+            sender = nil
+        }
     }
 
     func resize(cols: Int, rows: Int) {
@@ -179,8 +204,8 @@ final class ShellAttachment: ObservableObject {
     /// Typed text with the armed Ctrl / Alt applied the way xterm encodes them; armed ones are used up.
     func typed(_ text: String) {
         var out = text
-        if text.unicodeScalars.count == 1, ctrl != .off || alt != .off {
-            if ctrl != .off, let scalar = text.unicodeScalars.first {
+        if text.unicodeScalars.count == 1, let scalar = text.unicodeScalars.first, scalar.value >= 0x20, scalar.value < 0x7f, ctrl != .off || alt != .off {
+            if ctrl != .off {
                 let c = scalar.value
                 let code: UInt32? = switch c {
                 case 0x61...0x7a: c - 0x60
@@ -199,6 +224,13 @@ final class ShellAttachment: ObservableObject {
 
     /// The bytes of a cursor key, in the mode the program asked for.
     func cursor(_ key: Character) {
+        let modifier = 1 + (alt == .off ? 0 : 2) + (ctrl == .off ? 0 : 4)
+        if modifier != 1 {
+            enqueue(["type": "write", "data": "\u{1B}[1;\(modifier)\(key)"])
+            if ctrl == .armed { ctrl = .off }
+            if alt == .armed { alt = .off }
+            return
+        }
         let application = screen.getTerminal().applicationCursor
         typed((application ? "\u{1B}O" : "\u{1B}[") + String(key))
     }
@@ -318,6 +350,7 @@ struct TerminalPanel: View {
                     Spacer()
                     Button { composing.toggle(); enteringCommand = composing } label: { Label(String(localized: "输入命令"), systemImage: "keyboard").labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) }.disabled(!shell.writable)
                     Menu {
+                        Stepper(String(localized: "终端字号 \(Int(fontSize))"), value: $fontSize, in: 9...26)
                         Button { if let text = shell.screen.getSelection() { PlatformPasteboard.copy(text); copied = true } } label: { Label(String(localized: "复制"), systemImage: "doc.on.doc") }
                         Button { if let text = PlatformPasteboard.text { shell.enqueue(["type": "write", "data": text]) } } label: { Label(String(localized: "粘贴"), systemImage: "doc.on.clipboard") }
                             .disabled(!shell.writable)
@@ -390,18 +423,21 @@ struct TerminalPanel: View {
                     }
                 }
             }
-        }.task {
+        }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { shell.measureViewport($0, fontSize: fontSize) }
+        .task {
             await shell.prepare(host)
             guard !Task.isCancelled, shell.notice == nil else { return }
             if let row = shell.terminals.first(where: { $0["state"] as? String == "running" }) ?? shell.terminals.first, let id = row["id"] as? String {
                 await shell.attach(host, id: id)
             } else { await shell.create(host) }
         }.onDisappear { shell.finish() }
+        .onChange(of: shell.active) { _, _ in renaming = nil; composing = false; enteringCommand = false }
         .confirmationDialog(closing.map { String(localized: "关闭「") + name($0) + String(localized: "」？") } ?? "", isPresented: Binding(get: { closing != nil }, set: { if !$0 { closing = nil } }),
                             titleVisibility: .visible, presenting: closing) { id in
             Button(String(localized: "关闭"), role: .destructive) { Task { await shell.destroy(host, id: id) } }
         } message: { _ in Text(String(localized: "里面的进程会结束")) }
-        .alert(String(localized: "重命名终端"), isPresented: Binding(get: { renaming != nil && shell.active != nil }, set: { if !$0 { renaming = nil } })) {
+        .alert(String(localized: "重命名终端"), isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField(String(localized: "终端名称"), text: $title)
             Button("保存") {
                 if let id = renaming { let value = title; Task { await shell.rename(host, id: id, title: value) } }
@@ -455,6 +491,13 @@ struct TerminalPanel: View {
     private var keyRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
+                #if os(iOS)
+                Button {
+                    enteringCommand = false; composing = false
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                } label: { Image(systemName: "keyboard.chevron.compact.down").frame(width: 44, height: 44) }
+                    .accessibilityLabel("收起键盘")
+                #endif
                 key("Esc") { shell.typed("\u{1B}") }
                 key("Tab") { shell.typed("\t") }
                 modifier("Ctrl", state: shell.ctrl) { shell.ctrl = $0 }
@@ -471,7 +514,7 @@ struct TerminalPanel: View {
     private func key(_ label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(label).font(.system(.callout, design: .monospaced)).foregroundStyle(ChatColors.ink)
-                .frame(minWidth: 40, minHeight: 34).background(ChatColors.chip, in: RoundedRectangle(cornerRadius: 8))
+                .frame(minWidth: 44, minHeight: 44).background(ChatColors.chip, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ChatColors.line, lineWidth: 0.6))
         }.buttonStyle(.plain)
     }
@@ -482,7 +525,7 @@ struct TerminalPanel: View {
         let next: ShellAttachment.Modifier = on ? .off : .armed
         let traits: AccessibilityTraits = on ? [.isButton, .isSelected] : .isButton
         return Text(label).font(.system(.callout, design: .monospaced).weight(on ? .semibold : .regular))
-            .foregroundStyle(on ? Color.white : ChatColors.ink)
+            .foregroundStyle(on ? ChatColors.onAccent : ChatColors.ink)
             .frame(minWidth: 44, minHeight: 34)
             .background(fill, in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ChatColors.line, lineWidth: 0.6))

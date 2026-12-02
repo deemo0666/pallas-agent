@@ -9,7 +9,9 @@ final class ConversationIndex {
     static let shared = ConversationIndex()
     /// 设置 → 隐私与分享 → 在搜索中显示对话.
     static let searchableKey = "spotlightConversations"
-    static let activityType = "io.github.maao514.harborchat.conversation"
+    /// Declared in Info.plist (NSUserActivityTypes); each build names its own.
+    static let activityType = (Bundle.main.object(forInfoDictionaryKey: "NSUserActivityTypes") as? [String])?
+        .first { $0.hasSuffix(".conversation") } ?? (Bundle.main.bundleIdentifier ?? "pallas") + ".conversation"
     #if os(macOS)
     static let searchableByDefault = false
     #else
@@ -49,7 +51,7 @@ final class ConversationIndex {
 
     /// The host listed its conversations: replace that host's records with them.
     func update(_ rows: [HostSessionRow], scope: String) {
-        let listed = rows.filter { !$0.blank && !$0.subagent && $0.parent == nil }
+        let listed = rows.filter { !$0.blank && !$0.subagent && !$0.unlisted && $0.parent == nil }
         let ids = Set(listed.map(\.id))
         let gone = records.values.filter { $0.scope == scope && !ids.contains($0.id) }.map(\.id)
         var changed: [Record] = []

@@ -20,7 +20,7 @@ final class TaskActivity {
     private var status = PallasRecentTask.Status.done
     /// The buttons' intents: run in the app they call these, run in PallasWidgets they signal.
     func install() {
-        PallasIntentHandlers.answer = { allowed in self.answerShown(allowed: allowed) }
+        PallasIntentHandlers.answer = { token, allowed, owner in self.answerShown(token: token, allowed: allowed, owner: owner) }
     }
 
     /// A turn took the phone. Pallas Agent is in front, which iOS requires to start a Live Activity.
@@ -30,21 +30,23 @@ final class TaskActivity {
         steps = 0
         state = .init(step: String(localized: "开始操作"), progress: 0.02)
         record(.running)
-        if Self.mode == .always { request() }
+        if Self.mode == .always || (Self.mode == .asking && PhoneConfirmation.mode == .faceID) { request() }
     }
 
 
     /// Puts the question and its buttons on the Live Activity. False when none can carry it,
     /// and the question goes out as a notification instead.
-    func ask(_ step: String, token: UUID) async -> Bool {
+    func ask(_ step: String, token: UUID, owner: Bool = false) async -> Bool {
         guard Self.mode != .off else { return false }
         state.asking = step
         state.token = token.uuidString
+        state.owner = owner ? true : nil
         record(.asking)
         if activity == nil { request() }
         guard let activity, activity.activityState == .active else {
             state.asking = nil
             state.token = nil
+            state.owner = nil
             return false
         }
         await activity.update(ActivityContent(state: state, staleDate: nil),
@@ -52,10 +54,10 @@ final class TaskActivity {
         return true
     }
 
-    /// 允许 / 不允许 on the Live Activity: the question it shows now.
-    private func answerShown(allowed: Bool) {
-        guard let token = state.token else { return }
-        PhoneConfirmation.shared.respond(token: token, allowed: allowed)
+    private func answerShown(token: String, allowed: Bool, owner: Bool) {
+        let resolved = token.isEmpty ? (state.token ?? "") : token
+        guard !resolved.isEmpty, resolved == state.token, !(allowed && state.owner == true && !owner) else { return }
+        PhoneConfirmation.shared.respond(token: resolved, allowed: allowed, authenticated: owner)
     }
 
     /// The question for `token` was answered, timed out or dropped.
@@ -63,7 +65,8 @@ final class TaskActivity {
         guard state.token == token.uuidString else { return }
         state.asking = nil
         state.token = nil
-        if Self.mode == .asking { dismiss() } else { push() }
+        state.owner = nil
+        if Self.mode == .asking && PhoneConfirmation.mode != .faceID { dismiss() } else { push() }
         record(.running)
     }
 
@@ -71,6 +74,7 @@ final class TaskActivity {
     func end(stopped: Bool) {
         state.asking = nil
         state.token = nil
+        state.owner = nil
         state.progress = 1
         if stopped { state.step = String(localized: "已停止") }
         record(stopped ? .stopped : .done)

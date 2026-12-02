@@ -43,7 +43,11 @@ final class HostFolderLibrary: FolderLibrary {
     private static func key(_ scope: String) -> String {
         "host-session-layout-" + Data(SHA256.hash(data: Data(scope.utf8))).base64EncodedString()
     }
-    static func forget(_ scope: String) { UserDefaults.standard.removeObject(forKey: key(scope)) }
+    static func forget(_ scope: String) {
+        let key = key(scope)
+        UserDefaults.standard.removeObject(forKey: key)
+        UserDefaults.standard.removeObject(forKey: key + ".damaged")
+    }
 
     var folders: [ConversationFolder] { layout.folders }
     var byCreation: Bool { layout.byCreation }
@@ -57,7 +61,14 @@ final class HostFolderLibrary: FolderLibrary {
     }
 
     private func write(_ change: (inout Layout) throws -> Void) throws {
-        var updated = try read()
+        var updated: Layout
+        do { updated = try read() }
+        catch {
+            if let original = defaults.data(forKey: key), defaults.data(forKey: key + ".damaged") == nil {
+                defaults.set(original, forKey: key + ".damaged")
+            }
+            updated = layout
+        }
         try change(&updated)
         defaults.set(try JSONEncoder().encode(updated), forKey: key)
         layout = updated

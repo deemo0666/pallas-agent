@@ -37,30 +37,61 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
         case failed(String)
     }
 
-    private var cache: [Key: Outcome] = [:]
-    private var order: [Key] = []
+    private final class CacheEntry: NSObject {
+        let outcome: Outcome
+        init(_ outcome: Outcome) { self.outcome = outcome }
+    }
+
+    private let cache: NSCache<NSString, CacheEntry> = {
+        let c = NSCache<NSString, CacheEntry>()
+        c.countLimit = 80
+        c.totalCostLimit = 48 * 1024 * 1024
+        return c
+    }()
     private var web: WKWebView?
     private var loaded: CheckedContinuation<Bool, Never>?
     private var loadTimeout: Task<Void, Never>?
+    private var idleTeardown: Task<Void, Never>?
     private var ready = false
     private var tail: Task<Void, Never>?
     #if os(macOS)
     private var backingWindow: NSWindow?
+    #else
+    private var memoryObserver: NSObjectProtocol?
     #endif
+
+    override init() {
+        super.init()
+        #if !os(macOS)
+        memoryObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                RichRenderer.shared.evictAll()
+            }
+        }
+        #endif
+    }
 
     private var pageURL: URL? { Bundle.main.url(forResource: "render", withExtension: "html") }
 
-    func cached(_ key: Key) -> Outcome? { cache[key] }
+    private static func cacheKey(_ key: Key) -> NSString {
+        "\(key.kind.rawValue)|\(key.dark ? 1 : 0)|\(key.size)|\(key.color)|\(key.source)" as NSString
+    }
+
+    func cached(_ key: Key) -> Outcome? { cache.object(forKey: Self.cacheKey(key))?.outcome }
 
     /// One job at a time: the page has a single stage.
     func render(_ key: Key) async -> Outcome {
-        if let known = cache[key] { return known }
+        if let known = cached(key) { return known }
         let previous = tail
         let job = Task { @MainActor () -> Outcome in
             await previous?.value
-            if let known = self.cache[key] { return known }
+            if let known = self.cached(key) { return known }
+            self.idleTeardown?.cancel()
             let outcome = await self.draw(key)
-            self.remember(key, outcome)
+            if case .picture = outcome { self.remember(key, outcome) }
+            self.scheduleIdleTeardown()
             return outcome
         }
         tail = Task { _ = await job.value }
@@ -68,9 +99,41 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
     }
 
     private func remember(_ key: Key, _ outcome: Outcome) {
-        cache[key] = outcome
-        order.append(key)
-        if order.count > 160 { cache.removeValue(forKey: order.removeFirst()) }
+        let cost: Int
+        if case .picture(let picture) = outcome, let cg = Self.bitmap(picture.image) {
+            cost = max(1, cg.width * cg.height * 4)
+        } else {
+            cost = 64 * 1024
+        }
+        cache.setObject(CacheEntry(outcome), forKey: Self.cacheKey(key), cost: cost)
+    }
+
+    private func scheduleIdleTeardown() {
+        idleTeardown?.cancel()
+        idleTeardown = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(90)) } catch { return }
+            self?.tearDownWebView()
+        }
+    }
+
+    private func evictAll() {
+        cache.removeAllObjects()
+        tearDownWebView()
+    }
+
+    private func tearDownWebView() {
+        idleTeardown?.cancel()
+        idleTeardown = nil
+        guard let view = web, loaded == nil else { return }
+        ready = false
+        view.stopLoading()
+        #if os(macOS)
+        backingWindow?.contentView = nil
+        backingWindow = nil
+        #else
+        view.removeFromSuperview()
+        #endif
+        web = nil
     }
 
     private func page() async -> WKWebView? {
@@ -117,6 +180,7 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
         view.scrollView.isScrollEnabled = false
         view.isUserInteractionEnabled = false
         view.accessibilityElementsHidden = true
+        view.frame.origin.x = -7000
         window.insertSubview(view, at: 0)
         #endif
         return true
@@ -178,12 +242,12 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
         guard width <= 6000, height <= 6000 else { return .failed(String(localized: "图太大")) }
         // The view must cover what is photographed.
         let needed = CGSize(width: max(800, ceil(width)), height: max(600, ceil(height)))
-        if web.frame.size.width < needed.width || web.frame.size.height < needed.height {
-            let size = CGSize(width: max(web.frame.width, needed.width), height: max(web.frame.height, needed.height))
+        if web.frame.size != needed {
+            let size = needed
             #if os(macOS)
             backingWindow?.setContentSize(size)
             #else
-            web.frame = CGRect(origin: .zero, size: size)
+            web.frame.size = size
             #endif
             try? await Task.sleep(for: .milliseconds(30))
         }
@@ -203,25 +267,28 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
             // Large drawings retain their point size without allocating several full display-size bitmaps.
             let scale = min(displayScale, sqrt(8_000_000 / (rect.width * rect.height)))
             _ = try? await web.evaluateJavaScript("document.documentElement.style.background = '#000'")
-            let onBlack = Self.raster(try await web.pdf(configuration: pdf), points: rect.size, scale: scale,
-                                      background: CGColor(gray: 0, alpha: 1))
+            let blackPDF = try await web.pdf(configuration: pdf)
             _ = try? await web.evaluateJavaScript("document.documentElement.style.background = '#fff'")
-            let onWhite = Self.raster(try await web.pdf(configuration: pdf), points: rect.size, scale: scale,
-                                      background: CGColor(gray: 1, alpha: 1))
+            let whitePDF = try await web.pdf(configuration: pdf)
             _ = try? await web.evaluateJavaScript("document.documentElement.style.background = 'transparent'")
-            guard let onBlack, let onWhite, let bitmap = Self.matte(onBlack, onWhite) else { return .failed(String(localized: "无法生成图片")) }
+            let bitmap = await Task.detached(priority: .userInitiated) { () -> CGImage? in
+                guard let black = Self.raster(blackPDF, points: rect.size, scale: scale, background: CGColor(gray: 0, alpha: 1)),
+                      let white = Self.raster(whitePDF, points: rect.size, scale: scale, background: CGColor(gray: 1, alpha: 1)) else { return nil }
+                return Self.matte(black, white)
+            }.value
+            guard let bitmap else { return .failed(String(localized: "无法生成图片")) }
             let baseline = CGFloat((result["baseline"] as? NSNumber)?.doubleValue ?? height)
             return .picture(Picture(image: Self.platformImage(bitmap, points: rect.size), baseline: baseline))
         } catch { return .failed(error.localizedDescription) }
     }
 
-    private static func bitmapContext(width: Int, height: Int) -> CGContext? {
+    private nonisolated static func bitmapContext(width: Int, height: Int) -> CGContext? {
         CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
                   space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
     }
 
     /// The first page of a PDF, filling the rectangle over the chosen matte.
-    private static func raster(_ data: Data, points: CGSize, scale: CGFloat, background: CGColor) -> CGImage? {
+    private nonisolated static func raster(_ data: Data, points: CGSize, scale: CGFloat, background: CGColor) -> CGImage? {
         guard let provider = CGDataProvider(data: data as CFData), let document = CGPDFDocument(provider),
               let page = document.page(at: 1) else { return nil }
         let box = page.getBoxRect(.mediaBox)
@@ -242,7 +309,7 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
         return platformImage(image, points: points)
     }
 
-    private static func matte(_ a: CGImage, _ b: CGImage) -> CGImage? {
+    private nonisolated static func matte(_ a: CGImage, _ b: CGImage) -> CGImage? {
         guard a.width == b.width, a.height == b.height else { return nil }
         let width = a.width, height = a.height, count = width * height * 4
         func pixels(_ image: CGImage) -> [UInt8]? {
@@ -269,7 +336,7 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
                        provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
 
-    private static func bitmap(_ image: PlatformImage) -> CGImage? {
+    private nonisolated static func bitmap(_ image: PlatformImage) -> CGImage? {
         #if os(macOS)
         return image.cgImage(forProposedRect: nil, context: nil, hints: nil)
         #else
@@ -277,7 +344,7 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
         #endif
     }
 
-    private static func platformImage(_ bitmap: CGImage, points: CGSize) -> PlatformImage {
+    private nonisolated static func platformImage(_ bitmap: CGImage, points: CGSize) -> PlatformImage {
         #if os(macOS)
         return NSImage(cgImage: bitmap, size: points)
         #else
@@ -286,7 +353,7 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
     }
 
     /// A card behind the chart keeps its lines visible in the black attachment viewer.
-    static func chartCard(_ image: PlatformImage, dark: Bool) -> (image: PlatformImage, data: Data)? {
+    nonisolated static func chartCard(_ image: PlatformImage, dark: Bool) -> (image: PlatformImage, data: Data)? {
         guard let bitmap = bitmap(image), image.size.width > 0, image.size.height > 0 else { return nil }
         let scale = CGFloat(bitmap.width) / image.size.width
         let margin = max(1, Int((16 * scale).rounded()))
@@ -299,7 +366,7 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
         return (platformImage(card, points: CGSize(width: CGFloat(width) / scale, height: CGFloat(height) / scale)), data)
     }
 
-    private static func resolved(_ color: Color, dark: Bool) -> Color.Resolved {
+    private nonisolated static func resolved(_ color: Color, dark: Bool) -> Color.Resolved {
         var environment = EnvironmentValues()
         environment.colorScheme = dark ? .dark : .light
         return color.resolve(in: environment)
@@ -368,7 +435,7 @@ enum MathText {
                 let opensWell = i + 1 < chars.count && !chars[i + 1].isWhitespace && chars[i + 1] != "$"
                 let afterWord = i > 0 && (chars[i - 1].isLetter && chars[i - 1].isASCII || chars[i - 1].isNumber)
                 if opensWell, !afterWord, let end = find(["$"], from: i + 1), end > i + 1, !chars[end - 1].isWhitespace,
-                   !(end + 1 < chars.count && chars[end + 1].isNumber) {
+                   !(end + 1 < chars.count && (chars[end + 1].isNumber || chars[end + 1].isASCII && (chars[end + 1].isLetter || chars[end + 1] == "_"))) {
                     flush(); result.append(.math(String(chars[(i + 1)..<end]), display: false)); i = end + 1; continue
                 }
             }
@@ -395,6 +462,7 @@ enum MathText {
 /// (its source, quietly, until drawn or when it does not parse).
 struct MathInlineText: View {
     let markdown: String
+    @State private var availableWidth: CGFloat = 0
     @Environment(\.colorScheme) private var scheme
     @AppStorage("chatTypeSize") private var typeSize = ChatTypeSize.standard
     @State private var revision = 0
@@ -412,12 +480,22 @@ struct MathInlineText: View {
             case .math(let tex, let display):
                 let key = RichRenderer.Key(kind: display ? .display : .inline, source: tex, dark: dark, size: size, color: color)
                 if case .picture(let picture)? = RichRenderer.shared.cached(key) {
+                    #if os(iOS)
+                    if availableWidth > 0, picture.image.size.width > availableWidth, let bitmap = picture.image.cgImage {
+                        let ratio = availableWidth / picture.image.size.width
+                        let fitted = UIImage(cgImage: bitmap, scale: picture.image.scale / ratio, orientation: picture.image.imageOrientation)
+                        let descent = (picture.image.size.height - picture.baseline) * ratio
+                        return Text("\(text)\(Text(Image(uiImage: fitted)).baselineOffset(-descent))")
+                    }
+                    #endif
                     let descent = picture.image.size.height - picture.baseline
                     return Text("\(text)\(Text(Image(platformImage: picture.image)).baselineOffset(-descent))")
                 }
                 return Text("\(text)\(Text(verbatim: (display ? "$$" : "$") + tex + (display ? "$$" : "$")).foregroundColor(ChatColors.muted))")
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
         .accessibilityLabel(Text(verbatim: MathText.spoken(pieces)))
         .task(id: "\(markdown.hashValue)/\(dark)/\(size)") {
             // Streaming replies change every moment: draw once the text holds still.
@@ -440,6 +518,7 @@ struct MathBlockView: View {
     @Environment(\.colorScheme) private var scheme
     @AppStorage("chatTypeSize") private var typeSize = ChatTypeSize.standard
     @State private var result: (key: RichRenderer.Key, outcome: RichRenderer.Outcome)?
+    @State private var retry = 0
 
     var body: some View {
         let dark = scheme == .dark
@@ -457,13 +536,16 @@ struct MathBlockView: View {
                 .accessibilityElement().accessibilityLabel(Text(verbatim: String(localized: "公式 ") + tex))
                 .accessibilityIdentifier("mathBlock")
             case .failed?:
-                CodeBlockView(code: tex, language: "tex", font: font)
+                VStack(alignment: .leading) {
+                    CodeBlockView(code: tex, language: "tex", font: font)
+                    Button("重试") { retry += 1 }
+                }
             case nil:
                 Text(verbatim: "$$" + tex + "$$").font(font.monospaced()).foregroundStyle(ChatColors.muted)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .task(id: key) {
+        .task(id: [AnyHashable(key), AnyHashable(retry)]) {
             guard RichRenderer.shared.cached(key) == nil else { return }
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
@@ -480,7 +562,9 @@ struct DiagramBlockView: View {
     let font: Font
     @Environment(\.colorScheme) private var scheme
     @State private var result: (key: RichRenderer.Key, outcome: RichRenderer.Outcome)?
+    @State private var retry = 0
     @State private var open = false
+    @State private var column: CGFloat = 360
 
     var body: some View {
         let key = RichRenderer.Key(kind: .mermaid, source: source, dark: scheme == .dark, size: 16, color: RichRenderer.hex(ChatColors.ink, dark: scheme == .dark))
@@ -497,6 +581,7 @@ struct DiagramBlockView: View {
                     Label("图表无法解析，显示源文", systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
                         .accessibilityIdentifier("mermaidFailed")
                     CodeBlockView(code: source, language: "mermaid", font: font)
+                    Button("重试") { retry += 1 }
                 }
             case nil:
                 HStack(spacing: 8) {
@@ -506,7 +591,7 @@ struct DiagramBlockView: View {
                     .background(ChatColors.chip.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
         }
-        .task(id: key) {
+        .task(id: [AnyHashable(key), AnyHashable(retry)]) {
             guard RichRenderer.shared.cached(key) == nil else { return }
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
@@ -515,23 +600,38 @@ struct DiagramBlockView: View {
         }
     }
 
+    /// Shrunk to the column's width, but never so far that its text gets hard to read: past that it
+    /// scrolls sideways. A tall chart keeps its height (a flowchart squeezed to a fixed height came out tiny),
+    /// up to a limit past which it shrinks to fit.
+    private func size(of image: PlatformImage) -> CGSize {
+        let natural = image.size
+        guard natural.width > 0, natural.height > 0 else { return natural }
+        var scale = min(1, max(0.7, (column - 20) / natural.width))
+        if natural.height * scale > 1100 { scale = max(0.45, 1100 / natural.height) }
+        return CGSize(width: natural.width * scale, height: natural.height * scale)
+    }
+
     private func diagram(_ picture: RichRenderer.Picture) -> some View {
-        ScrollView(.horizontal, showsIndicators: true) {
-            Button { open = true } label: { Image(platformImage: picture.image).padding(10) }
+        let shown = size(of: picture.image)
+        return ScrollView(.horizontal, showsIndicators: true) {
+            Button { open = true } label: { Image(platformImage: picture.image).resizable().aspectRatio(contentMode: .fit)
+                .frame(width: shown.width, height: shown.height).padding(10) }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text(verbatim: String(localized: "图表：") + (source.split(separator: "\n").first.map(String.init) ?? "")))
                 .accessibilityIdentifier("mermaidChart")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: picture.image.size.height + 20)
+        .frame(height: shown.height + 20)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { column = $0 }
         .background(ChatColors.chip.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ChatColors.line, lineWidth: 0.5))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func preview(_ picture: RichRenderer.Picture) -> some View {
-        let card = RichRenderer.chartCard(picture.image, dark: scheme == .dark)
-        return AttachmentPreview(title: String(localized: "图表"), dimensions: "", thumbnail: card?.image ?? picture.image) {
+        let dark = scheme == .dark
+        return AttachmentPreview(title: String(localized: "图表"), dimensions: "", thumbnail: picture.image) {
+            let card = await Task.detached(priority: .userInitiated) { RichRenderer.chartCard(picture.image, dark: dark) }.value
             guard let card else { throw HostError(String(localized: "无法显示图表。")) }
             return card.data
         }

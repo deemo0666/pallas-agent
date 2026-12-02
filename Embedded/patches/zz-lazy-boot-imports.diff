@@ -1,0 +1,160 @@
+--- a/node_modules/@deepseek-ai/dsh-plugin-manager/lib/index.js
++++ b/node_modules/@deepseek-ai/dsh-plugin-manager/lib/index.js
+@@ -2,6 +2,7 @@
+ import { existsSync, globSync, readFileSync, realpathSync, statSync } from "node:fs";
+ import { mkdir, mkdtemp, open, readFile, rm } from "node:fs/promises";
+ import { dirname, isAbsolute, join, resolve } from "node:path";
++import { createRequire } from "node:module";
+ import { pathToFileURL } from "node:url";
+ import { withFileLock, writeFileAtomic } from "@deepseek-ai/dsh-atomic-write";
+ import z from "@deepseek-ai/schemastery";
+@@ -13,7 +14,11 @@
+ import { pluginEntryId, readPluginInventory } from "@deepseek-ai/dsh-host-plugin-inventory";
+ import { OFFICIAL_ON_DEMAND_CATALOG, OPTIONAL_BUNDLES, PROTECTED_PLUGINS } from "@deepseek-ai/dsh-official-bundles";
+ import { once } from "node:events";
+-import { execa } from "execa";
++const lazyPluginManagerRequire = createRequire(import.meta.url);
++let cachedExeca;
++function execa(...args) {
++	return (cachedExeca ??= lazyPluginManagerRequire("execa").execa)(...args);
++}
+ import { scrubbedParentEnv } from "@deepseek-ai/dsh-subprocess";
+ import { homedir } from "node:os";
+ import { isAlias, isMap, isNode, isScalar, isSeq, parseDocument, visit } from "yaml";
+--- a/node_modules/@deepseek-ai/dsh-tool-web/lib/index.js
++++ b/node_modules/@deepseek-ai/dsh-tool-web/lib/index.js
+@@ -1,8 +1,7 @@
++import { createRequire } from "node:module";
+ import z from "@deepseek-ai/schemastery";
+ import { defineTool } from "@deepseek-ai/dsh-tools";
+ import { truncateWithoutSplittingSurrogatePair } from "@deepseek-ai/dsh-output-retention";
+-import TurndownService from "turndown";
+-import { gfm } from "@joplin/turndown-plugin-gfm";
+ import { assertNever } from "@deepseek-ai/dsh-util-values";
+ //#region lib/types/trust.js
+ /**
+@@ -360,37 +359,6 @@
+ * elements wholesale — turndown's default keeps their text. The instance is
+ * stateless across `turndown()` calls and safe to share.
+ */
+-const turndown = new TurndownService({
+-	headingStyle: "atx",
+-	codeBlockStyle: "fenced",
+-	bulletListMarker: "-"
+-});
+-turndown.use(gfm);
+-turndown.addRule("removeNonVisibleContent", {
+-	filter(node) {
+-		if ([
+-			"SCRIPT",
+-			"STYLE",
+-			"NOSCRIPT",
+-			"TEMPLATE",
+-			"IFRAME",
+-			"OBJECT",
+-			"EMBED"
+-		].includes(node.nodeName)) return true;
+-		if (node.hasAttribute("hidden") || node.getAttribute("aria-hidden")?.toLowerCase() === "true") return true;
+-		if (node.nodeName === "INPUT" && node.getAttribute("type")?.toLowerCase() === "hidden") return true;
+-		return (node.getAttribute("style")?.split(";") ?? []).some((declaration) => {
+-			const separator = declaration.indexOf(":");
+-			if (separator === -1) return false;
+-			const property = declaration.slice(0, separator).trim().toLowerCase();
+-			const value = declaration.slice(separator + 1).trim().toLowerCase().replace(/\s*!important\s*$/u, "");
+-			return property === "display" && value === "none" || property === "visibility" && (value === "hidden" || value === "collapse");
+-		});
+-	},
+-	replacement() {
+-		return "";
+-	}
+-});
+ /** Render one GFM table cell without interpreting HTML span counts. */
+ function renderTableCell(content, index) {
+ 	return `${index === 0 ? "| " : " "}${content.trim().replace(/\n\r/g, "<br>").replace(/\n/g, "<br>").replace(/\|+/g, "\\|").padEnd(3, " ")} |`;
+@@ -410,22 +378,61 @@
+ 	if (alignment === "center") return ":---:";
+ 	return "---";
+ }
+-turndown.addRule("tableCellWithoutSpanExpansion", {
+-	filter: ["th", "td"],
+-	replacement(content, node) {
+-		const cell = node;
+-		const row = cell.parentNode;
+-		return renderTableCell(content, Array.prototype.indexOf.call(row.childNodes, cell));
+-	}
+-});
+-turndown.addRule("tableRowWithoutSpanExpansion", {
+-	filter: "tr",
+-	replacement(content, node) {
+-		const row = node;
+-		const border = isTableHeadingRow(row) ? Array.from(row.cells, (cell, index) => renderTableCell(tableBorder(cell), index)).join("") : "";
+-		return `\n${content}${border.length > 0 ? `\n${border}` : ""}`;
+-	}
+-});
++const lazyWebToolRequire = createRequire(import.meta.url);
++let turndownInstance;
++function getTurndown() {
++	if (turndownInstance) return turndownInstance;
++	const TurndownService = lazyWebToolRequire("turndown");
++	const { gfm } = lazyWebToolRequire("@joplin/turndown-plugin-gfm");
++	const instance = new TurndownService({
++		headingStyle: "atx",
++		codeBlockStyle: "fenced",
++		bulletListMarker: "-"
++	});
++	instance.use(gfm);
++	instance.addRule("removeNonVisibleContent", {
++		filter(node) {
++			if ([
++				"SCRIPT",
++				"STYLE",
++				"NOSCRIPT",
++				"TEMPLATE",
++				"IFRAME",
++				"OBJECT",
++				"EMBED"
++			].includes(node.nodeName)) return true;
++			if (node.hasAttribute("hidden") || node.getAttribute("aria-hidden")?.toLowerCase() === "true") return true;
++			if (node.nodeName === "INPUT" && node.getAttribute("type")?.toLowerCase() === "hidden") return true;
++			return (node.getAttribute("style")?.split(";") ?? []).some((declaration) => {
++				const separator = declaration.indexOf(":");
++				if (separator === -1) return false;
++				const property = declaration.slice(0, separator).trim().toLowerCase();
++				const value = declaration.slice(separator + 1).trim().toLowerCase().replace(/\s*!important\s*$/u, "");
++				return property === "display" && value === "none" || property === "visibility" && (value === "hidden" || value === "collapse");
++			});
++		},
++		replacement() {
++			return "";
++		}
++	});
++	instance.addRule("tableCellWithoutSpanExpansion", {
++		filter: ["th", "td"],
++		replacement(content, node) {
++			const cell = node;
++			const row = cell.parentNode;
++			return renderTableCell(content, Array.prototype.indexOf.call(row.childNodes, cell));
++		}
++	});
++	instance.addRule("tableRowWithoutSpanExpansion", {
++		filter: "tr",
++		replacement(content, node) {
++			const row = node;
++			const border = isTableHeadingRow(row) ? Array.from(row.cells, (cell, index) => renderTableCell(tableBorder(cell), index)).join("") : "";
++			return `\n${content}${border.length > 0 ? `\n${border}` : ""}`;
++		}
++	});
++	return turndownInstance = instance;
++}
+ /**
+ * Validate value constraints the schema DSL can't express: a non-blank `url`.
+ * Throws a plain `Error` otherwise. No timeout parameter — the tool-call budget
+@@ -575,7 +582,7 @@
+ 			};
+ 			try {
+ 				return {
+-					text: turndown.turndown(content),
++					text: getTurndown().turndown(content),
+ 					sourceTruncated
+ 				};
+ 			} catch {

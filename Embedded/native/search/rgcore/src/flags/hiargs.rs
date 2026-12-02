@@ -16,7 +16,7 @@ use crate::{
     flags::lowargs::{
         BinaryMode, BoundaryMode, BufferMode, CaseMode, ColorChoice,
         ContextMode, ContextSeparator, EncodingMode, EngineChoice,
-        FieldContextSeparator, FieldMatchSeparator, LowArgs, MmapMode, Mode,
+        FieldContextSeparator, FieldMatchSeparator, LowArgs, Mode,
         PatternSource, SearchMode, SortMode, SortModeKind, TypeChange,
     },
     haystack::{Haystack, HaystackBuilder},
@@ -220,32 +220,10 @@ impl HiArgs {
         });
 
         let mmap_choice = {
-            // SAFETY: Memory maps are difficult to impossible to encapsulate
-            // safely in a portable way that doesn't simultaneously negate some
-            // of the benfits of using memory maps. For ripgrep's use, we never
-            // mutate a memory map and generally never store the contents of
-            // memory map in a data structure that depends on immutability.
-            // Generally speaking, the worst thing that can happen is a SIGBUS
-            // (if the underlying file is truncated while reading it), which
-            // will cause ripgrep to abort. This reasoning should be treated as
-            // suspect.
-            let maybe = unsafe { grep::searcher::MmapChoice::auto() };
-            let never = grep::searcher::MmapChoice::never();
-            match low.mmap {
-                MmapMode::Auto => {
-                    if paths.paths.len() <= 10
-                        && paths.paths.iter().all(|p| p.is_file())
-                    {
-                        // If we're only searching a few paths and all of them
-                        // are files, then memory maps are probably faster.
-                        maybe
-                    } else {
-                        never
-                    }
-                }
-                MmapMode::AlwaysTryMmap => maybe,
-                MmapMode::Never => never,
-            }
+            // In-process on iOS/macOS, mmap risks fatal SIGBUS if a workspace or iCloud file is
+            // truncated or modified concurrently; always use buffered reads instead.
+            let _ = low.mmap;
+            grep::searcher::MmapChoice::never()
         };
 
         Ok(HiArgs {

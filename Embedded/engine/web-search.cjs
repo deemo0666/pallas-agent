@@ -1,9 +1,11 @@
 // Web search that follows the conversation's model. The stock engine searches through DeepSeek for
 // every conversation, so a person chatting with OpenAI would still send each query to DeepSeek.
-// Here a conversation on a DeepSeek route searches through DeepSeek as before; any other searches
-// with OpenAI's hosted web_search tool (Responses API) on the key of an OpenAI channel the person
-// added on the app's own API key page; with neither, there is no search rather than a query sent to a
-// service the person did not choose. Adapted from the dsh-web-search-openai host plugin.
+// Here a conversation on a DeepSeek route searches through DeepSeek as before; one on a Claude route
+// (api.anthropic.com: the Claude sign-in or an Anthropic key) searches with Claude's own web_search
+// server tool on that route's credential; any other searches with OpenAI's hosted web_search tool
+// (Responses API) on the key of an OpenAI channel the person added on the app's own API key page;
+// with none, there is no search rather than a query sent to a service the person did not choose.
+// Adapted from the dsh-web-search-openai host plugin.
 //
 // The search model is the one picked on the app's 联网搜索 page (`<DSH_HOME>/web-search.json`,
 // `{"model": "…"}`), read on every search. Without one: an OpenAI API key (`sk-…`) searches with
@@ -11,12 +13,16 @@
 // with a model from that channel's list (the account's `/v1/models`).
 
 const fs = require('node:fs');
+const P = require('./prompts/web-search.cjs');
 const path = require('node:path');
 
 const PROVIDER_ID = 'pallas-web-search';
 const DEEPSEEK_ID = 'deepseek-official';
 const SEARCH_MODEL = 'gpt-5.4-mini';
 const OPENAI_HOST = 'api.openai.com';
+const ANTHROPIC_HOST = 'api.anthropic.com';
+/** A Claude search that runs long comes back paused; it is resumed at most this often. */
+const CLAUDE_CONTINUATIONS = 3;
 const SETTINGS_FILE = 'web-search.json';
 
 class WebError extends Error {
@@ -130,7 +136,7 @@ function cleanUrl(raw) {
 function mapResponse(body) {
   const output = Array.isArray(body?.output) ? body.output : [];
   const calls = output.filter(item => item?.type === 'web_search_call');
-  if (calls.length === 0) throw new WebError('OpenAI returned no web_search_call; the model answered without searching', 'WEB_PROVIDER_ERROR');
+  if (calls.length === 0) throw new WebError(P.failed.openAINoSearch, 'WEB_PROVIDER_ERROR');
   const sources = [];
   const byUrl = new Map();
   const add = (raw, title) => {
@@ -172,7 +178,7 @@ function fromEvents(text) {
     try { event = JSON.parse(line.slice(5).trim()); } catch { continue; }
     if (event?.type === 'response.output_item.done' && event.item) items.push(event.item);
     else if (event?.type === 'response.completed' || event?.type === 'response.failed' || event?.type === 'response.incomplete') final = event.response;
-    else if (event?.type === 'error') final = { error: { message: event.message ?? event.error?.message ?? 'stream error' } };
+    else if (event?.type === 'error') final = { error: { message: event.message ?? event.error?.message ?? P.failed.streamError } };
   }
   if (final === undefined) return undefined;
   if (final.error == null && !(Array.isArray(final.output) && final.output.length > 0)) final = { ...final, output: items };
@@ -187,19 +193,20 @@ function errorDetail(body, text) {
 }
 
 function aborted(signal, cause) {
-  return new WebError('Web search aborted', 'WEB_ABORTED', { cause: signal?.aborted ? signal.reason : cause });
+  return new WebError(P.failed.aborted, 'WEB_ABORTED', { cause: signal?.aborted ? signal.reason : cause });
 }
 
 async function searchOpenAI(ctx, route, request, signal) {
   if (signal?.aborted) throw aborted(signal);
   const found = await openAIKey(ctx, route);
-  if (!found) throw new WebError('No OpenAI API key is saved for web search; the person can add one on the app\'s own API key page', 'WEB_PROVIDER_CREDENTIAL_MISSING');
+  if (!found) throw new WebError(P.noKey, 'WEB_PROVIDER_CREDENTIAL_MISSING');
   const endpoint = `https://${OPENAI_HOST}/v1/responses`;
   const model = searchModel(found.key, found.models);
   // Sign in with ChatGPT answers only as a stream ("Stream must be set to true").
   const stream = isChatGPTToken(found.key);
   let response;
   try {
+    await globalThis.pallasAuthorizeModel?.(endpoint);
     response = await fetch(endpoint, {
       method: 'POST',
       redirect: 'error',
@@ -207,7 +214,7 @@ async function searchOpenAI(ctx, route, request, signal) {
       body: JSON.stringify({
         model,
         // A list, not a bare string: Sign in with ChatGPT refuses a string input ("Input must be a list").
-        input: [{ role: 'user', content: [{ type: 'input_text', text: `Search the web for: ${request.query}\nAnswer briefly and cite the pages you used.` }] }],
+        input: [{ role: 'user', content: [{ type: 'input_text', text: P.request(request.query) }] }],
         tools: [{ type: 'web_search' }],
         tool_choice: 'required',
         include: ['web_search_call.action.sources'],
@@ -218,7 +225,7 @@ async function searchOpenAI(ctx, route, request, signal) {
     });
   } catch (error) {
     if (signal?.aborted || error?.name === 'AbortError') throw aborted(signal, error);
-    throw new WebError(`OpenAI search request failed: ${String(error)}`, 'WEB_PROVIDER_ERROR', { cause: error });
+    throw new WebError(P.failed.openAIRequest(String(error)), 'WEB_PROVIDER_ERROR', { cause: error });
   }
   let text = '', body;
   try { text = await response.text(); } catch (error) {
@@ -226,10 +233,120 @@ async function searchOpenAI(ctx, route, request, signal) {
   }
   try { body = response.ok && stream ? fromEvents(text) : JSON.parse(text); } catch {}
   if (!response.ok || body?.error != null) {
-    throw new WebError(`OpenAI search with ${model} failed (HTTP ${response.status})${errorDetail(body, text)}`, 'WEB_PROVIDER_ERROR');
+    throw new WebError(P.failed.openAIStatus(model, response.status, errorDetail(body, text)), 'WEB_PROVIDER_ERROR');
   }
-  if (body === undefined) throw new WebError(stream ? 'OpenAI search ended without a final response' : 'OpenAI returned a response body that is not JSON', 'WEB_PROVIDER_ERROR');
+  if (body === undefined) throw new WebError(stream ? P.failed.openAINoFinal : P.failed.openAINotJSON, 'WEB_PROVIDER_ERROR');
   return mapResponse(body);
+}
+
+/** The conversation's route when it is a Claude channel (api.anthropic.com) with a key reference. */
+function claudeChannel(ctx, route) {
+  const profile = typeof route === 'string' ? channels(ctx)[route] : undefined;
+  if (apiURL(profile?.baseURL)?.host !== ANTHROPIC_HOST) return undefined;
+  return typeof profile.apiKeyEnv === 'string' && profile.apiKeyEnv !== '' ? profile : undefined;
+}
+
+async function hasClaudeKey(ctx, profile) {
+  try { return (await ctx.get('credentials')?.describe(profile.apiKeyEnv))?.configured === true; } catch { return false; }
+}
+
+/** The model picked on 联网搜索 when this channel has it, else the channel's lightest. */
+function claudeSearchModel(models, chosen = chosenModel()) {
+  if (chosen && models.includes(chosen)) return chosen;
+  return models.find(id => /haiku/i.test(id)) ?? models.find(id => /sonnet/i.test(id)) ?? models[0];
+}
+
+/** Haiku takes the basic tool; the larger models filter results with code first (dynamic filtering). */
+function claudeSearchTool(model) {
+  return /haiku/i.test(model) ? 'web_search_20250305' : 'web_search_20260209';
+}
+
+/**
+ * A Messages answer as the web seam's result: the text blocks joined as written (citations split
+ * one sentence into several blocks), the cited pages first, then every page the search returned.
+ * No search result means the model answered from memory; a failed search says why.
+ */
+function mapClaudeResponse(body) {
+  const blocks = Array.isArray(body?.content) ? body.content : [];
+  const results = blocks.filter(block => block?.type === 'web_search_tool_result');
+  const failure = results.map(block => block.content).find(content => content && !Array.isArray(content) && content.error_code);
+  if (!results.some(block => Array.isArray(block.content))) {
+    throw new WebError(failure ? P.failed.claudeSearch(failure.error_code) : P.failed.claudeNoSearch, 'WEB_PROVIDER_ERROR');
+  }
+  const sources = [];
+  const byUrl = new Map();
+  const add = (raw, title) => {
+    const url = cleanUrl(raw);
+    if (url === undefined) return;
+    const known = byUrl.get(url);
+    if (known) { if (known.title === undefined && typeof title === 'string' && title) known.title = title; return; }
+    const source = { url, ...(typeof title === 'string' && title ? { title } : {}) };
+    byUrl.set(url, source);
+    sources.push(source);
+  };
+  let text = '';
+  for (const block of blocks) {
+    if (block?.type !== 'text' || typeof block.text !== 'string') continue;
+    text += block.text;
+    for (const cite of Array.isArray(block.citations) ? block.citations : []) add(cite?.url, cite?.title);
+  }
+  for (const block of results) for (const r of Array.isArray(block.content) ? block.content : []) add(r?.url, r?.title);
+  const content = text.trim();
+  return { ...(content ? { content } : {}), sources, truncated: false };
+}
+
+async function searchClaude(ctx, profile, request, signal) {
+  if (signal?.aborted) throw aborted(signal);
+  let key;
+  try { key = (await ctx.get('credentials')?.resolve(profile.apiKeyEnv))?.value; } catch {}
+  if (typeof key !== 'string' || key === '') throw new WebError(P.noClaudeKey, 'WEB_PROVIDER_CREDENTIAL_MISSING');
+  const model = claudeSearchModel(modelIds(profile));
+  if (!model) throw new WebError(P.noClaudeKey, 'WEB_PROVIDER_UNAVAILABLE');
+  // An Anthropic API key is sent as x-api-key.
+  let headers = { 'content-type': 'application/json', accept: 'application/json', 'anthropic-version': '2023-06-01', 'x-api-key': key };
+  let identity = {};
+  let account;
+  const question = { role: 'user', content: P.request(request.query) };
+  let messages = [question];
+  for (let round = 0; ; round++) {
+    let response;
+    try {
+      await globalThis.pallasAuthorizeModel?.(`https://${ANTHROPIC_HOST}`, account);
+      response = await fetch(`https://${ANTHROPIC_HOST}/v1/messages`, {
+        method: 'POST',
+        redirect: 'error',
+        headers,
+        body: JSON.stringify({
+          model,
+          max_tokens: 4096,
+          ...identity,
+          messages,
+          tools: [{ type: claudeSearchTool(model), name: 'web_search', max_uses: 3 }],
+          output_config: { effort: 'low' },
+        }),
+        ...(signal ? { signal } : {}),
+      });
+    } catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError') throw aborted(signal, error);
+      throw new WebError(P.failed.claudeRequest(String(error)), 'WEB_PROVIDER_ERROR', { cause: error });
+    }
+    let text = '', body;
+    try { text = await response.text(); } catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError') throw aborted(signal, error);
+    }
+    try { body = JSON.parse(text); } catch {}
+    if (!response.ok || body?.type === 'error') {
+      throw new WebError(P.failed.claudeStatus(model, response.status, errorDetail(body, text)), 'WEB_PROVIDER_ERROR');
+    }
+    if (body === undefined) throw new WebError(P.failed.claudeNotJSON, 'WEB_PROVIDER_ERROR');
+    if (body.stop_reason === 'refusal') throw new WebError(P.failed.claudeDeclined(model), 'WEB_PROVIDER_ERROR');
+    // The server's own search loop stopped at its limit: send its turn back and it resumes.
+    if (body.stop_reason === 'pause_turn' && round < CLAUDE_CONTINUATIONS && Array.isArray(body.content)) {
+      messages = [question, { role: 'assistant', content: body.content }];
+      continue;
+    }
+    return mapClaudeResponse(body);
+  }
 }
 
 /** Register the provider on the app-owned engine's web service. */
@@ -244,18 +361,22 @@ function attach(ctx) {
         ready: async llmProvider => {
           if (!llmProvider) return false;
           if (isDeepSeekRoute(webCtx, llmProvider)) return (await deepseek()?.ready?.(llmProvider)) ?? false;
+          const claude = claudeChannel(webCtx, llmProvider);
+          if (claude) return hasClaudeKey(webCtx, claude);
           return hasOpenAIKey(webCtx, llmProvider);
         },
         search: async (request, signal) => {
           // The agent loop establishes an async initiator for each turn. Readiness for a
           // different conversation can run between this turn's model request and tool execution.
           const route = webCtx.get('agents')?.currentInitiator()?.session.requestContext()?.provider;
-          if (!route) throw new WebError('Web search requires a conversation model', 'WEB_PROVIDER_UNAVAILABLE');
+          if (!route) throw new WebError(P.noModel, 'WEB_PROVIDER_UNAVAILABLE');
           if (isDeepSeekRoute(webCtx, route)) {
             const provider = deepseek();
-            if (!provider) throw new WebError('DeepSeek search is not available on this device', 'WEB_PROVIDER_ERROR');
+            if (!provider) throw new WebError(P.failed.noDeepSeek, 'WEB_PROVIDER_ERROR');
             return provider.search(request, signal);
           }
+          const claude = claudeChannel(webCtx, route);
+          if (claude) return searchClaude(webCtx, claude, request, signal);
           return searchOpenAI(webCtx, route, request, signal);
         },
       });
@@ -266,4 +387,4 @@ function attach(ctx) {
   });
 }
 
-module.exports = { attach, mapResponse, fromEvents, searchModel, chosenModel, openAIKey, isChatGPTToken, PROVIDER_ID, SETTINGS_FILE };
+module.exports = { attach, mapResponse, mapClaudeResponse, claudeSearchModel, fromEvents, searchModel, chosenModel, openAIKey, isChatGPTToken, PROVIDER_ID, SETTINGS_FILE };

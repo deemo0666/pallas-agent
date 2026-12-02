@@ -2,7 +2,7 @@
 
 <p align="center">
   <b>在 iPhone、iPad 和 Mac 之间协作的 AI 助手</b><br>
-  <a href="https://testflight.apple.com/join/73Pbt1su">加入 TestFlight 测试</a> · <a href="#用-dsh-插件安装手机操控">安装手机操控</a> · <a href="README.md">English</a>
+  <a href="https://testflight.apple.com/join/73Pbt1su">加入 TestFlight 测试</a> · <a href="#开通手机操控">开通手机操控</a> · <a href="README.md">English</a>
 </p>
 
 在 iPhone 或 iPad 上交代任务，Pallas 可以替你打电话订位、把活动加进日历、操作其他 App，或者在内置 Linux 里用 Python 处理表格。你也可以按设备名把任务交给配对的另一台 iPhone、iPad，或运行 DSH Web 的 Mac，答复和文件会传回原来的对话。
@@ -17,7 +17,7 @@ Pallas Agent 用 Swift 和 SwiftUI 原生开发，内置适配移动设备的 [D
 
 ## 开始使用
 
-通过 TestFlight 安装主 App 后，登录 ChatGPT 或 DeepSeek，或添加 OpenAI 兼容接口。用「本机」开始对话，随时可以在输入框切换模型。[AI 打电话](#ai-打电话)需要单独配置云号码和 API Key。手机操控的配套执行器可以[用 DSH 插件安装](#用-dsh-插件安装手机操控)。
+通过 TestFlight 安装主 App 后，登录 ChatGPT 或 DeepSeek，或添加 OpenAI 兼容接口。用「本机」开始对话，随时可以在输入框切换模型。[AI 打电话](#ai-打电话)需要单独配置云号码和 API Key。[手机操控](#开通手机操控)可以在 iOS 27 的手机上直接开通，iOS 18–26 用 Mac 安装器装。
 
 ## 主要功能
 
@@ -58,24 +58,14 @@ Pallas 在设备上看屏幕、点按、滑动和输入，操作后再读屏核�
 
 默认在打开 App、发送、删除或付款等关键步骤前请求确认。切回 Pallas 或锁屏即可停下操控。装好后可以拔线使用，已在 iPhone 17 Pro 的 iOS 27 上用蜂窝网络验证。
 
-#### 用 DSH 插件安装手机操控
+#### 开通手机操控
 
-准备一台已配置 DSH Web 的 Mac（macOS 13 或以上）和一根 USB 数据线。iPhone 上先安装带「允许电脑操控」入口的 Pallas Agent `0.5.1`。如果主 App 是用同一 Apple 账号侧载的，请使用带原安装器共享权限的 `0.5.1 (18)`。[版本要求与安装说明](https://github.com/deemo0666/pallas-iphone-dsh-plugin/blob/main/README.zh-CN.md#安装到-dsh)
+手机操控是 TestFlight 版里的可选功能，要另外装一个操控组件。两种装法：
 
-1. 在 Mac 下载插件 ZIP。在终端切到 ZIP 所在目录，解压、校验并安装到 DSH 的 Web 配置。[下载 macOS 插件 v0.3.3](https://github.com/deemo0666/pallas-iphone-dsh-plugin/releases/download/v0.3.3/dsh-local-pair-0.3.3-macos.zip)
+- **在手机上开通**（iOS / iPadOS 27 或更新版本）：在 Pallas Agent 里打开「设置 › 能力 › 手机操控」，点「安装插件」，再点「开始开通」。输入框上方的卡片会一步步带你做：允许本地网络和 VPN，在设置里配对，登录免费 Apple 账号，信任开发者。开发者模式从没开过的话，前面要多几步，中间手机会重启一次。之后续期自动完成。插件源码在 [pallas-phone-control](https://github.com/deemo0666/pallas-phone-control)。
+- **用 Mac 安装器**（iOS / iPadOS 18–26，或者更想用电脑装；测试版）：在 Mac（macOS 13 或更新版本）上[下载 Pallas 手机操控安装器](https://pallas-agent.pages.dev/downloads/Pallas-Phone-Control-Installer.zip)，解压后打开，用数据线连上装好 TestFlight 版 Pallas Agent 的手机，点「安装手机操控」，按窗口提示打开开发者模式、登录 Apple 账号，装好后在手机「设置 › 通用 › VPN 与设备管理」里信任开发者。免费账号的签名 7 天到期，到期前接回 Mac 再装一次。安装器还没用真实免费账号完整验收过。
 
-   ```sh
-   unzip dsh-local-pair-0.3.3-macos.zip -d pallas-dsh-0.3.3 &&
-     cd pallas-dsh-0.3.3 &&
-     shasum -a 256 -c SHA256SUMS &&
-     dsh plugin --profile web add ./dsh-local-pair-0.3.3-macos.tgz
-   ```
-
-2. 启动或重启 `dsh web`，在 Mac 浏览器打开它输出的链接。用 USB 连接并解锁 iPhone。首次连接时，在 iPhone 上点「信任」。
-3. 在 DSH Web 侧栏打开「Pallas iPhone 操控 → 安装与修复」，选择 iPhone，点「安装操控组件」。按安装页提示登录自己的 Apple 账号、输入验证码，并在 iPhone 上开启并确认开发者模式。
-4. 看到「操控组件已安装」后，在 iPhone 打开 Pallas Agent，进入「设置 → 能力 → 手机操控」。打开开关，点「试一下手机操控」，确认计算器测试通过。
-
-签名到期后，把 iPhone 接回 Mac，再点一次「安装操控组件」。组件已安装时，可以用「修复操控环境」重新准备手机的开发运行环境。[插件仓库的 USB 安装说明](https://github.com/deemo0666/pallas-iphone-dsh-plugin/blob/main/README.zh-CN.md#给-iphone-安装-runner)
+装好后在「设置 › 能力 › 手机操控」点「试一下手机操控」，确认计算器测试通过。已经在用电脑上 DSH Web 的，也可以用 Pallas iPhone 操控插件经 USB 安装组件，见[插件的 USB 安装说明](https://github.com/deemo0666/pallas-iphone-dsh-plugin/blob/main/README.zh-CN.md#给-iphone-安装-runner)。
 
 ### 在手机上跑代码和处理文件
 

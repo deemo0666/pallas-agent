@@ -1,5 +1,6 @@
 // The lan_services tool. The app does the Bonjour work with Network.framework (App/LanServices.swift)
 // and answers with the JSON the model reads; only the tool arguments and that answer cross the pipes.
+const nativeReply = require('./native-tool-reply.cjs');
 const { randomUUID } = require('node:crypto');
 const P = require('./prompts/lan.cjs');
 const { approvalPolicy } = require('./mac-host.cjs');
@@ -43,11 +44,11 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
         }
         return new Promise((resolve, reject) => {
           const publishing = desktop && clean.action === 'advertise';
-          const abort = () => cancel('lan_request_cancelled');
+          const abort = () => cancel(P.cancelled);
           // Above the longest browse (60 s) plus a connection.
           // Desktop publishing can also ask the person to approve it.
           const limit = publishing ? 150000 : 75000;
-          const timer = setTimeout(() => cancel(`internal_error: the app did not answer within ${limit / 1000} seconds`), limit);
+          const timer = setTimeout(() => cancel(P.timedOut(limit / 1000)), limit);
           function cancel(reason) {
             if (desktop) {
               try { send({ lanCancel: id }); } catch {}
@@ -60,7 +61,13 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
             exec.signal?.removeEventListener('abort', abort);
             if (error) reject(error); else resolve(value);
           }
-          pending.set(id, finish);
+          // Plugins calling a native tool directly pass an empty context and read its JSON envelope,
+          // including permission failures. The agent's tool runner consumes rejected errors instead.
+          const direct = !desktop && Object.keys(exec).length === 0;
+          pending.set(id, reply => {
+            if (direct && !reply.error && typeof reply.value === 'string') finish(null, reply.value);
+            else nativeReply.finish(finish, reply);
+          });
           exec.signal?.addEventListener('abort', abort, {once: true});
           try {
             send({ lanRequest: id, args: clean, ...(publishing ? { approval: approvalPolicy(exec.agent?.session) } : {}) });
@@ -71,10 +78,10 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
   }
   function receive(reply) {
     if (typeof reply?.lanReply !== 'string') return;
-    pending.get(reply.lanReply)?.(reply.error ? new Error(reply.error) : null, String(reply.value ?? ''));
+    pending.get(reply.lanReply)?.(reply);
   }
   function close() {
-    for (const finish of pending.values()) finish(new Error('Pallas connection closed.'));
+    for (const receive of pending.values()) receive({error: P.disconnected});
   }
   return { register, receive, close };
 };
@@ -82,7 +89,5 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
 exports.install = function install(send) {
   const { register, receive } = exports.bridge(send);
   globalThis[Symbol.for('dsh.ios.lanTool')] = register;
-  return line => {
-    if (line.startsWith('{')) receive(JSON.parse(line));
-  };
+  return message => receive(message);
 };

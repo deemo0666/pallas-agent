@@ -784,7 +784,7 @@ private struct ScheduleDetailPage: View {
             Section {
                 HStack(spacing: 14) {
                     Image(systemName: task.recurring ? "arrow.triangle.2.circlepath" : "alarm").font(.system(size: 24))
-                        .foregroundStyle(task.active ? Color.white : ChatColors.muted)
+                        .foregroundStyle(task.active ? ChatColors.onAccent : ChatColors.muted)
                         .frame(width: 56, height: 56).background(task.active ? Color.accentColor : ChatColors.muted.opacity(0.12), in: Circle())
                     VStack(alignment: .leading, spacing: 3) {
                         Text(verbatim: task.title.isEmpty ? String(localized: "未命名任务") : task.title).font(.title3.weight(.semibold)).lineLimit(2)
@@ -829,7 +829,9 @@ private struct ScheduleDetailPage: View {
                             let ran = (run["deliveredAt"] as? String).flatMap(ScheduleText.parseDate)
                             let planned = (run["scheduledAt"] as? String).flatMap(ScheduleText.parseDate)
                             let late = ran.flatMap { ran in planned.map { Int(ran.timeIntervalSince($0) / 60) } } ?? 0
-                            Text((ran.map { ScheduleText.when($0) } ?? "—") + (late >= 1 ? String(localized: " · 晚了 \(late) 分钟") : ""))
+                            let paused = ran.map { PAKernel.isPaused(task: task.id, deliveredAt: $0) } ?? false
+                            Text((ran.map { ScheduleText.when($0) } ?? "—") + (late >= 1 ? String(localized: " · 晚了 \(late) 分钟") : "")
+                                 + (paused ? String(localized: " · 打开后才完成") : ""))
                             if let line = (run["prompt"] as? String)?.split(separator: "\n").first {
                                 Text(verbatim: String(line)).font(.caption).foregroundStyle(ChatColors.muted).lineLimit(1)
                             }
@@ -843,9 +845,7 @@ private struct ScheduleDetailPage: View {
                         }
                     }
                 } else { ProgressView().frame(maxWidth: .infinity) }
-            } header: { Text("运行记录") } footer: {
-                if let retention { Text(retention.records.map { "只保留最近 \(retention.days) 天、最多 \($0) 条" } ?? "只保留最近 \(retention.days) 天、最多 — 条") }
-            }.listRowBackground(ChatColors.chip)
+            } header: { Text("运行记录") }.listRowBackground(ChatColors.chip)
             Section {
                 Button(role: .destructive) { deleting = true } label: { Label("删除任务", systemImage: "trash") }.disabled(busy)
             }.listRowBackground(ChatColors.chip)
@@ -1035,11 +1035,16 @@ private struct ScheduleEditor: View {
         _intervalText = State(initialValue: String(draft.interval))
     }
 
+    @State private var discarding = false
     private var custom: Bool { task?.kind == "rrule" }
+    private var dirty: Bool {
+        title != (task?.title ?? "") || prompt != (task?.prompt ?? "") || draft != initial || intervalText != String(initial.interval)
+    }
 
     var body: some View {
         NavigationStack {
             Form {
+                if let formError { Section { Text(formError).foregroundStyle(.red) } }
                 Section {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("名称").font(.caption).foregroundStyle(ChatColors.muted)
@@ -1060,17 +1065,21 @@ private struct ScheduleEditor: View {
                 Section("运行时间") { timingRows }.listRowBackground(ChatColors.chip).disabled(saving)
                 if !custom { Section { preview }.listRowBackground(ChatColors.chip) }
                 if task == nil { placeSection }
-                if let formError { Section { Text(formError).foregroundStyle(.red) } }
             }
             .scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
             .navigationTitle(task == nil ? "新建自动化任务" : "编辑自动化任务").inlineNavigationTitle()
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { finished(nil) }.disabled(saving) }
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { if dirty { discarding = true } else { finished(nil) } }.disabled(saving) }
                 ToolbarItem(placement: .confirmationAction) {
                     if saving { ProgressView() } else { Button(task == nil ? "创建" : "保存") { save() } }
                 }
             }
-            .interactiveDismissDisabled(saving || title != (task?.title ?? "") || prompt != (task?.prompt ?? "") || draft != initial)
+            .formKeyboard()
+            .interactiveDismissDisabled(saving || dirty)
+            .scrollDismissesKeyboard(.interactively)
+            .confirmationDialog("放弃更改？", isPresented: $discarding, titleVisibility: .visible) {
+                Button("放弃更改", role: .destructive) { finished(nil) }
+            }
             .task { if task == nil { await loadPlaces() } }
         }
     }
@@ -1117,7 +1126,6 @@ private struct ScheduleEditor: View {
                     Text("Cron 表达式").font(.caption).foregroundStyle(ChatColors.muted)
                     TextField("0 9 * * 1-5", text: $draft.expression).font(.body.monospaced())
                         .noAutomaticCapitalization().autocorrectionDisabled()
-                    Text("分  时  日  月  周").font(.caption.monospaced()).foregroundStyle(ChatColors.muted)
                 }
             }
             if draft.kind != .interval {
@@ -1155,7 +1163,7 @@ private struct ScheduleEditor: View {
                     if on { draft.weekdays.remove(day) } else { draft.weekdays.insert(day) }
                 } label: {
                     Text(ScheduleText.weekdayNames[day - 1]).font(.subheadline.weight(on ? .semibold : .regular))
-                        .foregroundStyle(on ? Color.white : ChatColors.ink)
+                        .foregroundStyle(on ? ChatColors.onAccent : ChatColors.ink)
                         .frame(width: 36, height: 36).background(on ? Color.accentColor : ChatColors.muted.opacity(0.1), in: Circle())
                 }.buttonStyle(.plain).frame(maxWidth: .infinity)
                     .accessibilityLabel(String(localized: "周") + ScheduleText.weekdayNames[day - 1]).accessibilityAddTraits(on ? .isSelected : [])
@@ -1242,8 +1250,8 @@ private struct ScheduleEditor: View {
         if name != task.title { patch["title"] = name }
         if text != task.prompt { patch["prompt"] = text }
         let value: Object
+        if let timing { patch["timing"] = timing }
         if task.usesTarget {
-            if let timing { patch["timing"] = timing }
             value = try await host.call("schedule/edit", ["id": task.id, "action": "update", "patch": patch, "expectedUpdatedAt": task.updatedAt])
         } else {
             var request = patch
@@ -1255,7 +1263,11 @@ private struct ScheduleEditor: View {
         if let code = value["code"] as? String { throw HostError(ScheduleText.editError(code), code: "edit") }
         var record = (value["record"] as? Object) ?? value
         if !task.usesTarget { record["sessionId"] = task.sessionId; record["status"] = task.active ? "active" : "inactive" }
-        finished(ScheduleItem(record) ?? task)
+        guard let updated = ScheduleItem(record) else { throw HostError(String(localized: "没能保存。"), code: "edit") }
+        if let timing, !task.usesTarget, !NSDictionary(dictionary: ScheduleDraft.from(updated, deviceZone: deviceZone, now: .now).timing ?? [:]).isEqual(to: timing) {
+            throw HostError(String(localized: "这台设备不支持修改运行时间。"), code: "edit")
+        }
+        finished(updated)
     }
 
     private func create(name: String, text: String) async throws {
@@ -1284,7 +1296,7 @@ private struct MonthDayPicker: View {
                     let on = days.contains(day)
                     Button { if on { days.remove(day) } else { days.insert(day) } } label: {
                         Text("\(day)").font(.subheadline.monospacedDigit().weight(on ? .semibold : .regular))
-                            .foregroundStyle(on ? Color.white : ChatColors.ink)
+                            .foregroundStyle(on ? ChatColors.onAccent : ChatColors.ink)
                             .frame(width: 38, height: 38).background(on ? Color.accentColor : ChatColors.muted.opacity(0.1), in: Circle())
                     }.buttonStyle(.plain).accessibilityLabel("\(day) 日").accessibilityAddTraits(on ? .isSelected : [])
                 }
@@ -1383,11 +1395,12 @@ struct GoalView: View {
                     TextField("目标", text: $objective, prompt: Text("要完成什么"), axis: .vertical).lineLimit(3...10)
                         .accessibilityIdentifier("goalObjective")
                     TextField("最大轮数（可选）", text: $roundLimit).numericKeyboard()
+                    if let note { Text(note).foregroundStyle(.red) }
                 }.navigationTitle(goal == nil ? "设定目标" : "编辑目标").inlineNavigationTitle()
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("取消") { editing = false } }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("保存") { editing = false; run(goal == nil ? "create" : "edit") }.disabled(!valid)
+                        Button("保存") { run(goal == nil ? "create" : "edit") }.disabled(!valid || busy)
                     }
                 }
             }.presentationDetents([.medium, .large])
@@ -1421,6 +1434,7 @@ struct GoalView: View {
                     fields["ref"] = ["id": id, "revision": revision] as Object
                 }
                 _ = try await host.rpcValue("goals/" + method, args: fields)
+                if method == "create" || method == "edit" { editing = false }
                 changed()
             } catch { note = String(localized: "当前无法执行，请查看目标") + ((error as? HostError)?.code.map { String(localized: "（\($0)）") } ?? "") }
         }

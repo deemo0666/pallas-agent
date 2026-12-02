@@ -15,14 +15,20 @@ exports.bridge = function bridge(send, { desktop = false, localAvailable = () =>
   // The Claude session each conversation last used, so a follow-up goes to the same one.
   const bound = new Map();
   function register(ctx, defineTool) {
+    const offered = scope => available() && ctx.tools.get('claude_desktop', scope);
     ctx.systemPrompt.section({
       name: 'tool:claude_desktop',
       order: ctx.systemPrompt.getSectionOrder('TOOL_READ'),
-      text: ({scope, session}) => {
-        // Without a computer, mac_task's section already points the person to pairing one.
-        if (!available() || !ctx.tools.get('claude_desktop', scope)) return '';
-        const last = session?.id ? bound.get(session.id) : undefined;
-        return (desktop ? P.desktop : P.system) + (last ? '\n' + P.bound(last.title, last.id, last.computer) : '');
+      // Without a computer, mac_task's section already points the person to pairing one.
+      text: ({scope}) => offered(scope) ? (desktop ? P.desktop : P.system) : '',
+    });
+    // The session this conversation last used. The assembly context carries the agent, not a session.
+    // Runtime context, so a new binding keeps the cached prompt; a session title is literal text.
+    ctx.systemPrompt.context?.({
+      name: 'claude_desktop:bound', order: 235, required: true, interpolate: false,
+      text: ({scope, agent}) => {
+        const last = offered(scope) && agent?.session?.id ? bound.get(agent.session.id) : undefined;
+        return last ? P.bound(last.title, last.id, last.computer) : '';
       },
     });
 
@@ -47,7 +53,8 @@ exports.bridge = function bridge(send, { desktop = false, localAvailable = () =>
         try {
           const session = exec.agent?.session;
           send({ claudeRequest: id, ...request, ...(desktop ? { localAvailable: canUseLocal() } : {}),
-            ...(session ? { originSessionId: session.id, callId: exec.callId } : {}) });
+            ...(session ? { originSessionId: session.id, callId: exec.callId } : {}),
+            permission: require('./permission.cjs').permissionOf(session) });
         } catch (error) { finish(error); }
       });
     }
@@ -115,8 +122,10 @@ exports.bridge = function bridge(send, { desktop = false, localAvailable = () =>
 
   function receive(reply) {
     if (!reply || typeof reply !== 'object') return;
+    // Only a paired computer runs the Claude desktop app for the phone (App/ClaudeDesktop.swift:
+    // claude_needs_paired_host). The app sends claudeHosts at start and whenever that count changes;
+    // macHosts also counts SSH-only computers and comes on its own, so it must not decide this.
     if (typeof reply.claudeHosts === 'number') hasHost = reply.claudeHosts > 0;
-    else if (!desktop && typeof reply.macHosts === 'number') hasHost = reply.macHosts > 0;
     if (typeof reply.localClaudeEnabled === 'boolean') localEnabled = reply.localClaudeEnabled;
     pending.get(reply.claudeReply)?.(reply.error ? new Error(reply.error) : null, reply.value);
   }
@@ -130,5 +139,5 @@ exports.install = function install(send) {
     previous?.(ctx, defineTool);
     register(ctx, defineTool);
   };
-  return line => { if (line.startsWith('{')) receive(JSON.parse(line)); };
+  return message => receive(message);
 };

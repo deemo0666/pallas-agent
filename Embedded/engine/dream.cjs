@@ -18,8 +18,8 @@ const P = require('./prompts/dream.cjs');
 
 /** Bytes of conversation one pass reads; what does not fit waits for the next pass. */
 const BUDGET = 48 * 1024;
-/** Room for both files (about 3,600 characters, up to one token each) and a little reasoning. */
-const OUTPUT_TOKENS = 6000;
+/** Room for both files (up to 12,000 characters, up to one token each) and a little reasoning. */
+const OUTPUT_TOKENS = 16000;
 /** Characters kept from one message. */
 const MESSAGE_CAP = 1600;
 
@@ -36,6 +36,8 @@ function textOf(content) {
   return (Array.isArray(content) ? content : []).filter(part => part?.type === 'text').map(part => part.text).join('').trim();
 }
 
+const isPersonMessage = event => event?.type === 'user/message' && ['user', 'user-rpc'].includes(event.data?.source?.kind);
+
 /** The person's messages and the assistant's last reply of each turn, after [after] (ms). */
 function excerpt(events, after = 0) {
   const lines = [];
@@ -43,12 +45,12 @@ function excerpt(events, after = 0) {
   for (const event of events) {
     if (event.time !== undefined && event.time <= after) continue;
     const data = event.data ?? {};
-    if (event.type === 'user/message' && ['user', 'user-rpc'].includes(data.source?.kind)) {
+    if (isPersonMessage(event)) {
       const text = textOf(data.content);
-      if (text) lines.push({ seq: event.seq, text: `User: ${clip(text)}` });
+      if (text) lines.push({ seq: event.seq, text: P.line('user', clip(text)) });
     } else if (event.type === 'assistant/message') {
       const text = textOf(data.message?.content);
-      if (text) finals.set(data.turn ?? event.seq, { seq: event.seq, text: `Assistant: ${clip(text)}` });
+      if (text) finals.set(data.turn ?? event.seq, { seq: event.seq, text: P.line('assistant', clip(text)) });
     }
   }
   return [...lines, ...finals.values()].sort((a, b) => a.seq - b.seq).map(line => line.text);
@@ -68,6 +70,8 @@ class Dreamer {
     this.stateFile = path.join(store.dir, 'state.json');
     this.backupDir = path.join(store.dir, 'backup');
     this.running = undefined;
+    /** Goes up whenever the person forgets something (memory.cjs erase): a pass that began before writes nothing. */
+    this.generation = 0;
   }
 
   state() {
@@ -112,8 +116,24 @@ class Dreamer {
   /** Conversation text for one pass, within the budget, and the state to save if the pass succeeds. */
   async gather(sessionQuery, state) {
     const parts = [];
+    const sources = [];
     const seen = { ...(state.seen ?? {}) };
-    let used = 0;
+    let reactionRevision = state.reactionRevision || 0;
+    for (const row of this.reactions?.(reactionRevision) ?? []) {
+      reactionRevision = row.revision;
+      if (!row.emoji || globalThis[Symbol.for('dsh.ios.privateSession')]?.(row.session) ||
+          this.erased?.(row.session)?.some(r=>r.from<=row.seq && r.to>=row.seq)) continue;
+      let read;
+      try { read = await sessionQuery.readSession(row.session); } catch { continue; }
+      const event = read?.events?.find(e=>e.seq===row.seq);
+      if (!event || !['user/message','assistant/message'].includes(event.type)) continue;
+      const value = event.data?.message || event.data || {};
+      const content = textOf(value.content || value.blocks);
+      if (!content) continue;
+      parts.push(require('./prompts/memory.cjs').reaction(row.emoji,clip(content,220)));
+      sources.push({session:row.session,from:row.seq,to:row.seq,reaction:true});
+    }
+    let used = Buffer.byteLength(parts.join('\n'));
     let through = state.through ?? state.since ?? 0;
     let left = 0;
     const changed = this.changedSessions(state);
@@ -121,10 +141,19 @@ class Dreamer {
       let read;
       try { read = await sessionQuery.readSession(candidate.id); } catch { continue; }
       if (read.session?.parentSession) { seen[candidate.id] = candidate.mtime; continue; }
+      // Conversations the app marks private never reach memory.
+      if (globalThis[Symbol.for('dsh.ios.privateSession')]?.(candidate.id)) { seen[candidate.id] = candidate.mtime; continue; }
+      // Only what the person said, and the replies to it, is learned from: a conversation the person never
+      // spoke in (an automation's own run, a task handed over by another device, an ongoing task's checks)
+      // makes no memory.
+      if (!read.events.some(isPersonMessage)) { seen[candidate.id] = candidate.mtime; continue; }
       const lastTime = read.events.at(-1)?.time ?? candidate.mtime;
-      const lines = excerpt(read.events, candidate.after);
+      // What the person had forgotten is never read again.
+      const ranges = this.erased?.(candidate.id) ?? [];
+      const kept = ranges.length ? read.events.filter(event => !ranges.some(range => event.seq >= range.from && event.seq <= range.to)) : read.events;
+      const lines = excerpt(kept, candidate.after);
       if (lines.length === 0) { seen[candidate.id] = Math.max(candidate.mtime, lastTime); continue; }
-      let text = `## Conversation of ${day(lastTime)}\n${lines.join('\n')}`;
+      let text = P.conversation(day(lastTime), lines);
       const bytes = Buffer.byteLength(text);
       if (used + bytes > BUDGET) {
         if (parts.length > 0) { left = changed.length - index; break; }
@@ -132,10 +161,13 @@ class Dreamer {
       }
       parts.push(text);
       used += Buffer.byteLength(text);
+      // A source is a conversation whose text this pass actually read (not one skipped or left for later).
+      const fresh = kept.filter(event => event.time === undefined || event.time > candidate.after).map(event => event.seq).filter(Number.isFinite);
+      if (fresh.length) sources.push({ session: candidate.id, from: Math.min(...fresh), to: Math.max(...fresh) });
       seen[candidate.id] = Math.max(candidate.mtime, lastTime);
       through = Math.max(through, lastTime);
     }
-    return { transcript: parts.join('\n\n'), conversations: parts.length, left, next: { ...state, seen, through } };
+    return { transcript: parts.join('\n\n'), conversations: parts.length, left, sources, next: { ...state, seen, through, reactionRevision } };
   }
 
   /** The two files from the model's answer, or a reason they cannot be used. */
@@ -202,6 +234,7 @@ class Dreamer {
     const started = this.now();
     if (!this.store.settings().enabled) return { status: 'skipped', reason: 'memory_off' };
     if (mode === 'auto' && !this.store.settings().autoDream) return { status: 'skipped', reason: 'auto_off' };
+    const generation = this.generation;
     if (agents?.list().some(agent => agent.status === 'running')) return { status: 'skipped', reason: 'busy' };
     if (!sessionQuery || !complete) return { status: 'failed', reason: 'engine_not_ready' };
     this.ensureState();
@@ -226,7 +259,8 @@ class Dreamer {
     const settings = this.store.settings();
     if (!settings.enabled) return { status: 'skipped', reason: 'memory_off' };
     if (mode === 'auto' && !settings.autoDream) return { status: 'skipped', reason: 'auto_off' };
-    if (Object.entries(before).some(([target, text]) => current(target) !== text)) {
+    // The files changed meanwhile, or the person forgot something this pass may have read.
+    if (this.generation !== generation || Object.entries(before).some(([target, text]) => current(target) !== text)) {
       return this.failed(state, 'memory_changed');
     }
     const parsed = this.parseAnswer(String(answer ?? ''));
@@ -236,6 +270,24 @@ class Dreamer {
     } catch (error) {
       return this.failed(state, 'write_failed', String(error?.message ?? error).slice(0, 120));
     }
+    // Entries this pass wrote anew may come from any conversation it read: each gets all of them as
+    // sources, so forgetting any one of those conversations takes the entry too (more is forgotten
+    // than strictly needed, never less). Unchanged entries keep what they had.
+    try {
+      const all = this.store.sources?.();
+      if (all) {
+        for (const target of ['user', 'memory']) {
+          const old = new Set(before[target].split(memory.SEPARATOR).map(memory.body));
+          const next = {};
+          for (const entry of this.store.entries(target)) {
+            const key = memory.body(entry);
+            next[key] = old.has(key) ? (all[target][key] ?? []) : [...(all[target][key] ?? []), ...gathered.sources];
+          }
+          all[target] = next;
+        }
+        this.store.saveSources(all);
+      }
+    } catch {}
     this.saveState({ ...gathered.next, lastRunAt: this.now(), lastResult: 'done', lastError: undefined, lastDurationMs: this.now() - started });
     return { status: 'done', conversations: gathered.conversations, left: gathered.left };
   }
@@ -248,9 +300,10 @@ class Dreamer {
 
 /** A model call on the default chat model, as the title plugin makes its own. */
 function completer(ctx, { maxTokens = OUTPUT_TOKENS, purpose = 'memory-dream' } = {}) {
-  return async (system, input, signal) => {
+  /** [chosen]: a route to use instead of the default chat model (the conversation's own, for its summary). */
+  return async (system, input, signal, chosen) => {
     const llm = ctx.get('llm');
-    const selection = ctx.get('agentDefaultModel')?.currentSelection();
+    const selection = chosen?.provider && chosen?.model ? chosen : ctx.get('agentDefaultModel')?.currentSelection();
     if (!llm || !selection?.provider || !selection?.model) throw Object.assign(new Error('no default model'), { code: 'no_model' });
     const { BlockAssembler, createUserMessage } = await import('@deepseek-ai/dsh-llm');
     // Both files together are at most about 3,600 characters; the least reasoning the route offers
@@ -276,6 +329,8 @@ exports.install = function install(send, store, home) {
   const running = new Set();
   const attach = value => { ctx = value; };
   const abort = () => { for (const controller of running) controller.abort(); };
+  /** Something was forgotten: a pass under way writes nothing (whoever started it), and one asked for here stops. */
+  const invalidate = () => { dreamer.generation++; abort(); };
   const receive = order => {
     // The new conversation's examples, when the device has no on-device model: one short call on
     // the default chat model. The host checks what comes back; an empty value keeps its own.
@@ -316,13 +371,8 @@ exports.install = function install(send, store, home) {
       .catch(error => ({ status: 'failed', reason: 'error', detail: String(error?.message ?? error).slice(0, 120) }))
       .then(result => { clearTimeout(timer); running.delete(controller); answer(result); });
   };
-  const reply = line => {
-    if (!line.startsWith('{')) return;
-    let order;
-    try { order = JSON.parse(line); } catch { return; }
-    receive(order);
-  };
-  return { attach, reply, receive, abort, dreamer };
+  const reply = order => receive(order);
+  return { attach, reply, receive, abort, invalidate, dreamer };
 };
 
-Object.assign(exports, { Dreamer, excerpt, SYSTEM, BUDGET });
+Object.assign(exports, { Dreamer, excerpt, SYSTEM, BUDGET, completer });

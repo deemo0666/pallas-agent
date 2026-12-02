@@ -19,7 +19,9 @@ struct PallasWidgetsBundle: WidgetBundle {
         PallasTaskActivity()
         AskPallasControl()
         RecordScreenControl()
+        #if !APP_STORE
         StopPhoneControl()
+        #endif
         #endif
     }
 }

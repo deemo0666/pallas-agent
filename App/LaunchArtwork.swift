@@ -114,6 +114,7 @@ private struct LaunchTransfer: Transferable {
 
 /// 设置 › 外观 › 启动画面: choose, replace and preview the media in the same layout as launch.
 struct LaunchArtworkSettings: View {
+    @State private var previewWidth: CGFloat = 96
     var notify: (String) -> Void = { _ in }
 
     @AppStorage("launchArtworkID") private var id = ""
@@ -132,17 +133,19 @@ struct LaunchArtworkSettings: View {
         let on = enabled && saved != nil
         VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 2) {
-                ThemePhone(label: String(localized: "默认"), width: ThemePhoneMetrics.width, aspect: ThemePhoneMetrics.aspect, selected: !on) {
+                ThemePhone(label: String(localized: "默认"), width: previewWidth, aspect: ThemePhoneMetrics.aspect, selected: !on) {
                     enabled = false
                 } screen: {
                     defaultScreen
                 }.accessibilityIdentifier("launchArtworkDefault")
-                ThemePhone(label: String(localized: "自定义"), width: ThemePhoneMetrics.width, aspect: ThemePhoneMetrics.aspect, selected: on) {
+                ThemePhone(label: String(localized: "自定义"), width: previewWidth, aspect: ThemePhoneMetrics.aspect, selected: on) {
                     if saved == nil { chooseSource = true } else { enabled = true }
                 } screen: {
                     customScreen
                 }.accessibilityIdentifier("launchArtworkCustom")
-            }.frame(maxWidth: .infinity).padding(.horizontal, 11).padding(.top, 11).padding(.bottom, 16)
+            }.frame(maxWidth: .infinity)
+                .onGeometryChange(for: CGFloat.self) { min(160, max(1, ($0.size.width - 24) / 3)) } action: { previewWidth = $0 }
+                .padding(.horizontal, 11).padding(.top, 11).padding(.bottom, 16)
             if on {
                 ThemeRow(title: String(localized: "适配方式"), chevron: false, value: {
                     ThemePills(options: [(true, String(localized: "填满")), (false, String(localized: "居中"))], selection: $fill).accessibilityIdentifier("launchFit")
@@ -187,7 +190,7 @@ struct LaunchArtworkSettings: View {
         #if os(macOS)
         let side: CGFloat = 28
         #else
-        let scale = ThemePhoneMetrics.width / max(1, UIScreen.main.bounds.width)
+        let scale = previewWidth / 390
         let side = max(22, 72 * scale)
         #endif
         return ZStack {
@@ -203,7 +206,7 @@ struct LaunchArtworkSettings: View {
             if let saved {
                 LaunchPlayback.background(backdrop, asset: saved)
                 Image(decorative: saved.poster, scale: 1).resizable().aspectRatio(contentMode: fill ? .fill : .fit)
-                    .frame(width: ThemePhoneMetrics.width, height: ThemePhoneMetrics.width / ThemePhoneMetrics.aspect).clipped()
+                    .frame(width: previewWidth, height: previewWidth / ThemePhoneMetrics.aspect).clipped()
             } else {
                 ChatColors.muted.opacity(0.14)
                 if !busy { Image(systemName: "photo.badge.plus").font(.system(size: 22)).foregroundStyle(ChatColors.muted) }

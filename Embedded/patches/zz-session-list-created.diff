@@ -1,0 +1,31 @@
+--- a/node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js	2026-11-24 12:39:43
++++ b/node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js	2026-11-24 12:39:43
+@@ -2921,6 +2921,8 @@
+ }
+ function listFields(header) {
+ 	return {
++		// dsh local: the creation time the header already holds; without it the app reads every conversation once more to sort by creation.
++		...typeof header.createdAt === "number" ? { createdAt: header.createdAt } : {},
+ 		...header.parentSession === void 0 ? {} : { parentSessionId: header.parentSession },
+ 		...header.origin === void 0 ? {} : { origin: header.origin },
+ 		...header.cwd === void 0 ? {} : { cwd: header.cwd }
+--- a/node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.host.js	2026-11-24 12:39:43
++++ b/node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.host.js	2026-11-24 12:39:43
+@@ -684,6 +684,7 @@
+   'formatStatus': z.union([z.literal("current"), z.literal("migration-required")]).readonly().optional().describe('Current for attached Sessions; otherwise the persistence format status when reported.'),
+   'sessionId': z.string().readonly(),
+   'updatedAt': z.number().readonly(),
++  'createdAt': z.number().readonly().optional(),
+   'running': z.boolean().readonly(),
+   'blank': z.boolean().readonly(),
+   'parentSessionId': z.string().readonly().optional(),
+--- a/node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.remote-client.js	2026-11-24 12:39:43
++++ b/node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.remote-client.js	2026-11-24 12:39:43
+@@ -684,6 +684,7 @@
+   'formatStatus': z.union([z.literal("current"), z.literal("migration-required")]).readonly().optional().describe('Current for attached Sessions; otherwise the persistence format status when reported.'),
+   'sessionId': z.string().readonly(),
+   'updatedAt': z.number().readonly(),
++  'createdAt': z.number().readonly().optional(),
+   'running': z.boolean().readonly(),
+   'blank': z.boolean().readonly(),
+   'parentSessionId': z.string().readonly().optional(),

@@ -219,9 +219,10 @@ struct SessionDetailsView: View {
                         stat("\(changed.count)", String(localized: "改动文件"))
                     }.padding(.top, 8)
                 }.padding(.vertical, 4)
-                Picker("对话详情", selection: $tab) {
-                    ForEach(tabs) { Text($0.rawValue.localized).tag($0) }
-                }.pickerStyle(.segmented).accessibilityIdentifier("sessionDetailTabs")
+                ScrollView(.horizontal, showsIndicators: false) {
+                    SettingsSegmented(options: tabs.map { ($0, $0.rawValue.localized) }, selection: $tab)
+                        .fixedSize(horizontal: true, vertical: false)
+                }.accessibilityIdentifier("sessionDetailTabs")
             }.listRowBackground(Color.clear).listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 8, trailing: 4))
             switch tab {
             case .trajectory: trajectory(turns)

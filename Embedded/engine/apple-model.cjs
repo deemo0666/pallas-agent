@@ -102,5 +102,5 @@ exports.install = function install(send) {
     });
   };
 
-  return line => { if (line.startsWith('{')) receive(JSON.parse(line)); };
+  return message => receive(message);
 };

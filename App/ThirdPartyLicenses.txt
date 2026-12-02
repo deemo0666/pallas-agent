@@ -2052,7 +2052,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-On-device runtime / DeepSeek Harness 0.2.2-rc.1 (@deepseek-ai/* packages in DSHEngine/node_modules)
+On-device runtime / DeepSeek Harness 0.2.2-rc.5 (@deepseek-ai/* packages in DSHEngine/node_modules)
 
 Source: https://github.com/deepseek-ai/deepseek-harness
 Each package keeps its own LICENSE file in DSHEngine/node_modules. Patches this app applies

@@ -12,6 +12,19 @@ mkdir -p "$app/Frameworks"
 for framework in "$stage"/Frameworks/*.framework; do
     target="$app/Frameworks/${framework##*/}"
     /usr/bin/rsync -a --delete --exclude=Headers --exclude=Modules "$framework/" "$target/"
+    if [ "${ACTION:-}" = install ]; then
+        name=${framework##*/}
+        dsym="$stage/dSYMs/$name.dSYM"
+        binary="$target/${name%.framework}"
+        dwarf="$dsym/Contents/Resources/DWARF/${name%.framework}"
+        [ -f "$dwarf" ] && uuid=$(xcrun dwarfdump --uuid "$binary") && sym_uuid=$(xcrun dwarfdump --uuid "$dwarf") &&
+            [ -n "$uuid" ] && [ "${uuid%% (*}" = "${sym_uuid%% (*}" ] || {
+                echo "error: Missing or mismatched $name debug symbols. Run python3 Embedded/build.py."
+                exit 1
+            }
+        mkdir -p "$DWARF_DSYM_FOLDER_PATH"
+        /usr/bin/rsync -a --delete "$dsym/" "$DWARF_DSYM_FOLDER_PATH/$name.dSYM/"
+    fi
     if [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
         /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none "$target"
     fi

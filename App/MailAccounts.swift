@@ -9,6 +9,10 @@ enum MailProvider: String, Codable, CaseIterable, Identifiable {
     case google, microsoft
     var id: String { rawValue }
 
+    /// Gmail is off for now: gmail.readonly is a Google restricted scope, and offering it to everyone needs a paid
+    /// security assessment every year. Its code stays; put `.google` back here to turn it on again.
+    static let allCases: [MailProvider] = [/* .google, */ .microsoft]
+
     /// The `account` a tool call names: gmail or outlook (the service names work too).
     init?(account: String) {
         switch account.lowercased() {
@@ -76,8 +80,10 @@ final class MailAccounts: NSObject, ObservableObject {
     @Published private(set) var accounts: [MailProvider: Account] = [:]
     @Published private(set) var signingIn: MailProvider?
 
+    private let http = URLSession(configuration: .ephemeral, delegate: RedirectPolicy(), delegateQueue: nil)
     private var session: ASWebAuthenticationSession?
     private var refreshing: [MailProvider: Task<Credential, Error>] = [:]
+    private var generations: [MailProvider: Int] = [:]
 
     override private init() {
         super.init()
@@ -150,6 +156,8 @@ final class MailAccounts: NSObject, ObservableObject {
 
     /// Forgets the tokens here and, for Google, revokes them there.
     func signOut(_ provider: MailProvider) async {
+        generations[provider, default: 0] += 1
+        refreshing.removeValue(forKey: provider)?.cancel()
         let saved = Self.load(provider)
         try? store(nil, provider)
         if provider == .google, let token = saved?.refresh ?? saved?.access {
@@ -157,19 +165,27 @@ final class MailAccounts: NSObject, ObservableObject {
             request.httpMethod = "POST"
             request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             request.httpBody = Data(Self.form(["token": token]).utf8)
-            _ = try? await URLSession.shared.data(for: request)
+            _ = try? await http.data(for: request)
         }
     }
 
     private func browse(_ url: URL, scheme: String) async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
+            var resumed = false
+            func finish(_ result: Result<URL, Error>) {
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(with: result)
+            }
             let web = ASWebAuthenticationSession(url: url, callbackURLScheme: scheme) { url, error in
-                if let url { continuation.resume(returning: url) } else { continuation.resume(throwing: error ?? CancellationError()) }
+                DispatchQueue.main.async {
+                    if let url { finish(.success(url)) } else { finish(.failure(error ?? CancellationError())) }
+                }
             }
             web.presentationContextProvider = self
             web.prefersEphemeralWebBrowserSession = false
             session = web
-            if !web.start() { continuation.resume(throwing: HostError(String(localized: "没能打开登录页。"))) }
+            if !web.start() { finish(.failure(HostError(String(localized: "没能打开登录页。")))) }
         }
     }
 
@@ -178,11 +194,10 @@ final class MailAccounts: NSObject, ObservableObject {
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = Data(Self.form(fields).utf8)
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await http.data(for: request)
         let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         guard (response as? HTTPURLResponse)?.statusCode == 200, object["access_token"] is String else {
-            let reason = object["error_description"] as? String ?? object["error"] as? String ?? ""
-            throw AppleData.Failure("auth_failed", "Signing in to \(provider.account) failed. \(reason)")
+            throw AppleData.Failure.mailAuthentication(provider.account)
         }
         return object
     }
@@ -200,33 +215,37 @@ final class MailAccounts: NSObject, ObservableObject {
         let url = provider == .google ? "https://gmail.googleapis.com/gmail/v1/users/me/profile" : "https://graph.microsoft.com/v1.0/me"
         var request = URLRequest(url: URL(string: url)!)
         request.setValue("Bearer " + access, forHTTPHeaderField: "Authorization")
-        let (data, _) = try await URLSession.shared.data(for: request)
+        let (data, _) = try await http.data(for: request)
         let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         return object["emailAddress"] as? String ?? object["mail"] as? String ?? object["userPrincipalName"] as? String ?? ""
     }
 
     private func accessToken(_ provider: MailProvider, forceRefresh: Bool = false) async throws -> String {
         guard let saved = Self.load(provider) else {
-            throw AppleData.Failure("not_connected", "\(provider.account) is not connected. Ask the user to connect it in Pallas Agent → Settings → Connectors.")
+            throw AppleData.Failure.mailDisconnected(provider.account)
         }
         if !forceRefresh, saved.expiry.timeIntervalSinceNow > 60 { return saved.access }
         if let running = refreshing[provider] { return try await running.value.access }
+        let generation = generations[provider, default: 0]
         let task = Task { () throws -> Credential in
             guard let refresh = saved.refresh, let clientID = provider.clientID else {
-                throw AppleData.Failure("not_connected", "The \(provider.account) sign-in expired. Ask the user to connect it again in Settings → Connectors.")
+                throw AppleData.Failure.mailDisconnected(provider.account)
             }
             var fields = ["grant_type": "refresh_token", "refresh_token": refresh, "client_id": clientID]
             if provider == .microsoft { fields["scope"] = provider.scopes }
             let token: [String: Any]
             do { token = try await tokenRequest(provider, fields) } catch {
-                throw AppleData.Failure("not_connected", "The \(provider.account) sign-in expired. Ask the user to connect it again in Settings → Connectors.")
+                throw AppleData.Failure.mailDisconnected(provider.account)
+            }
+            guard !Task.isCancelled, self.generations[provider, default: 0] == generation, self.accounts[provider] != nil else {
+                throw AppleData.Failure.mailDisconnected(provider.account)
             }
             let next = try credential(token, provider, previous: saved)
             try store(next, provider)
             return next
         }
         refreshing[provider] = task
-        defer { refreshing[provider] = nil }
+        defer { if refreshing[provider] == task { refreshing[provider] = nil } }
         return try await task.value.access
     }
 
@@ -243,14 +262,12 @@ final class MailAccounts: NSObject, ObservableObject {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: json)
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await http.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 401, !retried { return try await call(provider, method, url, json: json, headers: headers, retried: true) }
         let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         guard (200..<300).contains(status) else {
-            let error = object["error"] as? [String: Any]
-            let message = error?["message"] as? String ?? String(decoding: data.prefix(300), as: UTF8.self)
-            throw AppleData.Failure(status == 404 ? "not_found" : status == 403 ? "forbidden" : "mail_failed", "\(provider.account) answered \(status): \(message)")
+            throw AppleData.Failure.mailResponse(provider.account, status: status)
         }
         return object
     }
@@ -323,45 +340,166 @@ final class MailAccounts: NSObject, ObservableObject {
         }
     }
 
-    /// Sends after the caller has asked the person. A reply goes to the original sender when `to` is empty.
-    func send(_ provider: MailProvider, to: [String], cc: [String], subject: String?, body: String, replyTo: String?) async throws -> [String: Any] {
-        switch provider {
-        case .google:
-            var to = to, subject = subject ?? "", threadID: String?, extra: [String] = []
-            if let replyTo {
-                var url = URLComponents(string: "https://gmail.googleapis.com/gmail/v1/users/me/messages/" + Self.pathPart(replyTo))!
-                url.queryItems = [.init(name: "format", value: "metadata")] + ["From", "Subject", "Message-ID", "References"].map { .init(name: "metadataHeaders", value: $0) }
-                let original = try await call(provider, "GET", url.url!)
-                let headers = Self.gmailHeaders(original["payload"] as? [String: Any])
-                threadID = original["threadId"] as? String
-                if to.isEmpty, let from = headers["from"] { to = [from] }
-                if subject.isEmpty { subject = headers["subject"].map { $0.lowercased().hasPrefix("re:") ? $0 : "Re: " + $0 } ?? "" }
-                if let messageID = headers["message-id"] {
-                    extra = ["In-Reply-To: " + messageID, "References: " + ((headers["references"].map { $0 + " " } ?? "") + messageID)]
+    struct Envelope {
+        let to: [String], cc: [String], subject: String, bodyPreview: String
+
+        init(to: [String], cc: [String], subject: String, body: String = "") throws {
+            guard !to.isEmpty else { throw AppleData.Failure.missingEmailAddress }
+            self.to = try to.flatMap(Self.mailboxes)
+            self.cc = try cc.flatMap(Self.mailboxes)
+            self.subject = try Self.header(subject)
+            let collapsed = body.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+            self.bodyPreview = collapsed.count <= 140 ? collapsed : String(collapsed.prefix(139)) + "…"
+        }
+
+        static func header(_ value: String) throws -> String {
+            let line = value.replacingOccurrences(of: "\t", with: " ")
+            guard line.unicodeScalars.allSatisfy({
+                !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)
+            }) else { throw AppleData.Failure.invalidMailHeader }
+            return line
+        }
+
+        /// Gmail metadata may retain a folded line or report its line ending as LF.
+        static func receivedHeader(_ value: String) throws -> String {
+            try header(value.replacingOccurrences(of: #"\r?\n[ \t]+"#, with: " ", options: .regularExpression))
+        }
+
+        private static func mailboxes(_ value: String) throws -> [String] {
+            let input = try header(value)
+            var values: [String] = [], field = "", quoted = false, escaped = false
+            for character in input {
+                if character == ",", !quoted {
+                    values.append(try mailbox(field))
+                    field = ""
+                } else {
+                    field.append(character)
+                    if escaped { escaped = false }
+                    else if quoted && character == "\\" { escaped = true }
+                    else if character == "\"" { quoted.toggle() }
                 }
             }
-            guard !to.isEmpty else { throw AppleData.Failure("invalid_args", "Pass to: at least one email address.") }
-            var lines = ["To: " + to.joined(separator: ", ")]
-            if !cc.isEmpty { lines.append("Cc: " + cc.joined(separator: ", ")) }
-            lines += ["Subject: =?UTF-8?B?" + Data(subject.utf8).base64EncodedString() + "?=", "MIME-Version: 1.0",
+            guard !quoted else { throw AppleData.Failure.invalidMailHeader }
+            values.append(try mailbox(field))
+            return values
+        }
+
+        private static func mailbox(_ value: String) throws -> String {
+            var address = value.trimmingCharacters(in: .whitespaces)
+            // The confirmation and both providers use only the actual mailbox from a display name.
+            // Skip a quoted display name before locating the address, which may itself have a quoted local part.
+            if address.last == ">", let name = address.range(of: #"^(?:[^"<>]|"(?:[^"\\]|\\.)*")*<"#, options: .regularExpression) {
+                address = String(address[name.upperBound..<address.index(before: address.endIndex)])
+            }
+            let atom = #"[^\s()<>,;:\\"@\[\]]+"#
+            let local = #"(?:\"(?:[^\"\\]|\\.)+\"|"# + atom + ")"
+            guard address.range(of: "^" + local + "@" + atom + "$", options: .regularExpression) != nil else {
+                throw AppleData.Failure.invalidMailHeader
+            }
+            return address
+        }
+
+        func confirmation(from address: String) -> String {
+            let separator = String(localized: "、")
+            let recipients = to.joined(separator: separator)
+            var step = String(localized: "用 \(address) 发邮件给 \(recipients)：\(subject)")
+            if !cc.isEmpty {
+                let copied = cc.joined(separator: separator)
+                step += "\n" + String(localized: "抄送：\(copied)")
+            }
+            if !bodyPreview.isEmpty {
+                step += "\n" + bodyPreview
+            }
+            return step
+        }
+
+        static func threadHeaders(_ headers: [String: String]) throws -> [String] {
+            guard let id = headers["message-id"] else { return [] }
+            let identifier = try receivedHeader(id).trimmingCharacters(in: .whitespaces)
+            let references = try headers["references"].map(receivedHeader) ?? ""
+            var lines = ["In-Reply-To: " + identifier], line = "References:"
+            for token in (references + " " + identifier).split(separator: " ") {
+                if line.utf8.count + 1 + token.utf8.count > 78, line != "References:" {
+                    lines.append(line)
+                    line = ""
+                }
+                line += " " + token
+            }
+            return lines + [line]
+        }
+    }
+
+    func send(_ provider: MailProvider, to: [String], cc: [String], subject: String?, body: String, replyTo: String?,
+              confirm: (Envelope) async throws -> Void) async throws -> [String: Any] {
+        let sender = account(provider)
+        return try await Self.deliver(provider, to: to, cc: cc, subject: subject, body: body, replyTo: replyTo,
+            request: { method, url, json in
+                guard self.account(provider) == sender else { throw AppleData.Failure.mailDisconnected(provider.account) }
+                return try await self.call(provider, method, url, json: json)
+            }, confirm: confirm)
+    }
+
+    static func deliver(_ provider: MailProvider, to: [String], cc: [String], subject: String?, body: String, replyTo: String?,
+                        request: (String, URL, [String: Any]?) async throws -> [String: Any],
+                        confirm: (Envelope) async throws -> Void) async throws -> [String: Any] {
+        var recipients = to, title = subject ?? ""
+        func useReplySubject(_ original: String?) {
+            if title.isEmpty, let original { title = original.lowercased().hasPrefix("re:") ? original : "Re: " + original }
+        }
+        switch provider {
+        case .google:
+            var threadID: String?, extra: [String] = []
+            if let replyTo {
+                var url = URLComponents(string: "https://gmail.googleapis.com/gmail/v1/users/me/messages/" + Self.pathPart(replyTo))!
+                url.queryItems = [.init(name: "format", value: "metadata")] + ["From", "Reply-To", "Subject", "Message-ID", "References"].map { .init(name: "metadataHeaders", value: $0) }
+                let original = try await request("GET", url.url!, nil)
+                let headers = Self.gmailHeaders(original["payload"] as? [String: Any])
+                threadID = original["threadId"] as? String
+                if recipients.isEmpty, let sender = headers["reply-to"] ?? headers["from"] {
+                    recipients = [try Envelope.receivedHeader(sender)]
+                }
+                if title.isEmpty { useReplySubject(try headers["subject"].map(Envelope.receivedHeader)) }
+                extra = try Envelope.threadHeaders(headers)
+            }
+            let envelope = try Envelope(to: recipients, cc: cc, subject: title, body: body)
+            try await confirm(envelope)
+            var lines = ["To: " + envelope.to.joined(separator: ", ")]
+            if !envelope.cc.isEmpty { lines.append("Cc: " + envelope.cc.joined(separator: ", ")) }
+            lines += ["Subject: =?UTF-8?B?" + Data(envelope.subject.utf8).base64EncodedString() + "?=", "MIME-Version: 1.0",
                       "Content-Type: text/plain; charset=UTF-8", "Content-Transfer-Encoding: base64"] + extra
             let raw = lines.joined(separator: "\r\n") + "\r\n\r\n" + Data(body.utf8).base64EncodedString(options: .lineLength76Characters)
             var json: [String: Any] = ["raw": Self.base64url(Data(raw.utf8))]
             if let threadID { json["threadId"] = threadID }
-            let sent = try await call(provider, "POST", URL(string: "https://gmail.googleapis.com/gmail/v1/users/me/messages/send")!, json: json)
+            let sent = try await request("POST", URL(string: "https://gmail.googleapis.com/gmail/v1/users/me/messages/send")!, json)
             return ["result": "sent", "account": provider.account, "id": sent["id"] as? String ?? ""]
         case .microsoft:
-            func recipients(_ list: [String]) -> [[String: Any]] { list.map { ["emailAddress": ["address": $0]] } }
-            if let replyTo {
-                var json: [String: Any] = ["comment": body]
-                if !to.isEmpty || !cc.isEmpty { json["message"] = ["toRecipients": recipients(to), "ccRecipients": recipients(cc)] }
-                _ = try await call(provider, "POST", URL(string: "https://graph.microsoft.com/v1.0/me/messages/" + Self.pathPart(replyTo) + "/reply")!, json: json)
+            let base = "https://graph.microsoft.com/v1.0/me/"
+            let originalURL = replyTo.map { base + "messages/" + Self.pathPart($0) }
+            if let originalURL {
+                var url = URLComponents(string: originalURL)!
+                url.queryItems = [.init(name: "$select", value: "subject,from,replyTo")]
+                let message = try await request("GET", url.url!, nil)
+                useReplySubject(message["subject"] as? String)
+                if recipients.isEmpty {
+                    let reply = message["replyTo"] as? [[String: Any]] ?? []
+                    let from = (message["from"] as? [String: Any]).map { [$0] } ?? []
+                    recipients = try (reply.isEmpty ? from : reply).map {
+                        guard let address = ($0["emailAddress"] as? [String: Any])?["address"] as? String else {
+                            throw AppleData.Failure.invalidMailHeader
+                        }
+                        return address
+                    }
+                }
+            }
+            let envelope = try Envelope(to: recipients, cc: cc, subject: title, body: body)
+            try await confirm(envelope)
+            func graph(_ list: [String]) -> [[String: Any]] { list.map { ["emailAddress": ["address": $0]] } }
+            var message: [String: Any] = ["subject": envelope.subject, "toRecipients": graph(envelope.to), "ccRecipients": graph(envelope.cc)]
+            if let originalURL {
+                _ = try await request("POST", URL(string: originalURL + "/reply")!, ["comment": body, "message": message])
             } else {
-                guard !to.isEmpty else { throw AppleData.Failure("invalid_args", "Pass to: at least one email address.") }
-                let message: [String: Any] = ["subject": subject ?? "", "body": ["contentType": "Text", "content": body],
-                                              "toRecipients": recipients(to), "ccRecipients": recipients(cc)]
-                _ = try await call(provider, "POST", URL(string: "https://graph.microsoft.com/v1.0/me/sendMail")!,
-                                   json: ["message": message, "saveToSentItems": true])
+                message["body"] = ["contentType": "Text", "content": body]
+                _ = try await request("POST", URL(string: base + "sendMail")!, ["message": message, "saveToSentItems": true])
             }
             return ["result": "sent", "account": provider.account]
         }

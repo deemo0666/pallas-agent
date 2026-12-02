@@ -97,6 +97,8 @@ struct Message: Identifiable {
     var notice: TurnNotice?
     /// Names of files attached to a user message.
     var files: [String] = []
+    var fileSources: [SentFileSource] = []
+    var pickedFileSources: [DraftAttachment] = []
     /// What was picked on this phone, shown until the host echoes the message (and given back by 编辑后重发).
     var drafts: [DraftAttachment] = []
     /// Sent with `mode: steer` and not yet echoed by the host.
@@ -105,6 +107,9 @@ struct Message: Identifiable {
     var failed = false
     /// The host's `message.id` of a saved reply (plugin message actions name it).
     var hostID: String?
+    /// Main conversation: said before this device took the conversation over (on the other device), shown
+    /// above the segment that carried it in. Not a message of this session: no actions, never pending.
+    var carried = false
 
     static func eventTime(_ event: Object) -> Date? {
         if let ms = event["time"] as? Double { return Date(timeIntervalSince1970: ms / 1000) }
@@ -162,9 +167,23 @@ struct Message: Identifiable {
         case "turn/end":
             guard let value = TurnNotice.turnEnd(data) else { return nil }
             notice = value
-        case "user/message":
-            guard let value = TurnNotice.late(data, deliveredAt: eventTime(event)) else { return nil }
-            notice = value
+        case "user/message", "agent/inbox/spliced":
+            let spliced = event["type"] as? String == "agent/inbox/spliced"
+            let source: Object?
+            if spliced {
+                source = (data["inserted"] as? [Object])?.compactMap { $0["source"] as? Object }
+                    .first { $0["kind"] as? String == "pallas-outbox-queued" }
+            } else {
+                let messageSource = data["source"] as? Object
+                source = messageSource?["kind"] as? String == "pallas-outbox" ? messageSource : nil
+            }
+            if let card = source?["card"] as? Object {
+                var value = TurnNotice(kind: "outbox", code: card["title"] as? String, message: card["body"] as? String)
+                notice = value
+            } else {
+                guard !spliced, let value = TurnNotice.late(data, deliveredAt: eventTime(event)) else { return nil }
+                notice = value
+            }
         case "llm/retry":
             let failure = data["failure"] as? Object
             notice = TurnNotice(kind: "retry", code: failure?["code"] as? String, message: (failure?["message"] as? String).map(ShareText.redacted),
@@ -217,18 +236,28 @@ struct Message: Identifiable {
         let prompt = (path && texts.count > paths ? Array(texts.dropLast(paths)) : texts).joined()
         let attachment = path || blocks.contains { $0["type"] as? String != "text" }
         guard attachment || !prompt.isEmpty else { return nil }
-        var files = blocks.compactMap { block -> String? in
+        var sources = blocks.compactMap { block -> SentFileSource? in
             guard block["type"] as? String == "file" else { return nil }
-            return (block["attachment"] as? Object)?["name"] as? String ?? block["name"] as? String ?? String(localized: "文件")
+            let wire = block["attachment"] as? Object ?? block
+            let name = wire["name"] as? String ?? String(localized: "文件")
+            return SentFileSource(name: name, id: wire["attachmentId"] as? String, workspacePath: nil)
         }
-        for line in texts.suffix(paths) { files.append((String(line.dropFirst("工作区文件：".count)) as NSString).lastPathComponent) }
+        for line in texts.suffix(paths) {
+            let relative = String(line.dropFirst("工作区文件：".count))
+            sources.append(SentFileSource(name: (relative as NSString).lastPathComponent, id: nil, workspacePath: relative))
+        }
         return Message(outgoing: true, text: texts.isEmpty ? String(localized: "附件") : texts.joined(), sequence: event["seq"] as? Int,
                        requestID: (source["rpcId"] as? String).flatMap(UUID.init(uuidString:)), prompt: path ? prompt : texts.joined(),
-                       hasAttachment: attachment, images: HostImage.references(blocks), time: eventTime(event), files: files)
+                       hasAttachment: attachment, images: HostImage.references(blocks), time: eventTime(event), files: sources.map(\.name), fileSources: sources)
     }
 
     /// What the user bubble shows: the prompt without the attached file's path line.
-    var bubbleText: String { outgoing ? (prompt ?? text) : text }
+    var bubbleText: String {
+        guard outgoing else { return text }
+        let sent = prompt ?? text
+        // 带回主对话 shows its text without the marks around it (the design draws it as a card later).
+        return AppPrompts.sideChatNote(in: sent)?.text ?? sent
+    }
 }
 
 // MARK: - Turn traces
@@ -513,27 +542,40 @@ final class Conversation: ObservableObject {
     let completedTurns = PassthroughSubject<CompletedTurn, Never>()
     private var turnRequests: Set<UUID> = []
     private(set) var turnStartSequence: Int?
+    /// True while `branch()` disconnects the current session only to immediately attach to its child
+    /// over the same transport, so the host shell keeps the SSH tunnel alive across the switch.
+    private(set) var branchingSession = false
+    // A local prompt can be replying before its turn/start arrives. An end invalidates pending steers in either case.
+    private var turnEndRevision = 0
     enum Phase { case offline, connecting, ready, replying }
 
-    @Published private(set) var phase = Phase.offline
-    @Published private(set) var messages: [Message] = []
-    @Published private(set) var deliverables: [HostDeliverable] = []
+    private(set) var historyRevision = 0
+    private var updatingLastReply = false
+    var streamingReply: Message? {
+        guard let partialID, let last = messages.last, last.id == partialID else { return nil }
+        return last
+    }
+    @Published private(set) var phase = Phase.offline { didSet { if oldValue != phase { historyRevision &+= 1 } } }
+    @Published private(set) var messages: [Message] = [] { didSet { if !updatingLastReply { historyRevision &+= 1 } } }
+    /// Updated alongside the published messages and phase, never from transcript replay.
+    private(set) var manul = ManulReactions()
+    @Published private(set) var deliverables: [HostDeliverable] = [] { didSet { historyRevision &+= 1 } }
     /// The open session's latest todo list (`todo/write`, `todos` projection); cleared by `turn/start`.
     @Published private(set) var todos: [TodoItem] = []
     /// Context-window use of the open session, once the host knows the window.
     @Published private(set) var contextMeter: ContextMeter? = nil
     @Published private(set) var sessionModes = SessionModes()
     /// Every loaded turn, oldest first.
-    @Published private(set) var traces: [TurnTrace] = []
+    @Published private(set) var traces: [TurnTrace] = [] { didSet { historyRevision &+= 1 } }
     /// `approval/decided` outcome by tool call id.
-    @Published private(set) var approvalOutcomes: [String: String] = [:]
-    /// 「本对话都允许」: approvals of this conversation are answered `allowed-once` on arrival.
-    @Published private(set) var autoApprove = false
+    @Published private(set) var approvalOutcomes: [String: String] = [:] { didSet { historyRevision &+= 1 } }
     /// Brief confirmation after a fork (「已在新对话中继续」…); the stream offers 「返回原对话」 beside it.
     @Published private(set) var forkToast: String?
 
     private var fileEvents: [HostDeliverable.ID: HostDeliverable] = [:]
-    private var finishedTurns = Set<Int>()
+    /// Turns with a `turn/end`, as `HostDeliverable.turnKey`: the main conversation shows several sessions, whose turn
+    /// numbers overlap.
+    private var finishedTurns = Set<String>()
     private var traceLog: [Int: TraceEvent] = [:]
     private var approvalCalls: [String: String] = [:]
     private var todoSeedSeq = -1
@@ -542,19 +584,34 @@ final class Conversation: ObservableObject {
     private var projectionTask: Task<Void, Never>?
     private var modesRead = UUID()
 
-    private func collectFiles(_ events: [Object], historyChanged: Bool = false) {
+    /// Reads the files and the ended turns out of [events] of [segment] (the session the chat follows when nil).
+    private func collectFiles(_ events: [Object], segment: String? = nil, historyChanged: Bool = false) {
+        let segment = segment ?? connection?.sessionID ?? ""
         var changed = historyChanged
         for event in events {
             if event["type"] as? String == "turn/end", let turn = (event["data"] as? Object)?["turn"] as? Int {
-                if finishedTurns.insert(turn).inserted, fileEvents.values.contains(where: { $0.turn == turn }) { changed = true }
+                let key = HostDeliverable.turnKey(segment, turn)
+                if finishedTurns.insert(key).inserted {
+                    historyRevision &+= 1
+                    if fileEvents.values.contains(where: { $0.turnKey == key }) { changed = true }
+                }
             }
-            for item in HostDeliverable.files(in: event) where fileEvents[item.id] != item {
+            for item in HostDeliverable.files(in: event, segment: segment) where fileEvents[item.id] != item {
                 fileEvents[item.id] = item; changed = true
             }
         }
         guard changed, !fileEvents.isEmpty else { return }
-        deliverables = HostDeliverable.visible(Array(fileEvents.values), finishedTurns: finishedTurns, workspace: workspace, steps: messages.compactMap(\.tool))
+        refreshDeliverables()
     }
+
+    private func refreshDeliverables() {
+        deliverables = HostDeliverable.visible(Array(fileEvents.values), finishedTurns: finishedTurns, workspace: workspace,
+                                               steps: messages.compactMap { row in row.tool.map { (segmentKey(of: row), $0) } })
+    }
+
+    /// The session [row] came from, for keying it with its turn: an earlier segment of the main conversation, or the
+    /// session the chat follows.
+    func segmentKey(of row: Message) -> String { rowSegments[row.id] ?? connection?.sessionID ?? "" }
 
     /// Folds trace-relevant events (and approval outcomes); returns whether the traces need rebuilding.
     @discardableResult
@@ -593,10 +650,12 @@ final class Conversation: ObservableObject {
         }
     }
 
-    /// Whether the turn has a `turn/end` in the loaded history.
-    func turnEnded(_ turn: Int?) -> Bool { turn.map(finishedTurns.contains) ?? false }
+    /// Whether the turn of [segment] (the session the chat follows when nil) has a `turn/end` in the loaded history.
+    func turnEnded(_ turn: Int?, segment: String? = nil) -> Bool {
+        turn.map { finishedTurns.contains(HostDeliverable.turnKey(segment ?? connection?.sessionID ?? "", $0)) } ?? false
+    }
 
-    func toolStatus(_ step: ChatStep, turn: Int?) -> ToolStatus {
+    func toolStatus(_ step: ChatStep, turn: Int?, segment: String? = nil) -> ToolStatus {
         switch step.state {
         case "ok", "error":
             if let outcome = approvalOutcomes[Self.callID(of: step)], outcome != "allowed-once" { return .denied }
@@ -605,14 +664,13 @@ final class Conversation: ObservableObject {
         case "cancelled": return .cancelled
         default:
             if pendingApproval(for: step) != nil { return .awaitingApproval }
-            if turnEnded(turn) || phase == .offline { return .cancelled }
+            if turnEnded(turn, segment: segment) || phase == .offline { return .cancelled }
             return .running
         }
     }
 
     @Published var notice: String?
-    /// A file the composer attaches next (the transcript a replay continues from).
-    @Published var pendingAttachment: URL?
+    private(set) var historySessionID = ""
     /// The composer's attachments, in order (the tray above the text).
     @Published var attachments: [DraftAttachment] = []
     private(set) var connection: Harness?
@@ -620,6 +678,20 @@ final class Conversation: ObservableObject {
     @Published private(set) var title = "Pallas Agent"
     @Published private(set) var needsModelSetup: Bool?
     @Published private(set) var modelCatalog: HostModelCatalog?
+    /// A message held because its model left the host's list (`unusableModel`). The chat opens the model sheet
+    /// for it, and once a model the host offers is picked, the message goes with that model.
+    struct HeldForModel: Equatable {
+        let requestID: UUID
+        let session: String
+        let generation: UUID
+        /// The conversation had no model of its own: it followed the new-chat default, which is the one gone.
+        let followedDefault: Bool
+        /// The gone model's short name, for the sheet.
+        let model: String
+    }
+    @Published private(set) var heldForModel: HeldForModel?
+    /// Bumped to have the chat open the model sheet.
+    @Published private(set) var modelSheetRequest = 0
     private var channelSync: (task: Task<Void, Error>, refreshesModels: Bool)?
     private var catalogRead = 0
     private var appliedCatalogRead = 0
@@ -675,10 +747,15 @@ final class Conversation: ObservableObject {
             _ = await previous?.result
             guard connection === host, !Task.isCancelled else { throw CancellationError() }
             var accountError: Error?
-            do { try await ChatGPTChannel.sync(to: host, refreshModels: refreshModels) }
+            var described = try? await host.rpc("settings/describe", args: [:])
+            do {
+                if try await ChatGPTChannel.sync(to: host, refreshModels: refreshModels, described: described) {
+                    described = nil
+                }
+            }
             catch { accountError = error }
             guard connection === host, !Task.isCancelled else { throw CancellationError() }
-            try await ThirdPartyChannel.sync(ThirdPartyProviders.load(), to: host, refreshModels: refreshModels)
+            try await ThirdPartyChannel.sync(ThirdPartyProviders.load(), to: host, refreshModels: refreshModels, described: described)
             if let accountError { throw accountError }
         }
         channelSync = (task, refreshModels)
@@ -793,7 +870,187 @@ final class Conversation: ObservableObject {
         get { activeDraft.text }
         set { activeDraft.text = newValue; draftEdits &+= 1; noteDraftEmptiness() }
     }
-    private final class ComposerDraft { var text = "" }
+    @Published var replyQuote: String?
+    private(set) var deliveryGeneration = UUID()
+
+    @discardableResult
+    func changeDeliveryRoute() -> UUID {
+        deliveryGeneration = UUID()
+        replacedDraft = nil
+        return deliveryGeneration
+    }
+
+    struct DraftAddress: Hashable {
+        let scope: String
+        let session: String?
+
+        init(scope: String, session: String?) {
+            self.scope = scope
+            self.session = session?.isEmpty == false ? session : nil
+        }
+    }
+    @Published private(set) var returnedDraftRevision = 0
+    private var returnedDrafts: [DraftAddress: [(text: String, files: [DraftAttachment], submitted: Bool, quote: String?)]] = [:]
+    private var replacedDraft: (original: DraftAddress, replacement: DraftAddress)?
+
+    func keepUnsent(_ text: String, _ files: [DraftAttachment], for address: DraftAddress, submitted: Bool = true, quote: String? = nil) {
+        guard !text.isEmpty || !files.isEmpty || quote != nil else { return }
+        returnedDrafts[address, default: []].append((text, files, submitted, quote))
+        returnedDraftRevision &+= 1
+    }
+
+    func parkComposer(for address: DraftAddress) {
+        keepUnsent(draft, attachments, for: address, submitted: false, quote: replyQuote)
+        replyQuote = nil
+        draft = ""
+        attachments = []
+    }
+
+    func restoreUnsent(scope: String) {
+        guard let host = connection, phase == .ready || phase == .replying else { return }
+        let current = DraftAddress(scope: scope, session: host.sessionID)
+        var addresses = [current]
+        if let replacedDraft, replacedDraft.replacement == current { addresses.insert(replacedDraft.original, at: 0) }
+        if messages.isEmpty { addresses.append(DraftAddress(scope: scope, session: nil)) }
+        let pending = addresses.flatMap { returnedDrafts.removeValue(forKey: $0) ?? [] }
+        guard !pending.isEmpty else { return }
+        for submitted in [false, true] {
+            let group = pending.filter { $0.submitted == submitted }
+            guard !group.isEmpty else { continue }
+            let single = group.count == 1 ? group.first : nil
+            let text = single?.text ?? group.map { AppPrompts.reply($0.text, quoting: $0.quote) }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+            if submitted { returnToComposer(text, group.flatMap(\.files), quote: single?.quote) }
+            else { mergeIntoComposer(text, group.flatMap(\.files), submitted: false, quote: single?.quote) }
+        }
+    }
+
+    func returnToComposer(_ text: String, _ files: [DraftAttachment], quote: String? = nil) {
+        mergeIntoComposer(text, files, quote: quote)
+        notice = String(localized: "排队的消息没有发出，已放回输入框。")
+    }
+
+    private func mergeIntoComposer(_ incoming: String, _ files: [DraftAttachment], submitted: Bool = true, quote: String? = nil) {
+        var text = incoming
+        if draft.isEmpty && replyQuote == nil {
+            replyQuote = quote
+        } else if !incoming.isEmpty || quote != nil {
+            // When two independent drafts meet, each excerpt stays with its own reply.
+            if let current = replyQuote {
+                let prefix = activeDraft.returnedText
+                draft = AppPrompts.reply(draft, quoting: current)
+                if !prefix.isEmpty { activeDraft.returnedText = AppPrompts.reply(prefix, quoting: current) }
+                replyQuote = nil
+            }
+            text = AppPrompts.reply(incoming, quoting: quote)
+        }
+        if !text.isEmpty {
+            let previous = activeDraft.returnedText
+            var newer = draft.dropFirst(previous.count)
+            if !previous.isEmpty, newer.hasPrefix("\n\n") { newer = newer.dropFirst(2) }
+            let returned = [previous, text].filter { !$0.isEmpty }.joined(separator: "\n\n")
+            draft = newer.isEmpty ? returned : returned + "\n\n" + newer
+            if submitted { activeDraft.returnedText = returned }
+        }
+        if !files.isEmpty {
+            let previous = attachments.filter { activeDraft.returnedFiles.contains($0.id) }
+            var ids = Set(previous.map(\.id))
+            let returned = files.filter { ids.insert($0.id).inserted }
+            attachments = previous + returned + attachments.filter { !ids.contains($0.id) }
+            if submitted { activeDraft.returnedFiles = ids }
+        }
+    }
+
+    // Queue only within this delivery route. A new host or conversation can send immediately.
+    private var composerQueue: (route: UUID, last: UUID, task: Task<Void, Never>)?
+
+    func enqueueComposerSend(_ operation: @escaping @MainActor () async -> Void) {
+        let route = deliveryGeneration, id = UUID()
+        let previous = composerQueue?.route == route ? composerQueue?.task : nil
+        let task = Task { @MainActor in
+            await previous?.value
+            await operation()
+            if composerQueue?.last == id { composerQueue = nil }
+        }
+        composerQueue = (route, id, task)
+    }
+
+    struct QueuedMessage: Identifiable {
+        let id = UUID()
+        let route: UUID
+        let text: String
+        let starting: Bool
+        let interrupt: Bool
+        fileprivate let restore: () -> Void
+    }
+    private var interruptSending: (id: UUID, route: UUID)?
+    @Published private(set) var queuedMessages: [QueuedMessage] = []
+
+    func queueMessage(_ text: String, files: [DraftAttachment], address: DraftAddress, starting: Bool = false, interrupt: Bool = false, quote: String? = nil) -> UUID {
+        let route = deliveryGeneration
+        let prompt = AppPrompts.reply(text, quoting: quote)
+        let item = QueuedMessage(route: route, text: prompt.isEmpty ? String(localized: "附件") : prompt, starting: starting, interrupt: interrupt) { [weak self] in
+            guard let self else { return }
+            if deliveryGeneration == route { returnToComposer(text, files, quote: quote) } else { keepUnsent(text, files, for: address, quote: quote) }
+        }
+        if interrupt, let index = queuedMessages.firstIndex(where: { !$0.interrupt }) { queuedMessages.insert(item, at: index) }
+        else { queuedMessages.append(item) }
+        return item.id
+    }
+
+    func dequeue(_ id: UUID) { queuedMessages.removeAll { $0.id == id } }
+    func isQueued(_ id: UUID) -> Bool { queuedMessages.contains { $0.id == id } }
+    func cancelQueued(_ id: UUID) {
+        guard let item = queuedMessages.first(where: { $0.id == id }) else { return }
+        dequeue(id)
+        item.restore()
+    }
+
+    func enqueueOnlineSend(_ text: String, attachments: [DraftAttachment], how: SendHow,
+                           returningTo address: DraftAddress, quote: String? = nil, onDequeue: @escaping () -> Void = {}) {
+        let route = deliveryGeneration, host = connection, session = host?.sessionGeneration
+        let targetTurn = turnEndRevision
+        let id = how == .queue || how == .interrupt ? queueMessage(text, files: attachments, address: address, interrupt: how == .interrupt, quote: quote) : nil
+        let operation: @MainActor () async -> Void = { [self] in
+            @MainActor func sameConversation() -> Bool { deliveryGeneration == route && connection === host && host?.sessionGeneration == session }
+            @MainActor func hasPriorityAhead() -> Bool {
+                if let active = interruptSending, active.route == route { return active.id != id }
+                guard let first = queuedMessages.first(where: { $0.route == route && $0.interrupt }) else { return false }
+                return first.id != id
+            }
+            var requestedStop = false
+            if how != .steer {
+                for _ in 0..<1200 {
+                    if let id, !isQueued(id) { onDequeue(); return }
+                    guard sameConversation(), phase == .replying || hasPriorityAhead() else { break }
+                    if how == .interrupt, !hasPriorityAhead(), !requestedStop, targetTurn == turnEndRevision {
+                        requestedStop = true
+                        await stopTurn()
+                    }
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
+            }
+            if let id, !isQueued(id) { onDequeue(); return }
+            // Keep an interrupt's priority during asynchronous preparation of the new turn.
+            if let id {
+                if how == .interrupt { interruptSending = (id, route) }
+                dequeue(id)
+            }
+            defer { if let id, interruptSending?.id == id { interruptSending = nil }; onDequeue() }
+            guard sameConversation() else { keepUnsent(text, attachments, for: address, quote: quote); return }
+            if hasPriorityAhead(), how != .steer { returnToComposer(text, attachments, quote: quote); return }
+            await send(text, attachments: attachments, steer: how == .steer && phase == .replying, returningTo: address, quote: quote)
+        }
+        if how == .interrupt { Task { await operation() } } else { enqueueComposerSend(operation) }
+    }
+
+    private final class ComposerDraft {
+        // Consecutive returns belong ahead of newer typing, in their original queue order.
+        var returnedText = ""
+        var returnedFiles: Set<UUID> = []
+        var text = "" {
+            didSet { if !text.hasPrefix(returnedText) { returnedText = "" } }
+        }
+    }
     private var activeDraft = ComposerDraft()
     // Each editor owns its draft across the handover, including uncommitted IME input.
     // A refused create leaves the original draft in place and keeps the new draft for retry.
@@ -802,6 +1059,7 @@ final class Conversation: ObservableObject {
     var draftID: ObjectIdentifier { ObjectIdentifier(editorDraft) }
     /// Bumped when code sets the draft, so the field picks the new text up.
     @Published private(set) var draftEdits = 0
+    @Published var referencesRequested = false
     /// Nothing but blanks in the field.
     @Published private(set) var draftIsEmpty = true
     /// The field's own binding: typing goes here.
@@ -824,8 +1082,74 @@ final class Conversation: ObservableObject {
         messages.dropLast().last { $0.outgoing || !$0.text.isEmpty }
     }
 
+    /// The chat shows the main conversation (one of its segments) rather than a side conversation.
+    var isMainThread: Bool { PAKernel.isSegment(connection?.sessionID) }
+
+    /// The main conversation of the other device the chat is connected to (its own Pallas), as that device said when
+    /// the person switched to it; set by the shell.
+    @Published var deviceMain: String?
+    /// That device's name as it calls itself (「Mac Studio」), for the header.
+    @Published var deviceName: String?
+    /// The chat shows another device's main conversation: the header draws its Pallas, named after the device.
+    var isDeviceMain: Bool {
+        guard let host = connection, !host.usesEmbeddedEngine, let deviceMain else { return false }
+        return host.sessionID == deviceMain
+    }
+
+    /// 别记这段: offered on the person's own sent messages on 本机.
+    func canForget(_ row: Message) -> Bool {
+        guard PAKernel.present, UserDefaults.standard.bool(forKey: "embeddedHostSelected") && row.outgoing && row.sequence != nil && !botSession && !previewing,
+              session(of: row) != nil else { return false }
+        switch phase {
+        case .ready: return true
+        // The turn still being answered waits: its reply lands after the stretch that would be forgotten.
+        case .replying: return messages.last(where: { $0.outgoing && $0.sequence != nil })?.id != row.id
+        case .offline, .connecting: return false
+        }
+    }
+
+    /// The conversation [row] was said in: for the main conversation's rows read in from an earlier segment, that
+    /// segment; else the one the chat follows. Nil for rows handed over from another device (no place here).
+    func session(of row: Message) -> String? {
+        if let tagged = rowSegments[row.id] { return tagged.hasPrefix(Self.carriedPrefix) ? nil : tagged }
+        return connection?.sessionID
+    }
+
+    /// Memory forgets what it learned from [row]'s turn (from that message up to the next one the person
+    /// sent) and the review never reads it again; the messages stay on screen.
+    func forget(_ row: Message) async {
+        guard canForget(row), let session = self.session(of: row), !session.isEmpty, let from = row.sequence else { return }
+        // Sequence numbers count within one segment: only rows of [row]'s own segment bound the stretch.
+        let own = messages.filter { self.session(of: $0) == session }
+        let later = own.drop { $0.id != row.id }.dropFirst().first { $0.outgoing && $0.sequence != nil }?.sequence
+        // Up to the next message the person sent, or, for the newest one, up to what is there now: an open
+        // range would also keep everything said later in this conversation out of memory.
+        guard let through = later.map({ $0 - 1 }) ?? own.compactMap(\.sequence).max() else { return }
+        do {
+            try await PAKernel.forget(session: session, from: from, to: max(from, through))
+            forkToast = String(localized: "这段不会再进记忆")
+        } catch { notice = Self.describe(error) }
+    }
+
+    /// 带回主对话 is offered on a finished reply of a side conversation on 本机, once the main conversation exists.
+    func canBringBack(_ row: Message) -> Bool {
+        UserDefaults.standard.bool(forKey: "embeddedHostSelected") && !isMainThread && !botSession && !row.outgoing && !previewing
+            && row.sequence != nil && row.text.contains(where: { !$0.isWhitespace }) && PAKernel.hasMainThread
+    }
+
+    /// Puts [row]'s text into the main conversation as the person's message, naming this conversation.
+    func bringBack(_ row: Message) async {
+        do {
+            try await PAKernel.bring(AppPrompts.bringBack(title: title, reply: row.text))
+            forkToast = String(localized: "已带回主对话")
+        } catch { notice = Self.describe(error) }
+    }
+
     func canBranch(_ action: BranchAction, at row: Message) -> Bool {
         guard !forking, !switchingSession, phase == .ready, !botSession, let sequence = row.sequence else { return false }
+        // The main conversation stays one line: no 另开对话 and no editing in place; 重新回答 sends the
+        // same words again in it (without pictures, which only a fork could bring back).
+        if isMainThread, action != .retry { return false }
         switch action {
         case .fork: return !row.outgoing && !row.text.isEmpty
         case .edit: return row.outgoing && sequence > 0 && row.prompt != nil
@@ -840,6 +1164,11 @@ final class Conversation: ObservableObject {
     func branch(_ action: BranchAction, at row: Message) async {
         guard canBranch(action, at: row), let host = connection, let login,
               messages.contains(where: { $0.id == row.id }) else { return }
+        if isMainThread {
+            guard action == .retry, let question = retryPrompt, let prompt = question.prompt, question.images.isEmpty else { return }
+            await send(prompt)
+            return
+        }
         let session = host.sessionID
         let generation = host.sessionGeneration
         let target = action == .retry ? retryPrompt : row
@@ -871,6 +1200,8 @@ final class Conversation: ObservableObject {
                 throw HostError(String(localized: "没能另开对话，稍后再试。"))
             }
             let parent = host.sessionID
+            branchingSession = true
+            defer { branchingSession = false }
             disconnect()
             forkParent = parent
             await connect(address: login.address, token: login.token, existing: child) {
@@ -902,8 +1233,12 @@ final class Conversation: ObservableObject {
     var creatingSession: Bool { sessionSwitch == .creating }
 
     @discardableResult
-    func openSession(_ id: String?, bot: Bool = false, initialDraft: String? = nil, workspace: String? = nil) async -> Bool {
+    func openSession(_ requested: String?, bot: Bool = false, initialDraft: String? = nil, workspace: String? = nil) async -> Bool {
         guard let host = connection, phase == .ready || phase == .replying, !switchingSession, !forking else { return false }
+        // An ended segment of the main conversation (a notification, a remembered id) opens its current one.
+        var id = requested
+        if let asked = requested, PAKernel.isSegment(asked), let current = PAKernel.currentSegment, current != asked { id = current }
+        changeDeliveryRoute()
         if id == nil, let initialDraft { newDraft.text = initialDraft }
         sessionSwitch = id == nil ? .creating : .opening
         notice = nil
@@ -937,8 +1272,18 @@ final class Conversation: ObservableObject {
             return false
         }
     }
-    @Published private(set) var interactions: [Object] = []
+    @Published private(set) var interactions: [Object] = [] { didSet { historyRevision &+= 1 } }
     private var eventClient = ""
+
+    /// Answers an event held in the inbox (it belongs to a conversation the chat does not show).
+    private func answerHeld(_ id: String, outcome: Object, on host: Harness) async -> Bool {
+        do {
+            _ = try await host.rpcValue("$events/result", args: ["clientId": eventClient, "eventId": id, "outcome": outcome])
+            // The one answering hears no cancel for it: when it is the open conversation's own, its card goes here.
+            if connection === host { interactions.removeAll { $0["eventId"] as? String == id } }
+            return true
+        } catch { notice = Self.describe(error); return false }
+    }
 
     func answer(_ id: String, outcome: Object) async {
         guard let host = connection else { return }
@@ -948,11 +1293,21 @@ final class Conversation: ObservableObject {
         } catch { if connection === host { notice = Self.describe(error) } }
     }
 
-    /// 「本对话都允许」: answers what is pending now and every later approval of this conversation.
-    func setAutoApprove(_ enabled: Bool) {
-        autoApprove = enabled
-        guard enabled else { return }
-        allowPendingApprovals()
+    /// 「这个对话都跳过权限」: switches this conversation to 跳过权限 (danger-full-access), so the engine
+    /// and the app's own steps stop asking as that preset says, and answers what is pending now.
+    func skipPermissions() async {
+        guard let host = connection, !host.sessionID.isEmpty else { return }
+        do {
+            let reply = try await host.rpc("commands/execute", args: ["agentId": host.sessionID, "line": "/permission danger-full-access",
+                                                                      "submittedAttachments": [] as [Any]])
+            guard connection === host else { return }
+            guard (reply["result"] as? Object)?["kind"] as? String == "success" else {
+                notice = String(localized: "权限没有切换成功。")
+                return
+            }
+            allowPendingApprovals()
+            await refreshSessionModes()
+        } catch { if connection === host { notice = Self.describe(error) } }
     }
 
     /// 全自动 for this conversation (FullAuto): approvals, key steps, calls and questions all go ahead.
@@ -974,13 +1329,14 @@ final class Conversation: ObservableObject {
         if item["type"] as? String == "ready" { eventClient = item["clientId"] as? String ?? ""; return }
         guard let id = item["eventId"] as? String else { return }
         switch item["type"] as? String {
-        case "cancel": interactions.removeAll { $0["eventId"] as? String == id }
+        case "cancel":
+            interactions.removeAll { $0["eventId"] as? String == id }
         case "waterfall":
-            if item["agentId"] as? String == host.sessionID,
-               ["approval/request", "user-questions/request"].contains(item["event"] as? String ?? "") {
+            let asks = ["approval/request", "user-questions/request"].contains(item["event"] as? String ?? "")
+            if item["agentId"] as? String == host.sessionID, asks {
                 interactions.removeAll { $0["eventId"] as? String == id }
                 interactions.append(item)
-                if autoApprove || FullAuto.shared.isOn(host.sessionID), item["event"] as? String == "approval/request" {
+                if FullAuto.shared.isOn(host.sessionID), item["event"] as? String == "approval/request" {
                     await answer(id, outcome: ["kind": "result", "value": "allowed-once"])
                 } else {
                 }
@@ -990,27 +1346,206 @@ final class Conversation: ObservableObject {
     }
 
     @Published private(set) var hasOlder = false
+    /// Another device: how many older messages one 「加载更早的」 fetches from it.
+    static let olderPage = 20
+    /// Another device's history loads only when the person asks for it (「加载更早的」), never on scrolling up.
+    var olderOnRequest: Bool { connection.map { !$0.usesEmbeddedEngine } ?? false }
     @Published private(set) var loadingOlder = false
     private var firstSequence = 0
     private var cut = 0
+    /// This conversation's own history has more above what is shown.
+    private var ownOlder = false
+    /// What sharing waits for: this conversation's own history, without the main conversation's earlier segments.
+    var hasOwnOlder: Bool { ownOlder }
+    /// Main conversation: the segments still to read above this one's history, newest first, and the
+    /// one being read (where its next page ends, its cursor, whether it has more).
+    private var olderSegments: [String] = []
+    private var segmentPage: (session: String, before: Int, cursor: Int, more: Bool)?
+    /// Taken-over segments whose handed rows are already on screen (above the segment).
+    private var carriedShown: Set<String> = []
+    /// Row segment of the rows a segment was handed: "carried:<segment>". No separator is drawn above them.
+    static let carriedPrefix = "carried:"
     private func pagePosition(_ data: Object) {
         let events = (data["records"] as? [Object] ?? []).compactMap { $0["event"] as? Object }
         let first = events.compactMap { $0["seq"] as? Int }.min()
-        hasOlder = data["hasMore"] as? Bool == true && first != nil
+        ownOlder = data["hasMore"] as? Bool == true && first != nil
         if let first { firstSequence = first }
+        segmentPage = nil
+        carriedShown = []
+        olderSegments = connection.map { PAKernel.earlierSegments(than: $0.sessionID) } ?? []
+        updateHasOlder()
     }
+
+    /// The segment read last (the one the chat follows until paging leaves it) still has the rows it was handed
+    /// by another device to show above it.
+    private var carriedPending: Bool {
+        guard let done = segmentPage?.session ?? connection?.sessionID, segmentPage?.more != true else { return false }
+        return !carriedShown.contains(done) && PAKernel.segmentReason(done) == "handover"
+    }
+
+    private func updateHasOlder() {
+        hasOlder = ownOlder || segmentPage?.more == true || carriedPending || !olderSegments.isEmpty
+    }
+
+    /// One page from the main conversation's earlier segments, once this segment's own history is read. A segment
+    /// taken over from another device has the exchanges it was handed above it, before the segments before it.
+    private func loadOlderSegment(on host: Harness) async throws {
+        if carriedPending, let done = segmentPage?.session ?? connection?.sessionID {
+            carriedShown.insert(done)
+            let rows = try await carriedRows(of: done)
+            if !rows.isEmpty { messages = rows + messages }
+            updateHasOlder()
+            return
+        }
+        let session: String
+        let page: Object
+        let cursor: Int
+        if let reading = segmentPage, reading.more {
+            session = reading.session
+            cursor = reading.cursor
+            page = try await host.call("session/page", ["address": ["kind": "session", "sessionId": session],
+                "beforeSeq": reading.before, "throughSeq": cursor, "maxMessages": 100])
+        } else {
+            guard !olderSegments.isEmpty else { updateHasOlder(); return }
+            session = olderSegments.removeFirst()
+            page = try await host.snapshot(session: session, maxMessages: 100)
+            cursor = page["cursor"] as? Int ?? 0
+        }
+        let before = segmentPage?.session == session ? segmentPage?.before ?? Int.max : Int.max
+        let (events, more) = try Self.olderEvents(in: page, before: before)
+        let known = Set(messages.map(\.id))
+        let merged = Self.prepending(events, to: messages)
+        for row in merged where !known.contains(row.id) { rowSegments[row.id] = session }
+        messages = merged
+        collectFiles(events, segment: session, historyChanged: true)
+        segmentPage = (session, events.first?["seq"] as? Int ?? 0, cursor, more && !events.isEmpty)
+        updateHasOlder()
+    }
+
+
+    /// The exchanges [segment] was handed, as rows of their own segment ("carried:<segment>"). Left out: rows said
+    /// in one of this device's own segments (they came back with the conversation and show where they were said),
+    /// and rows an earlier taken-over segment already showed (the other device went on in the same segment).
+    private func carriedRows(of segment: String) async throws -> [Message] {
+        return []
+    }
+
+
+    /// The main conversation opened on a segment with little in it yet (a new day, or one just taken over from
+    /// another device): what came before is read in right away, so the page shows the conversation and not the
+    /// welcome. The welcome waits while this runs.
+    @Published private(set) var fillingMain = false
+    private var fillTask: Task<Void, Never>?
+    /// follow() is moving the chat to a new segment, keeping the rows on screen above it.
+    private var following = false
+    private func fillMainThread() {
+        guard isMainThread, fillTask == nil, hasOlder, !following else { if fillTask == nil { fillingMain = false }; return }
+        fillingMain = true
+        fillTask = Task { [weak self] in
+            for _ in 0..<4 {
+                guard let self, self.isMainThread, self.hasOlder, self.spokenRows < 4, !self.olderLoadFailed else { break }
+                await self.loadOlder()
+            }
+            self?.fillingMain = false
+            self?.fillTask = nil
+        }
+    }
+    /// Messages of the person and replies with words: what makes the page read as a conversation.
+    private var spokenRows: Int { messages.filter { $0.notice == nil && $0.tool == nil && ($0.outgoing || $0.text.contains { !$0.isWhitespace }) }.count }
+
+    // MARK: Opening the main conversation without a jump
+
+    /// The chat is opening the main conversation and the engine is not up yet: the header draws Pallas and
+    /// the rows kept from last time show, so the screen before and after the engine starts is the same one.
+    @Published private(set) var pendingMain = false
+    /// The rows on screen are the kept copy (`previewMainThread`), not yet the engine's: actions that need the
+    /// engine wait for the real ones.
+    @Published private(set) var previewing = false
+    /// The main conversation's newest events, kept for the next launch (Caches/pa-main-tail.json).
+    private var tailEvents: [Object] = []
+    private static let tailLimit = 160
+    private static var tailFile: URL { URL.cachesDirectory.appending(path: "pa-main-tail.json") }
+
+    /// Before the engine is up: says the main conversation is coming and shows its kept rows, when the kept
+    /// copy is of the segment that opens. Does nothing once rows are on screen.
+    func previewMainThread() {
+        pendingMain = true
+        guard messages.isEmpty, let current = PAKernel.storedCurrent,
+              let data = try? Data(contentsOf: Self.tailFile),
+              let kept = (try? JSONSerialization.jsonObject(with: data)) as? Object,
+              kept["session"] as? String == current, let events = kept["events"] as? [Object], !events.isEmpty else { return }
+        messages = Self.prepending(events, to: [])
+        previewing = true
+        UITrace.note("main thread preview rows=\(messages.count)")
+    }
+
+    /// Rows of the same event keep the ids they had in the kept copy, matched in order within each event: the
+    /// history sees the same rows and does not draw them again.
+    static func carryIDs(from kept: [Message], to rows: inout [Message]) {
+        var ids: [Int: [UUID]] = [:]
+        for row in kept { if let seq = row.sequence { ids[seq, default: []].append(row.id) } }
+        var used: [Int: Int] = [:]
+        for i in rows.indices {
+            guard let seq = rows[i].sequence, let list = ids[seq] else { continue }
+            let n = used[seq, default: 0]
+            guard n < list.count else { continue }
+            rows[i].id = list[n]
+            used[seq] = n + 1
+        }
+    }
+
+    /// The chat is not opening the main conversation after all (a side conversation, another device).
+    func notOpeningMain() {
+        pendingMain = false
+        if previewing { previewing = false; messages = [] }
+    }
+
+    /// Keeps the main conversation's newest events for the next launch: at the end of each turn and when the
+    /// app goes to the background.
+    func saveMainTail() {
+        guard isMainThread, let session = connection?.sessionID, !tailEvents.isEmpty else { return }
+        let kept: Object = ["session": session, "events": Array(tailEvents.suffix(Self.tailLimit))]
+        guard let data = try? JSONSerialization.data(withJSONObject: kept) else { return }
+        try? data.write(to: Self.tailFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    private func keepTail(_ item: Object) {
+        guard isMainThread, let event = item["event"] as? Object else { return }
+        tailEvents.append(event)
+        if tailEvents.count > Self.tailLimit * 2 { tailEvents.removeFirst(tailEvents.count - Self.tailLimit) }
+    }
+
+    /// Main conversation: the segment each row came from, for rows read from earlier segments (paging up,
+    /// or carried over when the engine moved on). Rows not listed belong to the segment the chat follows.
+    private var rowSegments: [UUID: String] = [:]
+
+    /// The main-conversation segment [row] belongs to; nil outside the main conversation. Two neighbouring
+    /// rows with different segments are where the chat draws a segment separator.
+    func segment(of row: Message) -> String? {
+        guard isMainThread else { return nil }
+        return rowSegments[row.id] ?? connection?.sessionID
+    }
+
+    /// The main-conversation segment the chat follows; nil outside the main conversation.
+    var currentSegment: String? { isMainThread ? connection?.sessionID : nil }
+
+
+    /// The engine started a new segment of the main conversation while the chat shows the old one:
+    /// open the new one and keep everything on screen above it, with paging carrying on from there.
+    private func watchMainThread() {}
 
     func loadShareHistory() async throws {
         guard let host = connection else { return }
         let session = host.sessionID
         let generation = host.sessionGeneration
-        while hasOlder {
+        // This conversation's own history; the main conversation's earlier segments are not shared with it.
+        while ownOlder {
             try Task.checkCancellation()
             let previous = firstSequence
             if loadingOlder { try await Task.sleep(for: .milliseconds(100)); continue }
             await loadOlder()
             guard connection === host && host.sessionID == session && host.sessionGeneration == generation else { throw HostError(String(localized: "对话连接已改变。")) }
-            if hasOlder && previous == firstSequence { throw HostError(notice ?? String(localized: "无法读取完整历史。")) }
+            if ownOlder && previous == firstSequence { throw HostError(notice ?? String(localized: "无法读取完整历史。")) }
         }
     }
 
@@ -1044,27 +1579,36 @@ final class Conversation: ObservableObject {
         return (events, more)
     }
 
+    @Published private(set) var olderLoadFailed = false
+
     func loadOlder() async {
-        guard let host = connection, hasOlder, !loadingOlder else { return }
+        guard let host = connection, hasOlder, !loadingOlder, !following else { return }
         let session = host.sessionID
         let generation = host.sessionGeneration
         loadingOlder = true
+        olderLoadFailed = false
         defer { if connection === host && host.sessionID == session && host.sessionGeneration == generation { loadingOlder = false } }
+        if !ownOlder {
+            do { try await loadOlderSegment(on: host) }
+            catch { if connection === host && host.sessionID == session && host.sessionGeneration == generation { olderLoadFailed = true; notice = Self.describe(error) } }
+            return
+        }
         do {
             let before = firstSequence
             let page = try await host.call("session/page", ["address": ["kind": "session", "sessionId": host.sessionID],
-                "beforeSeq": before, "throughSeq": cut, "maxMessages": 100])
+                "beforeSeq": before, "throughSeq": cut, "maxMessages": host.usesEmbeddedEngine ? 100 : Self.olderPage])
             guard connection === host && host.sessionID == session && host.sessionGeneration == generation else { return }
             let (events, more) = try Self.olderEvents(in: page, before: before)
             let merged = Self.prepending(events, to: messages)
             if let first = events.first?["seq"] as? Int { firstSequence = first }
-            hasOlder = more
+            ownOlder = more
+            updateHasOlder()
             var traced = false
             for event in events { traced = recordTrace(event) || traced }
             if traced { rebuildTraces() }
             messages = merged
             collectFiles(events, historyChanged: true)
-        } catch { if connection === host && host.sessionID == session && host.sessionGeneration == generation { notice = Self.describe(error) } }
+        } catch { if connection === host && host.sessionID == session && host.sessionGeneration == generation { olderLoadFailed = true; notice = Self.describe(error) } }
     }
 
     static func prepending(_ events: [Object], to current: [Message]) -> [Message] {
@@ -1089,7 +1633,17 @@ final class Conversation: ObservableObject {
     private var partialID: UUID?
 
     private func applySnapshot(_ snapshot: Object, on host: Harness) {
+        watchMainThread()
+        // The kept rows on screen, so the engine's rows of the same events take their identities and nothing is
+        // drawn anew.
+        let preview = previewing ? messages : []
+        pendingMain = false
+        previewing = false
+        tailEvents = []
+        historySessionID = host.origin.absoluteString + "/" + host.sessionID
+        manul = ManulReactions()
         cut = snapshot["cursor"] as? Int ?? 0
+        olderLoadFailed = false
         pagePosition(snapshot)
         messages = []; deliverables = []; fileEvents = [:]; finishedTurns = []
         turnRequests.removeAll()
@@ -1112,7 +1666,11 @@ final class Conversation: ObservableObject {
         todoEvents = false
         phase = .ready
         for record in snapshot["records"] as? [Object] ?? [] { update(record, replaying: true) }
+        resumeReply(snapshot["assistantStream"] as? Object)
+        // What this conversation asked while the chat showed another one waits here now.
+        if !preview.isEmpty { Self.carryIDs(from: preview, to: &messages) }
         rebuildTraces()
+        fillMainThread()
         UITrace.note("snapshot session=\(Log.session(host.sessionID)) generation=\(host.sessionGeneration.uuidString.prefix(8)) records=\((snapshot["records"] as? [Object])?.count ?? 0) messages=\(messages.count) older=\(hasOlder) phase=\(phase)")
         watchProjections(on: host)
         if modelName.isEmpty, let catalog = modelCatalog, let fallback = catalog.fallback,
@@ -1122,9 +1680,41 @@ final class Conversation: ObservableObject {
         }
     }
 
+    /// A missing saved session may be replaced before the first snapshot, within the same delivery route.
+    func connectEmbedded(address: String, token: String, resuming session: String?, plan: UUID,
+                         beginReplacement: () -> Bool, afterSnapshot: @escaping () -> Void) async {
+        await connect(address: address, token: token, resuming: session, scope: "embedded", plan: plan,
+                      beginReplacement: beginReplacement, afterSnapshot: afterSnapshot)
+    }
+
+    /// Goes back to `session` on the host whose drafts are kept under `scope` (本机 or a computer's profile).
+    /// When that conversation does not open at all, a new one opens in its place on the same route.
+    func connect(address: String, token: String, resuming session: String?, scope: String, plan: UUID,
+                 beginReplacement: () -> Bool, afterSnapshot: @escaping () -> Void) async {
+        var opened = false
+        let didOpen = { [self] in
+            opened = true
+            afterSnapshot()
+            restoreUnsent(scope: scope)
+        }
+        await connect(address: address, token: token, existing: session, plan: plan, afterSnapshot: didOpen)
+        guard !opened, let session, plan == deliveryGeneration, phase == .offline, connection == nil,
+              beginReplacement() else { return }
+        Log.connection.error("conversation \(Log.session(session), privacy: .public) did not open; starting a new one")
+        parkComposer(for: .init(scope: scope, session: session))
+        await connect(address: address, token: token, plan: plan) { [self] in
+            if let replacement = connection?.sessionID {
+                // Only drafts may follow this fallback. A send still checks its original destination.
+                replacedDraft = (.init(scope: scope, session: session), .init(scope: scope, session: replacement))
+            }
+            didOpen()
+        }
+    }
+
     func connect(address: String, token: String, existing: String? = nil, workspaceID: String? = nil,
-                 managedEngineHome: URL? = nil, bot: Bool = false, afterSnapshot: (() async -> Void)? = nil) async {
-        guard phase == .offline else { return }
+                 managedEngineHome: URL? = nil, bot: Bool = false, plan: UUID? = nil, afterSnapshot: (() async -> Void)? = nil) async {
+        guard phase == .offline, plan == nil || plan == deliveryGeneration else { return }
+        let attempt = plan ?? changeDeliveryRoute()
         notice = nil
         let target = URL(string: address).map { $0.host == "127.0.0.1" ? "loopback:" + String($0.port ?? 0) : "host" } ?? "host"
         Log.connection.notice("connect \(target, privacy: .public) session=\(Log.session(existing), privacy: .public)")
@@ -1155,9 +1745,9 @@ final class Conversation: ObservableObject {
                 guard connection === host else { return }
                 Log.connection.error("stream ended \(target, privacy: .public) session=\(Log.session(host.sessionID), privacy: .public) phase=\(String(describing: self.phase), privacy: .public) reason=\(Log.reason(error), privacy: .public)")
                 // The link dropped, not the user: what they were typing stays for the reconnect.
-                let unsent = draft, tray = attachments
-                disconnect()
-                draft = unsent; attachments = tray
+                let unsent = draft, tray = attachments, quote = replyQuote
+                disconnect(preserving: phase == .connecting && deliveryGeneration == attempt ? attempt : nil)
+                draft = unsent; attachments = tray; replyQuote = quote
                 notice = Self.describe(error)
             }
         } catch {
@@ -1237,21 +1827,46 @@ final class Conversation: ObservableObject {
         return true
     }
 
-    func send(_ text: String, attachments: [DraftAttachment] = [], steer: Bool = false, requestID: UUID = UUID()) async {
+    /// `replacing`: a held message this one sends again; its 「未送达」 copy leaves once this one is in the chat.
+    func send(_ reply: String, attachments: [DraftAttachment] = [], steer: Bool = false, requestID: UUID = UUID(),
+              returningTo address: DraftAddress? = nil, quote: String? = nil, replacing held: UUID? = nil) async {
+        let text = AppPrompts.reply(reply, quoting: quote)
+        let origin = address.map { DraftAddress(scope: $0.scope, session: $0.session ?? connection?.sessionID) }
+        let route = deliveryGeneration, originalHost = connection, originalSession = connection?.sessionGeneration
+        var recorded = false
+        defer {
+            if !recorded, let origin {
+                if route == deliveryGeneration, connection === originalHost, connection?.sessionGeneration == originalSession {
+                    let reason = notice
+                    returnToComposer(reply, attachments, quote: quote)
+                    if let reason { notice = reason }
+                } else {
+                    keepUnsent(reply, attachments, for: origin, quote: quote)
+                }
+            }
+        }
         guard !switchingSession, !Task.isCancelled else { return }
+        #if APP_STORE
+        if let host = connection, !host.usesEmbeddedEngine {
+            let recipient = [host.origin.host, modelProvider.isEmpty ? nil : modelProvider, modelName.isEmpty ? nil : modelName].compactMap { $0 }.joined(separator: " / ")
+            guard await StoreDataConsent.model(recipient),
+                  connection === host, host.sessionGeneration == originalSession, !Task.isCancelled else { return }
+        }
+        #endif
         let fileNames = attachments.filter { !$0.isImage }.map(\.name)
         if steer {
             guard phase == .replying, !forking, !botSession, let host = connection else { return }
             let session = host.sessionID
             let generation = host.sessionGeneration
             let request = requestID
+            recorded = true
             messages.append(Message(outgoing: true, text: text, requestID: request, prompt: text,
                                     hasAttachment: !attachments.isEmpty, files: fileNames,
                                     drafts: attachments, steering: true))
             do {
                 if try await host.prompt(text, attachments: attachments, requestID: request, mode: "steer") { if connection === host, host.sessionID == session && host.sessionGeneration == generation { notice = Self.imagesAsFiles } }
             } catch {
-                guard connection === host && host.sessionID == session && host.sessionGeneration == generation else { return }
+                guard connection === host && host.sessionID == session && host.sessionGeneration == generation else { recorded = false; return }
                 if let index = messages.firstIndex(where: { $0.requestID == request && $0.sequence == nil }) {
                     messages[index].steering = false
                     messages[index].failed = true
@@ -1267,33 +1882,111 @@ final class Conversation: ObservableObject {
             await ChatGPTChannel.prepareTurn(on: host)
             guard connection === host, host.sessionGeneration == generation, phase == .ready, !switchingSession, !Task.isCancelled else { return }
         }
+        recorded = true
         phase = .replying
         notice = nil
         let request = requestID
+        if let held, let index = messages.firstIndex(where: { $0.requestID == held && $0.failed }) { messages.remove(at: index) }
         messages.append(Message(outgoing: true, text: text, requestID: request, prompt: text,
                                 hasAttachment: !attachments.isEmpty, files: fileNames, drafts: attachments))
+        let unusable = botSession ? nil : await unusableModel(on: host)
+        guard connection === host, host.sessionID == session, host.sessionGeneration == generation, !switchingSession else {
+            recorded = false
+            return
+        }
+        if let unusable {
+            UITrace.note("send held: model \(modelProvider)/\(modelName) not in catalog (empty = host default)")
+            if let index = messages.firstIndex(where: { $0.requestID == request && $0.sequence == nil }) { messages[index].failed = true }
+            if phase == .replying, !traces.contains(where: \.running) { phase = .ready }
+            notice = unusable.notice
+            // Where to pick another is not on every screen (on iPad it sits in the title menu): open it now.
+            heldForModel = HeldForModel(requestID: request, session: session, generation: generation,
+                                        followedDefault: modelName.isEmpty, model: unusable.model)
+            modelSheetRequest += 1
+            return
+        }
         do {
             if botSession {
                 _ = try await host.bot("send", ["sessionId": host.sessionID, "text": text])
-            } else if try await host.prompt(text, attachments: attachments, requestID: request) { if connection === host, host.sessionID == session && host.sessionGeneration == generation { notice = Self.imagesAsFiles } }
+            // On this device's engine a message is read at the next step whether or not a turn is under way: one the
+            // engine started meanwhile (a call ended, a task came due) does not make the person wait for all of it.
+            } else if try await host.prompt(text, attachments: attachments, requestID: request, mode: host.usesEmbeddedEngine ? "steer" : "queue") { if connection === host, host.sessionID == session && host.sessionGeneration == generation { notice = Self.imagesAsFiles } }
         }
         catch {
-            guard connection === host && host.sessionID == session && host.sessionGeneration == generation else { return }
+            guard connection === host && host.sessionID == session && host.sessionGeneration == generation else { recorded = false; return }
             // The host answered and refused (a model without image input, a bad attachment …): the link
             // is fine, so the message stays here, 「未送达 · 已保留」, to edit and resend.
             if let refusal = error as? HostError, botSession || refusal.code?.contains("/") == true,
                let index = messages.firstIndex(where: { $0.requestID == request && $0.sequence == nil }) {
+                UITrace.note("send refused code=\(refusal.code ?? "-") detail=\(refusal.detail ?? "-")")
                 messages[index].failed = true
                 if phase == .replying, !traces.contains(where: \.running) { phase = .ready }
                 notice = HostError.explain(error)
                 return
             }
             Log.connection.error("send failed session=\(Log.session(host.sessionID), privacy: .public) reason=\(Log.reason(error), privacy: .public)")
-            let unsent = draft, tray = self.attachments
+            let unsent = draft, tray = self.attachments, pendingQuote = replyQuote
             disconnect()
-            draft = unsent; self.attachments = tray
+            draft = unsent; self.attachments = tray; replyQuote = pendingQuote
+            mergeIntoComposer(reply, attachments, quote: quote)
             notice = Self.describe(error) + String(localized: " 消息可能没发出去，已放回输入框。")
         }
+    }
+
+    /// The conversation's model has left the host's list (its account signed out, its key or route removed):
+    /// the engine would refuse the message or fail the turn, so say which model and what to do.
+    /// A stale list is read again before deciding. A route that only failed to list this time counts as
+    /// offered (`HostModelCatalog.offers`), so a host or provider that is briefly unreachable never lands here.
+    private func unusableModel(on host: Harness) async -> (notice: String, model: String)? {
+        // A new conversation whose default left the list shows no model, but the engine still sends with that default.
+        func effective(_ catalog: HostModelCatalog) -> ModelPick? {
+            modelName.isEmpty ? catalog.fallback : ModelPick(channel: modelProvider, model: modelName)
+        }
+        guard needsModelSetup != true, let cached = modelCatalog, let stale = effective(cached),
+              !cached.offers(channel: stale.channel, model: stale.model) else { return nil }
+        await refreshModelCatalog(on: host)
+        guard connection === host, let catalog = modelCatalog, let pick = effective(catalog),
+              !catalog.offers(channel: pick.channel, model: pick.model) else { return nil }
+        let name = ModelName.short(pick.model)
+        if pick.channel == ChatGPTChannel.route, !ChatGPTAccount.shared.signedIn {
+            return (String(localized: "ChatGPT 已退出登录，消息没发出去。重新登录，或换个模型再发。"), name)
+        }
+        return (String(localized: "「\(name)」现在用不了，消息没发出去。换个模型再发。"), name)
+    }
+
+    /// 「选择模型」 on the held message: the sheet again, after it was closed without a pick.
+    func askForModel() {
+        guard heldForModel != nil else { return }
+        modelSheetRequest += 1
+    }
+
+    /// The model sheet closed. If the held message's conversation now has a model the host offers, the message goes
+    /// with it. Closed without a pick, the message stays held, 「选择模型」 under it.
+    func sendHeldMessage(on host: Harness) async {
+        guard let held = heldForModel else { return }
+        guard connection === host, host.sessionID == held.session, host.sessionGeneration == held.generation,
+              let message = messages.first(where: { $0.requestID == held.requestID && $0.failed }) else {
+            heldForModel = nil
+            return
+        }
+        guard !modelName.isEmpty, modelCatalog?.offers(channel: modelProvider, model: modelName) == true,
+              phase == .ready, !switchingSession, !forking else { return }
+        heldForModel = nil
+        if held.followedDefault { await replaceGoneDefault(on: host) }
+        guard connection === host, host.sessionID == held.session, host.sessionGeneration == held.generation else { return }
+        await send(message.prompt ?? message.text, attachments: message.drafts, replacing: held.requestID)
+    }
+
+    /// The pick that sent a message held for a gone default also becomes the default, so the next new conversation
+    /// does not stop at the same place. A default that follows the last pick is saved by the host with the pick
+    /// itself; only a fixed one is still the gone model here.
+    private func replaceGoneDefault(on host: Harness) async {
+        guard let settings = try? await HostModelDefaultSettings.read(host), connection === host,
+              settings.writable, settings.value.remember == false, let catalog = modelCatalog,
+              !catalog.offers(channel: settings.value.provider, model: settings.value.model) else { return }
+        let desired = HostModelDefault(provider: modelProvider, model: modelName, effort: modelEffort, remember: false)
+        do { _ = try await settings.save(desired, on: host) }
+        catch { Log.connection.error("gone default not replaced reason=\(Log.reason(error), privacy: .public)") }
     }
 
     static let imagesAsFiles = String(localized: "当前模型不读图片，图片已作为文件发给对话，工具可以打开它们。")
@@ -1301,10 +1994,9 @@ final class Conversation: ObservableObject {
     /// 「编辑后重发」 on a message the host did not accept: back into the draft.
     func editFailed(_ id: UUID) {
         guard let index = messages.firstIndex(where: { $0.id == id && $0.failed }) else { return }
-        let text = messages[index].prompt ?? messages[index].text
-        attach(messages[index].drafts)
-        messages.remove(at: index)
-        draft = draft.isEmpty ? text : draft + "\n" + text
+        let message = messages.remove(at: index)
+        if let held = heldForModel, held.requestID == message.requestID { heldForModel = nil }
+        mergeIntoComposer(message.prompt ?? message.text, message.drafts)
     }
 
     func stopTurn() async {
@@ -1314,7 +2006,8 @@ final class Conversation: ObservableObject {
         do {
             let reply = try await host.call("session/cancel", ["sessionId": host.sessionID])
             guard reply["accepted"] as? Bool == true else { throw HostError(String(localized: "没收到确认，可能还没停下。稍后再看。")) }
-            await returnPendingSteers(host)
+            // A message the person sent that Pallas had not read yet stays: the stop keeps the host's inbox, so it is
+            // answered next, as any message is.
         } catch {
             if connection === host && stopRequest == request {
                 stopRequest = nil
@@ -1337,42 +2030,14 @@ final class Conversation: ObservableObject {
         guard result["accepted"] as? Bool == true, connection === host, host.sessionGeneration == generation else { return false }
         if let index = messages.firstIndex(where: { $0.requestID == request && $0.sequence == nil }) {
             let prompt = messages.remove(at: index)
-            if draft.isEmpty { draft = prompt.prompt ?? prompt.text }
-            attach(prompt.drafts)
+            mergeIntoComposer(prompt.prompt ?? prompt.text, prompt.drafts)
         }
         if phase == .replying, !traces.contains(where: \.running) { phase = .ready }
         return true
     }
 
-    /// A stop keeps the host's inbox, so a steer the agent had not read yet would sit there and ride along
-    /// with the next message. Stopping means not continuing: take such steers back and return them to the composer.
-    private func returnPendingSteers(_ host: Harness) async {
-        let session = host.sessionID
-        let pending = messages.filter { $0.steering && $0.sequence == nil && $0.requestID != nil }
-        guard !pending.isEmpty,
-              let state = try? await host.call("session/state", ["sessionId": session]),
-              connection === host, host.sessionID == session else { return }
-        let queue = state["queue"] as? [Object] ?? []
-        var returned: [Message] = []
-        for row in pending {
-            guard let request = row.requestID?.uuidString,
-                  let item = queue.first(where: { ($0["rpcId"] as? String)?.caseInsensitiveCompare(request) == .orderedSame }),
-                  let id = item["id"] as? String else { continue }
-            do {
-                _ = try await host.call("session/updateQueue", ["sessionId": session, "itemId": id, "action": ["kind": "remove"]])
-                returned.append(row)
-            } catch { continue }
-        }
-        guard connection === host, host.sessionID == session, !returned.isEmpty else { return }
-        let ids = Set(returned.map(\.id))
-        messages.removeAll { ids.contains($0.id) }
-        let text = returned.map { $0.prompt ?? $0.text }.joined(separator: "\n\n")
-        draft = draft.isEmpty ? text : text + "\n\n" + draft
-        attach(returned.flatMap(\.drafts))
-        notice = String(localized: "插话的消息还没被读到，已放回输入框。")
-    }
-
-    func disconnect() {
+    func disconnect(preserving plan: UUID? = nil) {
+        if plan != deliveryGeneration { changeDeliveryRoute() }
         if let connection {
             Log.connection.notice("disconnect session=\(Log.session(connection.sessionID), privacy: .public) phase=\(String(describing: self.phase), privacy: .public)")
         }
@@ -1391,21 +2056,28 @@ final class Conversation: ObservableObject {
     }
 
     private func resetSessionState(draft nextDraft: ComposerDraft = ComposerDraft()) {
+        manul = ManulReactions()
+        rowSegments = [:]
         applyModel(nil); deliverables = []; fileEvents = [:]; finishedTurns = []
         traceLog = [:]; traces = []; approvalCalls = [:]; approvalOutcomes = [:]
         todos = []; contextMeter = nil; todoSeedSeq = -1; todoEvents = false
         sessionModes = SessionModes()
         modesRead = UUID()
-        autoApprove = false
         forkToast = nil
         botSession = false
         forkParent = nil
         activeDraft = nextDraft; draftEdits &+= 1; noteDraftEmptiness()
+        replyQuote = nil
         attachments = []
         pendingTools.removeAll()
         preparingPhoneCommand = false
         turnInputs = nil
-        turnRequests.removeAll()
+        if !turnRequests.isEmpty {
+            let pending = turnRequests
+            turnRequests.removeAll()
+            completedTurns.send(CompletedTurn(session: connection?.sessionID ?? "", title: title, requests: pending,
+                                              reply: "", notice: TurnNotice(kind: "aborted"), sequence: nil))
+        }
         turnStartSequence = nil
         stopRequest = nil
         forking = false
@@ -1428,6 +2100,7 @@ final class Conversation: ObservableObject {
 
     private func update(_ item: Object, replaying: Bool = false) {
         if !Self.isWordDelta(item) { landHeld() }
+        keepTail(item)
         if let frame = item["frame"] as? Object {
             switch frame["type"] as? String {
             case "start":
@@ -1452,9 +2125,9 @@ final class Conversation: ObservableObject {
         if recordTrace(event) && !replaying { rebuildTraces() }
         let seq = event["seq"] as? Int ?? Int.max
         switch event["type"] as? String {
-        case "user/message":
-            if let late = Message.notice(event) {
-                if !messages.contains(where: { $0.sequence == late.sequence }) { messages.append(late) }
+        case "user/message", "agent/inbox/spliced":
+            if let row = Message.notice(event) {
+                if !messages.contains(where: { $0.sequence == row.sequence }) { messages.append(row) }
                 return
             }
             guard !botSession || replaying, let row = Message.user(event) else { return }
@@ -1463,16 +2136,22 @@ final class Conversation: ObservableObject {
             if let count = turnInputs { turnInputs = count + 1 }
             if let request = row.requestID, let i = messages.firstIndex(where: { $0.requestID == request }) {
                 let steered = messages[i].steering
+                if !replaying { manul.receivedMessage(withImage: !row.images.isEmpty || messages[i].drafts.contains(where: \.isImage)) }
                 messages[i].sequence = row.sequence
-                HostImage.adopt(messages[i].drafts, as: row.images)
+                HostImage.adopt(messages[i].drafts, as: row.images, scope: historySessionID)
                 messages[i].images = row.images
                 messages[i].files = row.files
+                messages[i].fileSources = row.fileSources
                 messages[i].time = row.time
                 messages[i].steering = false
+                messages[i].pickedFileSources = messages[i].drafts.filter { !$0.isImage }
                 messages[i].drafts = []
                 // A steer lands when the agent takes it: after everything that arrived before its echo.
                 if steered, i < messages.count - 1 { messages.append(messages.remove(at: i)) }
-            } else { messages.append(row) }
+            } else {
+                if !replaying { manul.receivedMessage(withImage: !row.images.isEmpty) }
+                messages.append(row)
+            }
         case "model/selection":
             if !replaying, data["model"] is String { applyModel(data) }
         case "session/title":
@@ -1481,7 +2160,12 @@ final class Conversation: ObservableObject {
             if seq > todoSeedSeq { todos = TodoItem.list(data["todos"]) ?? []; todoEvents = true }
         case "tool/call", "tool/result":
             guard let row = Message.toolRecord(event), let id = row.tool?.id else { return }
-            if event["type"] as? String == "tool/call" { pendingTools.insert(id) } else { pendingTools.remove(id) }
+            if event["type"] as? String == "tool/call" {
+                let fresh = pendingTools.insert(id).inserted
+                if fresh, !replaying, let step = row.tool, let host = connection {
+                    manul.called(step, onHandheld: host.runsOnHandheld)
+                }
+            } else { pendingTools.remove(id) }
             if let index = messages.lastIndex(where: { $0.tool?.id == id }) { messages[index].mergeTool(row) }
             else { messages.append(row) }
             // Hosts without `todo/write` events: the successful todo_write call's own list.
@@ -1509,6 +2193,7 @@ final class Conversation: ObservableObject {
         case "llm/retry":
             if let row = Message.notice(event), !messages.contains(where: { $0.sequence == row.sequence }) { messages.append(row) }
         case "turn/start":
+            if !replaying { manul.beginTurn() }
             pendingTools.removeAll()
             turnStartSequence = event["seq"] as? Int
             turnInputs = 0
@@ -1516,6 +2201,7 @@ final class Conversation: ObservableObject {
             if seq > todoSeedSeq { todos = [] }
         case "turn/end":
             if preparingPhoneCommand { preparingPhoneCommand = false }
+            turnEndRevision &+= 1
             pendingTools.removeAll()
             stopRequest = nil
             phase = .ready
@@ -1531,6 +2217,7 @@ final class Conversation: ObservableObject {
     }
 
     private func publishTurnEnd(_ data: Object, session: String, sequence: Int?) {
+        saveMainTail()
         let turn = data["turn"] as? Int
         let rows = messages.filter { row in
             guard !row.outgoing, row.tool == nil, row.notice == nil, !row.interrupted, !row.text.isEmpty,
@@ -1574,12 +2261,41 @@ final class Conversation: ObservableObject {
         var row = messages[index]
         row.text += heldText
         row.thinking += heldThinking
+        updatingLastReply = phase == .replying && index == messages.count - 1
         messages[index] = row
+        updatingLastReply = false
     }
 
     private func discardPartial() {
         heldText = ""; heldThinking = ""
         if let partialID { messages.removeAll { $0.id == partialID } }
         partialID = nil
+    }
+
+    /// A reply still being written when the conversation opens (switched back to, reconnected): its words so far
+    /// come once in the snapshot (`assistantStream`), and only later words come as frames. Without them the reply
+    /// started where the person came back, mid-sentence or inside a ```app block whose opening line was lost, so
+    /// the code showed as text.
+    private func resumeReply(_ baseline: Object?) {
+        // Held words and the reply row belong to the conversation shown before.
+        discardPartial()
+        guard phase == .replying, let attempt = baseline?["activeAttempt"] as? Object,
+              let records = attempt["stream"] as? [Object] else { return }
+        // Already saved (it ended as the snapshot was taken): the saved reply is in the records.
+        if let turn = attempt["turn"] as? Int, let step = attempt["step"] as? Int,
+           messages.contains(where: { !$0.outgoing && $0.tool == nil && $0.notice == nil && $0.turn == turn && $0.step == step }) { return }
+        var text = "", thinking = ""
+        for record in records {
+            switch record["type"] as? String {
+            case "text-chunks": text += (record["texts"] as? [String] ?? []).joined()
+            case "reasoning-chunks": thinking += (record["texts"] as? [String] ?? []).joined()
+            case "tool-call-chunks" where record["name"] as? String == "iphone_screen": preparingPhoneCommand = true
+            default: break
+            }
+        }
+        guard !text.isEmpty || !thinking.isEmpty else { return }
+        let row = Message(outgoing: false, text: text, thinking: thinking)
+        partialID = row.id
+        messages.append(row)
     }
 }

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -68,9 +69,17 @@ actor AuthorizedFolders {
         let grant = FolderGrant(id: existing.map { items[$0].id } ?? UUID(), name: url.lastPathComponent, bookmark: bookmark)
         if let existing { items[existing] = grant } else { items.append(grant) }
         try save(items)
+        #if os(iOS)
+        held.removeValue(forKey: grant.id)?.stopAccessingSecurityScopedResource()
+        #endif
     }
 
-    func revoke(_ id: UUID) throws { try save(grants().filter { $0.id != id }) }
+    func revoke(_ id: UUID) throws {
+        try save(grants().filter { $0.id != id })
+        #if os(iOS)
+        held.removeValue(forKey: id)?.stopAccessingSecurityScopedResource()
+        #endif
+    }
 
     #if os(iOS)
     /// Whether iCloud Drive itself (its root) is among the grants.
@@ -84,6 +93,10 @@ actor AuthorizedFolders {
 
     /// Folders this process keeps open so the engine's file tools reach them directly.
     private var held: [UUID: URL] = [:]
+    func unavailableGrants() -> Set<UUID> {
+        _ = holdAll()
+        return Set(((try? grants()) ?? []).map(\.id)).subtracting(held.keys)
+    }
 
     /// Opens every grant for the life of the app (and closes revoked ones); returns [{name, path}].
     func holdAll() -> [[String: String]] {
@@ -114,7 +127,7 @@ actor AuthorizedFolders {
     }
     #endif
 
-    func perform(_ request: FolderRequest.Arguments, workspace: URL) throws -> String {
+    func perform(_ request: FolderRequest.Arguments, workspace: URL) async throws -> String {
         try Task.checkCancellation()
         var items = try grants()
         let value: Any
@@ -166,30 +179,53 @@ actor AuthorizedFolders {
             guard target.resolvingSymlinksInPath().standardizedFileURL.path == target.standardizedFileURL.path else {
                 throw HostError(String(localized: "无法通过符号链接读取。"), code: "folder_invalid_path")
             }
-            var coordinationError: NSError?
-            var result: Result<Any, Error>?
-            NSFileCoordinator().coordinate(readingItemAt: target, options: [], error: &coordinationError) { coordinated in
-                result = Result {
-                    try Task.checkCancellation()
-                    guard coordinated.resolvingSymlinksInPath().standardizedFileURL.path == target.standardizedFileURL.path else {
-                        throw HostError(String(localized: "目录已变化，请重新列出文件。"), code: "folder_invalid_path")
-                    }
-                    guard request.action == "list" || request.action == "open" else {
-                        throw HostError(String(localized: "未知的文件操作。"), code: "folder_invalid_action")
-                    }
-                    let fd = try Self.openRelative(root, parts: relative.isEmpty ? [] : parts,
-                                                   directory: request.action == "list")
-                    defer { close(fd) }
-                    if request.action == "list" { return try Self.list(fd, offset: request.offset ?? 0) }
-                    return try Self.materialize(fd, name: coordinated.lastPathComponent, workspace: workspace)
-                }
-            }
-            if let coordinationError { throw coordinationError }
-            guard let result else { throw HostError(String(localized: "文件提供方未回应。"), code: "folder_provider_error") }
-            value = try result.get()
+            return try await Self.coordinatedRead(request, target: target, root: root, parts: relative.isEmpty ? [] : parts, workspace: workspace)
         }
         let data = try JSONSerialization.data(withJSONObject: value)
         return String(decoding: data, as: UTF8.self)
+    }
+
+    private final class CoordinatorBox: @unchecked Sendable {
+        let value = NSFileCoordinator()
+    }
+
+    private nonisolated static func coordinatedRead(_ request: FolderRequest.Arguments, target: URL, root: URL, parts: [String], workspace: URL) async throws -> String {
+        let box = CoordinatorBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    var coordinationError: NSError?
+                    var result: Result<String, Error>?
+                    box.value.coordinate(readingItemAt: target, options: [], error: &coordinationError) { coordinated in
+                        result = Result {
+                            guard coordinated.resolvingSymlinksInPath().standardizedFileURL.path == target.standardizedFileURL.path else {
+                                throw HostError(String(localized: "目录已变化，请重新列出文件。"), code: "folder_invalid_path")
+                            }
+                            guard request.action == "list" || request.action == "open" else {
+                                throw HostError(String(localized: "未知的文件操作。"), code: "folder_invalid_action")
+                            }
+                            let fd = try Self.openRelative(root, parts: parts,
+                                                           directory: request.action == "list")
+                            defer { close(fd) }
+                            let payload: Any = request.action == "list"
+                                ? try Self.list(fd, offset: request.offset ?? 0)
+                                : try Self.materialize(fd, name: coordinated.lastPathComponent, workspace: workspace)
+                            let data = try JSONSerialization.data(withJSONObject: payload)
+                            return String(decoding: data, as: UTF8.self)
+                        }
+                    }
+                    if let coordinationError {
+                        continuation.resume(throwing: coordinationError)
+                    } else if let result {
+                        continuation.resume(with: result)
+                    } else {
+                        continuation.resume(throwing: HostError(String(localized: "文件提供方未回应。"), code: "folder_provider_error"))
+                    }
+                }
+            }
+        } onCancel: {
+            box.value.cancel()
+        }
     }
 
     // Traverse relative to a held directory descriptor. Replacing a component
@@ -250,6 +286,10 @@ actor AuthorizedFolders {
         guard info.st_mode & S_IFMT == S_IFREG else {
             throw HostError(String(localized: "请选择普通文件。"), code: "folder_not_file")
         }
+        let maxMaterializeBytes: off_t = 200 * 1024 * 1024
+        guard info.st_size <= maxMaterializeBytes else {
+            throw HostError(String(localized: "文件超过 200 MB，无法复制到工作区。"), code: "folder_file_too_large")
+        }
 
         let workspace = workspace.deletingLastPathComponent().resolvingSymlinksInPath()
             .appending(path: workspace.lastPathComponent, directoryHint: .isDirectory)
@@ -289,12 +329,31 @@ actor AuthorizedFolders {
         guard fcopyfile(fd, out, nil, copyfile_flags_t(COPYFILE_DATA)) == 0 else { throw posixError() }
         try Task.checkCancellation()
         copied = true
-        return ["workspacePath": root + "/" + group + "/" + directory + "/" + name]
+        var result = ["workspacePath": root + "/" + group + "/" + directory + "/" + name]
+        // The phone's Linux has no PDF tools; a model spent 40 s decoding streams by hand (iPhone 16, 2026-11-24).
+        if name.lowercased().hasSuffix(".pdf"), let text = pdfText(workspace.appending(path: group + "/" + directory + "/" + name)) {
+            result["text"] = text
+        }
+        return result
+    }
+
+    /// The text layer of a PDF, cut to what fits a tool result; nil for a scan with no text.
+    private static func pdfText(_ url: URL, limit: Int = 12000) -> String? {
+        guard let document = PDFDocument(url: url) else { return nil }
+        var parts: [String] = []
+        for index in 0..<document.pageCount {
+            if let page = document.page(at: index)?.string, !page.isEmpty { parts.append(page) }
+            if parts.joined().count > limit { break }
+        }
+        let text = parts.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        return text.count > limit ? String(text.prefix(limit)) + "\n[…]" : text
     }
 }
 
 struct AuthorizedFoldersPage: View {
     @State private var items: [FolderGrant] = []
+    @State private var unavailable: Set<UUID> = []
     @State private var picking = false
     @State private var notice: String?
     var body: some View {
@@ -306,7 +365,8 @@ struct AuthorizedFoldersPage: View {
                 Section {
                     ForEach(items) { item in
                         HStack {
-                            Label(item.name, systemImage: "folder")
+                            Label(item.name == "com~apple~CloudDocs" ? "iCloud Drive" : item.name, systemImage: "folder")
+                            if unavailable.contains(item.id) { Text("需要重新授权").font(.callout).foregroundStyle(SettingsStyle.warning) }
                             Spacer()
                             Button("取消授权", role: .destructive) { change { try await AuthorizedFolders.shared.revoke(item.id) } }
                                 .buttonStyle(.borderless)
@@ -318,16 +378,22 @@ struct AuthorizedFoldersPage: View {
         }
         .groupedList()
         .navigationTitle("授权文件夹")
-        .task { do { items = try await AuthorizedFolders.shared.grants() } catch { notice = error.localizedDescription } }
+        .task { do { try await reload() } catch { notice = error.localizedDescription } }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
             change { try await AuthorizedFolders.shared.authorize(result.get()) }
         }
+    }
+    private func reload() async throws {
+        items = try await AuthorizedFolders.shared.grants()
+        #if os(iOS)
+        unavailable = await AuthorizedFolders.shared.unavailableGrants()
+        #endif
     }
     private func change(_ action: @escaping () async throws -> Void) {
         Task {
             do {
                 try await action()
-                items = try await AuthorizedFolders.shared.grants()
+                try await reload()
                 notice = nil
                 #if os(iOS)
                 EmbeddedEngine.shared.foldersChanged()

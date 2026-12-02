@@ -1,4 +1,4 @@
-// 输入框里的模型胶囊和它打开的「选择模型」弹层：渠道筛选、两列模型卡、思考深度胶囊；点模型卡
+// 「选择模型」弹层（从标题菜单或设置打开）：渠道筛选、一张模型清单卡、思考深度胶囊；点一行
 // 立即生效，选思考深度后弹层自己收起。列表来自主机的 `session/modelCatalog`（本机引擎的
 // DeepSeek 账号与第三方接入都在里面）。
 
@@ -57,10 +57,10 @@ struct ModelChannel: Identifiable, Hashable {
     let name: String
     var models: [ModelOption]
 
-    /// 收起时最多显示的模型卡（三行）。
+    /// 收起时最多显示的模型（六行）。
     static let foldedCount = 6
 
-    /// 收起时的模型卡：前 6 个；选中的不在里面，就顶替第 6 个。
+    /// 收起时的模型：前 6 个；选中的不在里面，就顶替第 6 个。
     func folded(keeping selected: ModelOption?) -> [ModelOption] {
         guard models.count > Self.foldedCount else { return models }
         var head = Array(models.prefix(Self.foldedCount))
@@ -80,6 +80,8 @@ struct HostModelCatalog {
     var channels: [ModelChannel]
     var fallback: ModelPick?
     var failure: String?
+    /// Channels the host has but could not list this time; their models may still work.
+    var failedChannels: Set<String> = []
 
     init(_ data: Object) {
         channels = (data["groups"] as? [Object] ?? []).compactMap { group in
@@ -103,6 +105,16 @@ struct HostModelCatalog {
             fallback = ModelPick(channel: provider, model: model, effort: preset?["reasoningEffort"] as? String)
         }
         failure = (data["failures"] as? [Object])?.lazy.compactMap { $0["message"] as? String }.first { !$0.isEmpty }
+        failedChannels = Set((data["failures"] as? [Object] ?? []).compactMap { $0["id"] as? String })
+        #if DEBUG
+        // Device tests: `-pallasHideChannel openai` makes a signed-in channel look gone.
+        if let hidden = UserDefaults.standard.string(forKey: "pallasHideChannel") { channels.removeAll { $0.id == hidden } }
+        #endif
+    }
+
+    /// The host can run `model` on `channel` now, or might (its channel failed to list); false when it is gone.
+    func offers(channel: String, model: String) -> Bool {
+        failedChannels.contains(channel) || channels.contains { $0.id == channel && $0.models.contains { $0.model == model } }
     }
 }
 
@@ -133,13 +145,13 @@ struct ModelPill: View {
 ///                    ───
 ///   选择模型                               (×)
 ///   ((  DeepSeek  )   OpenAI                )    渠道多于一个时
-///   ╭─────────────────╮  ╭─────────────────╮
-///   │ V4 Pro       (✓)│  │ V4 Flash     ( )│
-///   │ 更强的推理与编码  │  │ 更快、更省        │
-///   ╰─────────────────╯  ╰─────────────────╯
 ///   ╭──────────────────────────────────────╮
-///   │          全部 24 个模型 ⌄            │    超过 6 个时，收起只留三行
+///   │ V4 Pro                             ✓ │
+///   │ 更强的推理与编码                       │
+///   │──────────────────────────────────────│
+///   │ V4 Flash                             │
 ///   ╰──────────────────────────────────────╯
+///                全部 24 个模型 ⌄                超过 6 个时，收起只留六行
 ///                 管理模型 ›
 ///   ────────────────────────────────────────    以下固定在底部
 ///   思考深度
@@ -186,6 +198,24 @@ struct ModelSheet<Manage: View>: View {
     private var shown: [ModelChannel] { (channels ?? []).filter { !$0.models.isEmpty } }
 
     var body: some View {
+        NavigationStack {
+            pickerContent.navigationDestination(isPresented: $managing) {
+                manage().toolbar {
+                    ToolbarItem(placement: .confirmationAction) { Button("完成") { managing = false } }
+                }
+            }
+        }
+        .onChange(of: managing) { _, open in if !open { retry() } }
+        #if os(iOS)
+        .presentationDetents([.medium, .large])
+        .presentationCornerRadius(28)
+        .presentationDragIndicator(.visible)
+        #else
+        .frame(minWidth: 440, idealHeight: min(600, max(360, fitted + docked)))
+        #endif
+    }
+
+    private var pickerContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 titleBar
@@ -199,33 +229,22 @@ struct ModelSheet<Manage: View>: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fitted = $0 }
         }
         .scrollBounceBehavior(.basedOnSize)
+        .refreshable { retry() }
         .safeAreaInset(edge: .bottom, spacing: 0) { effortDock }
         .foregroundStyle(ChatColors.ink)
         .background(ChatColors.panel.ignoresSafeArea())
-        #if os(iOS)
-        .presentationDetents([.height(fitted + docked)])
-        .presentationCornerRadius(28)
-        .presentationDragIndicator(.visible)
-        #else
-        .frame(minWidth: 440, idealHeight: min(600, max(360, fitted + docked)))
-        #endif
         .animation(Motion.std(Motion.standard), value: fitted)
         .animation(Motion.std(Motion.quick), value: failure)
         .onChange(of: current) { _, value in if !busy { picked = value } }
-        .sheet(isPresented: $managing, onDismiss: retry) { manage() }
     }
 
     private var titleBar: some View {
         HStack(spacing: 8) {
             Text("选择模型").font(.headline).accessibilityAddTraits(.isHeader)
             if busy { ProgressView().controlSize(.small) }
+            // The list is read again each time the sheet opens, and on a pull: no refresh button.
+            if refreshing && !busy && channels != nil { ProgressView().controlSize(.small) }
             Spacer()
-            Button(action: retry) {
-                Group {
-                    if refreshing { ProgressView().controlSize(.small) }
-                    else { Image(systemName: "arrow.clockwise") }
-                }.frame(width: 36, height: 36)
-            }.buttonStyle(.plain).disabled(busy || refreshing).accessibilityLabel("刷新")
             Button { dismiss() } label: {
                 Image(systemName: "xmark").font(.subheadline.weight(.medium))
                     .frame(width: 32, height: 32).background(ChatColors.muted.opacity(0.12), in: Circle())
@@ -261,7 +280,7 @@ struct ModelSheet<Manage: View>: View {
             } else {
                 sectionLabel(channel.name)
             }
-            ModelGrid(models: showsAll ? channel.models : channel.folded(keeping: selected), selected: selected?.id, enabled: !busy, pick: pick)
+            ModelList(models: showsAll ? channel.models : channel.folded(keeping: selected), selected: selected?.id, enabled: !busy, pick: pick)
                 .padding(.horizontal, 24)
             .id(channel.id).transition(.opacity)
             if channel.models.count > ModelChannel.foldedCount { allToggle(channel) }
@@ -269,22 +288,17 @@ struct ModelSheet<Manage: View>: View {
         .animation(Motion.std(Motion.quick), value: channel.id)
     }
 
-    /// 「全部 24 个模型 ⌄」/「收起 ⌃」：和模型卡同宽同色。
+    /// 「全部 24 个模型 ⌄」/「收起 ⌃」：清单下面的一行灰字，和「管理模型 ›」一样不另起一个框。
     private func allToggle(_ channel: ModelChannel) -> some View {
         Button { withAnimation(Motion.std(Motion.standard)) { showsAll.toggle() } } label: {
             HStack(spacing: 4) {
                 if showsAll { Text("收起") } else { Text("全部 \(channel.models.count) 个模型") }
                 Image(systemName: showsAll ? "chevron.up" : "chevron.down").font(.caption.weight(.semibold))
             }
-            .font(.subheadline).frame(maxWidth: .infinity, minHeight: 44)
-            .background(ChatColors.chip.opacity(0.87), in: RoundedRectangle(cornerRadius: 18))
-            .overlay {
-                RoundedRectangle(cornerRadius: 18).strokeBorder(ChatColors.line, lineWidth: 0.55).allowsHitTesting(false)
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 18))
+            .font(.subheadline).frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
         }
         .buttonStyle(.pressable).foregroundStyle(ChatColors.muted)
-        .padding(.horizontal, 24).padding(.top, 12)
+        .padding(.horizontal, 24).padding(.top, 4)
         .accessibilityIdentifier("modelSheetAll")
     }
 
@@ -337,7 +351,7 @@ struct ModelSheet<Manage: View>: View {
 
     private func pick(_ model: ModelOption) {
         browsing = model.channel
-        commit(ModelPick(channel: model.channel, model: model.model, effort: model.effort(keeping: picked?.effort)), closing: false)
+        commit(ModelPick(channel: model.channel, model: model.model, effort: model.effort(keeping: picked?.effort)), closing: model.efforts.isEmpty)
     }
 
     private func pickEffort(_ effort: String, of model: ModelOption) {
@@ -375,47 +389,46 @@ struct ModelSheet<Manage: View>: View {
     }
 }
 
-/// 两列等宽的模型卡，同一行等高、间距 12；单数时最后一张占满整行。
-private struct ModelGrid: View {
+/// 模型清单：一张设置页式的圆角卡，一行一个模型，选中的行尾打勾。名字放得下，不会折成两行；
+/// 模型 id 只是名字的小写写法时不再重复写一遍。
+private struct ModelList: View {
     let models: [ModelOption]
     let selected: String?
     let enabled: Bool
     let pick: (ModelOption) -> Void
 
     var body: some View {
-        VStack(spacing: 12) {
-            ForEach(Array(stride(from: 0, to: models.count, by: 2)), id: \.self) { i in
-                HStack(spacing: 12) {
-                    card(models[i])
-                    if i + 1 < models.count { card(models[i + 1]) }
-                }.fixedSize(horizontal: false, vertical: true)
+        VStack(spacing: 0) {
+            ForEach(Array(models.enumerated()), id: \.element.id) { index, model in
+                if index > 0 { SettingsDivider(inset: 16) }
+                row(model)
             }
         }
+        .background(ChatColors.chip).clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
     }
 
-    private func card(_ model: ModelOption) -> some View {
+    /// `GPT-6.2-Sol` 和 `gpt-6.2-sol` 是同一个写法。
+    static func restates(_ name: String, _ id: String) -> Bool {
+        func key(_ text: String) -> String { text.lowercased().replacingOccurrences(of: " ", with: "-") }
+        return key(name) == key(id)
+    }
+
+    private func row(_ model: ModelOption) -> some View {
         let on = model.id == selected
         let name = ModelName.short(model.name)
-        let detail = model.detail ?? (name == model.model ? nil : model.model)
+        let detail = model.detail ?? (Self.restates(name, model.model) ? nil : model.model)
         return Button { pick(model) } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .top, spacing: 6) {
-                    Text(name).font(.body.weight(.semibold)).lineLimit(2).multilineTextAlignment(.leading)
-                    Spacer(minLength: 0)
-                    Image(systemName: on ? "checkmark.circle.fill" : "circle").font(.body)
-                        .foregroundStyle(on ? Color.accentColor : ChatColors.muted.opacity(0.5))
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name).font(.body.weight(on ? .semibold : .regular)).foregroundStyle(ChatColors.ink).lineLimit(1)
+                    if let detail { Text(detail).font(.footnote).foregroundStyle(ChatColors.muted).lineLimit(1) }
                 }
-                if let detail { Text(detail).font(.caption).foregroundStyle(ChatColors.muted).lineLimit(1) }
+                Spacer(minLength: 8)
+                if on { Image(systemName: "checkmark").font(.body.weight(.semibold)).foregroundStyle(Color.accentColor) }
             }
-            .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(on ? Color.accentColor.opacity(0.08) : ChatColors.chip.opacity(0.87), in: RoundedRectangle(cornerRadius: 18))
-            .overlay {
-                RoundedRectangle(cornerRadius: 18).strokeBorder(on ? Color.accentColor : ChatColors.line, lineWidth: on ? 1.2 : 0.55)
-                    .allowsHitTesting(false)
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 18))
+            .padding(.horizontal, 16).padding(.vertical, 6).frame(minHeight: SettingsStyle.rowHeight).contentShape(Rectangle())
         }
-        .buttonStyle(.pressable).disabled(!enabled)
+        .buttonStyle(SettingsRowStyle()).disabled(!enabled)
         .animation(Motion.std(Motion.quick), value: on)
         .accessibilityLabel(detail.map { name + String(localized: "，") + $0 } ?? name)
         .accessibilityAddTraits(on ? .isSelected : [])
@@ -442,43 +455,33 @@ struct SegmentedPill: View {
 
     var body: some View {
         let dark = scheme == .dark
-        HStack(spacing: 0) {
-            ForEach(segments) { segment in
-                let on = segment.id == selected
-                Button { if !on { change(segment.id) } } label: {
-                    Text(segment.label).font(.subheadline.weight(on ? .semibold : .medium))
-                        .lineLimit(1).minimumScaleFactor(0.75)
-                        .foregroundStyle(on ? ChatColors.ink : ChatColors.muted)
-                        .padding(.horizontal, 6).frame(maxWidth: .infinity, minHeight: 34)
-                        .background {
-                            if on {
-                                Capsule().fill(dark ? Color.white.opacity(0.2) : Color.white)
-                                    .shadow(color: .black.opacity(dark ? 0 : 0.08), radius: 3, y: 1)
-                                    .matchedGeometryEffect(id: "thumb", in: thumb)
+        ScrollView(.horizontal) {
+            HStack(spacing: 0) {
+                ForEach(segments) { segment in
+                    let on = segment.id == selected
+                    Button { change(segment.id) } label: {
+                        Text(segment.label).font(.subheadline.weight(on ? .semibold : .medium))
+                            .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(on ? ChatColors.ink : ChatColors.muted)
+                            .padding(.horizontal, 12).frame(minHeight: 44)
+                            .background {
+                                if on {
+                                    Capsule().fill(dark ? Color.white.opacity(0.2) : Color.white)
+                                        .shadow(color: .black.opacity(dark ? 0 : 0.08), radius: 3, y: 1)
+                                        .matchedGeometryEffect(id: "thumb", in: thumb)
+                                }
                             }
-                        }
-                        .contentShape(Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain).disabled(!enabled)
+                    .accessibilityAddTraits(on ? .isSelected : [])
+                    .accessibilityIdentifier(identifier + (segment.id.isEmpty ? "default" : segment.id))
                 }
-                .buttonStyle(.plain).disabled(!enabled)
-                .accessibilityAddTraits(on ? .isSelected : [])
-                .accessibilityIdentifier(identifier + (segment.id.isEmpty ? "default" : segment.id))
             }
-        }
-        .padding(3)
+            .padding(3)
+        }.scrollIndicators(.hidden).scrollBounceBehavior(.basedOnSize)
         .background(dark ? Color.white.opacity(0.07) : ChatColors.ink.opacity(0.06), in: Capsule())
         .animation(Motion.reduced ? nil : Motion.std(Motion.standard), value: selected)
-    }
-}
-
-/// 叠在弹层上面的设置页：自带导航栈和「完成」。
-struct SheetPage<Content: View>: View {
-    @ViewBuilder var content: () -> Content
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            content().toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
-        }
     }
 }
 
@@ -493,6 +496,7 @@ struct HostModelSheet<Manage: View>: View {
     var signIn: (() -> Void)? = nil
     var ownKey: (() -> Void)? = nil
     var chatGPT: (() -> Void)? = nil
+    var claude: (() -> Void)? = nil
     @ViewBuilder var manage: () -> Manage
     @State private var issue: String?
     @State private var revision = 0
@@ -512,12 +516,23 @@ struct HostModelSheet<Manage: View>: View {
         return rows
     }
 
+    /// Why the sheet opened by itself: a message waits for a model. Under the title, with the list.
+    private var heldReason: String? {
+        guard let held = chat.heldForModel, chat.connection === host,
+              catalog?.channels.contains(where: { !$0.models.isEmpty }) == true else { return nil }
+        return held.followedDefault
+            ? String(localized: "默认模型「\(held.model)」用不了了。选一个发出这条消息，新对话也改用它。")
+            : String(localized: "「\(held.model)」用不了了。选一个发出这条消息。")
+    }
+
     var body: some View {
-        ModelSheet(channels: catalog?.channels, refreshing: refreshing, issue: issue, current: current,
+        ModelSheet(channels: catalog?.channels, refreshing: refreshing, issue: issue ?? heldReason, current: current,
                    empty: (String(localized: "还没有可用的模型"), catalog?.failure),
                    emptyActions: emptyActions, manageLabel: String(localized: "管理模型"),
                    apply: { pick in try await chat.selectModel(on: host, provider: pick.channel, model: pick.model, effort: pick.effort) },
                    retry: { revision += 1 }, manage: manage)
+        // After the thinking depth too, not at the first tap: the held message goes once the sheet is down.
+        .onDisappear { Task { await chat.sendHeldMessage(on: host) } }
         .task(id: revision) {
             issue = nil; refreshing = true
             defer { if !Task.isCancelled { refreshing = false } }

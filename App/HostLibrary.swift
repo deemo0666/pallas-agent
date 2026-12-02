@@ -243,7 +243,7 @@ struct HostLibrary: View {
     @State private var nearby: [PallasHost] = []
     /// iOS refused the search for nearby computers: 本地网络 is off for this app.
     @State private var networkDenied = false
-    private var hosts: [HostProfile] { (try? JSONDecoder().decode([HostProfile].self, from: stored)) ?? [] }
+    private var hosts: [HostProfile] { HostProfileCache.decode(stored) }
     private var pairedHosts: [HostProfile] { hosts.filter { $0.kind == .paired } }
     private var sshHosts: [HostProfile] { hosts.filter { $0.kind == .ssh } }
     private var unpaired: [PallasHost] {
@@ -675,6 +675,17 @@ struct SSHHostForm: View {
     @State private var result: (ok: Bool, text: String)?
     @State private var saving = false
     @State private var importing = false
+    private struct FormValues: Equatable {
+        let profile: HostProfile
+        let fields: [String]
+        let usesKey: Bool
+        let startsDSH: Bool
+    }
+    @State private var original: FormValues?
+    private var values: FormValues {
+        FormValues(profile: config, fields: [portText, harnessPortText, password, privateKey, passphrase, token, launchCommand, workingDirectory],
+                   usesKey: usesKey, startsDSH: startsDSH)
+    }
     private var savedProfile: HostProfile? {
         (try? JSONDecoder().decode([HostProfile].self, from: stored))?.first { $0.id == config.id }
     }
@@ -804,7 +815,6 @@ struct SSHHostForm: View {
                     }
                 }
             }
-            if let formError { Text(formError).font(.footnote).foregroundStyle(DrawerPalette.danger) }
             if let note { Text(note).font(.footnote).foregroundStyle(ChatColors.muted) }
             if !isNew || SSHReports.shared.reports[config.id] != nil {
                 Section { SSHConnectionSummary(profileID: config.id) }
@@ -818,6 +828,10 @@ struct SSHHostForm: View {
         .disabled(testing)
         .noAutomaticCapitalization().autocorrectionDisabled()
         .scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
+        .safeAreaInset(edge: .top) {
+            if let formError { Text(formError).font(.callout).foregroundStyle(DrawerPalette.danger).padding(8).background(.regularMaterial) }
+        }
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle(isNew ? "添加 SSH 主机" : "编辑主机").inlineNavigationTitle()
         .safeAreaInset(edge: .bottom) {
             HStack(spacing: 12) {
@@ -831,7 +845,9 @@ struct SSHHostForm: View {
                 Button { save() } label: { Text("保存").frame(maxWidth: .infinity, minHeight: 34) }.prominentButton().disabled(testing)
             }.disabled(saving).padding(.horizontal, 16).padding(.vertical, 10).background(.bar)
         }
-        .task { load() }
+        .formKeyboard()
+        .confirmFormExit(when: original.map { $0 != values } ?? false)
+        .task { if original == nil { load(); original = values } }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { picked in
             do {
                 let url = try picked.get()
@@ -1126,7 +1142,9 @@ struct LanPairPage: View {
                     PairScanner { code in handle(code) }.ignoresSafeArea()
                     VStack {
                         Spacer()
-                        photoButton.prominentButton().padding(.top, 12).padding(.bottom, 28)
+                        photoButton.prominentButton().padding(.top, 12)
+                        Button("读取配对链接") { scanning = false }
+                            .prominentButton().padding(.bottom, 28)
                     }
                 } else {
                     VStack(spacing: 14) {
@@ -1141,7 +1159,7 @@ struct LanPairPage: View {
                                     .prominentButton().accessibilityIdentifier("cameraOpenSettings")
                             }
                             photoButton
-                            if !scannerReady {
+                            if !scanning || !scannerReady || error != nil {
                                 SecureField("配对链接", text: $link).textFieldStyle(.roundedBorder).padding(.horizontal, 32)
                                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                                 Button("读取配对链接") { handle(link) }.disabled(link.isEmpty)
@@ -1183,7 +1201,7 @@ struct LanPairPage: View {
             camera = AVCaptureDevice.authorizationStatus(for: .video)
         }
         .remoteConnectionAlert(Binding(get: { error.map { HostError(String(localized: "没有连上"), detail: $0) } },
-                                       set: { if $0 == nil { error = nil; scanning = true } }))
+                                       set: { if $0 == nil { error = nil } }))
         .alert(String(localized: "已和「\(pairedDevice ?? "")」配对"), isPresented: Binding(get: { pairedDevice != nil }, set: { if !$0 { pairedDevice = nil } })) {
             // Closing the page while the alert is still going away is ignored; wait for it.
             Button("好") { Task { try? await Task.sleep(for: .milliseconds(350)); dismiss() } }

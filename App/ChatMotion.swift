@@ -318,6 +318,9 @@ struct StreamingAnswer: View {
     /// 显现推进时（跟随到底部用）。
     var onReveal: (() -> Void)?
     @State private var pacer: RevealPacer
+    @State private var shown: Int
+    @State private var stalled = false
+    private struct RevealTarget: Equatable { let count: Int; let live: Bool; let reduced: Bool }
 
     init(text: String, font: Font, live: Bool, onReveal: (() -> Void)? = nil) {
         self.text = text
@@ -325,37 +328,48 @@ struct StreamingAnswer: View {
         self.live = live
         self.onReveal = onReveal
         // 刚开头的回复从头显现；滚回来重建时已经写了一大段，直接显示。
-        _pacer = State(initialValue: RevealPacer(startAt: live && !Motion.reduced && text.count < 64 ? 0 : text.count))
+        let start = live && !Motion.reduced && text.count < 64 ? 0 : text.count
+        _shown = State(initialValue: start)
+        _pacer = State(initialValue: RevealPacer(startAt: start))
     }
 
     var body: some View {
-        let target = text.count
-        let settled = !live && pacer.caughtUp(target)
-        if settled {
-            ChatAnswer(text: text, font: font)
-        } else if Motion.reduced {
-            ChatAnswer(text: text, font: font)
-                .onChange(of: target, initial: true) { _, count in
-                    pacer.revealAll(count)
-                    onReveal?()
+        let target = RevealTarget(count: text.count, live: live, reduced: Motion.reduced)
+        ChatAnswer(text: shown >= target.count || target.reduced ? text : String(text.prefix(shown)), font: font)
+            .environment(\.answerTailFade, !target.reduced && shown < target.count ? min(Double(shown), pacer.rate * 0.24) : 0)
+            .overlay(alignment: .bottomLeading) {
+                if live && stalled {
+                    Circle().fill(ChatColors.muted.opacity(0.7)).frame(width: 5, height: 5)
+                        .padding(.leading, 1).offset(y: 11).breathing(true, low: 0.25, half: 1.2)
+                        .accessibilityHidden(true)
                 }
-        } else {
-            TimelineView(.animation(minimumInterval: PerformanceSettings.shared.frameInterval(1 / 60))) { context in
-                let shown = pacer.advance(to: target, live: live, now: context.date)
-                let stalled = live && shown >= target && context.date.timeIntervalSince(pacer.lastGrowth) > 0.9
-                ChatAnswer(text: String(text.prefix(shown)), font: font)
-                    .environment(\.answerTailFade, shown < target || live ? min(Double(shown), pacer.rate * 0.24) : 0)
-                    .overlay(alignment: .bottomLeading) {
-                        Circle().fill(ChatColors.muted.opacity(0.7)).frame(width: 5, height: 5)
-                            .padding(.leading, 1).offset(y: 11)
-                            .opacity(stalled ? 1 : 0)
-                            .breathing(stalled, low: 0.25, half: 1.2)
-                            .animation(Motion.std(Motion.standard), value: stalled)
-                            .accessibilityHidden(true)
-                    }
-                    .background { Color.clear.onChange(of: shown) { _, _ in onReveal?() } }
             }
-        }
+            .task(id: target) {
+                stalled = false
+                if target.reduced {
+                    pacer.revealAll(target.count)
+                    shown = target.count
+                } else {
+                    var lastScroll = Date.distantPast
+                    while shown != target.count && !Task.isCancelled {
+                        let now = Date()
+                        let next = pacer.advance(to: target.count, live: live, now: now)
+                        if next != shown {
+                            shown = next
+                            if next == target.count || now.timeIntervalSince(lastScroll) >= 0.15 {
+                                lastScroll = now
+                                onReveal?()
+                            }
+                        }
+                        if next == target.count { break }
+                        let cadence = max(1.0 / 24.0, PerformanceSettings.shared.frameInterval(1 / 24))
+                        do { try await Task.sleep(for: .seconds(cadence)) } catch { return }
+                    }
+                }
+                guard live, !Task.isCancelled else { return }
+                do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
+                stalled = true
+            }
     }
 }
 

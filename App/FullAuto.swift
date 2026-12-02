@@ -31,13 +31,13 @@ final class FullAuto: ObservableObject {
     }
 }
 
-/// A sign-in saved for 全自动. The whole list lives in the keychain; the engine is told only ids,
-/// names and account names, and the password is typed on the phone without reaching the model.
+/// Sign-ins stay in the keychain. Older entries have no trusted destination until the user binds one.
 struct SavedAccount: Codable, Identifiable, Equatable {
     var id: String
     var label: String
     var username: String
     var password: String
+    var bundleID: String? = nil
 }
 
 @MainActor
@@ -73,14 +73,24 @@ final class SavedAccounts: ObservableObject {
         try Vault.save(next.isEmpty ? "" : String(decoding: data, as: UTF8.self), account: Self.vaultKey)
         accounts = next
         problem = nil
-        EmbeddedEngine.shared.accountsChanged()
     }
 
-    /// What a `type` with this credential enters; nil when no such account or field is saved.
-    func value(_ id: String, field: String?) -> String? {
-        guard let account = accounts.first(where: { $0.id == id }) else { return nil }
+    func value(_ selector: String, field: String, in bundleID: String) throws -> String {
+        try Self.value(selector, field: field, in: bundleID, accounts: accounts)
+    }
+
+    static func value(_ selector: String, field: String, in bundleID: String, accounts: [SavedAccount]) throws -> String {
+        let matches = accounts.filter { $0.bundleID == bundleID && !bundleID.isEmpty }
+        let account: SavedAccount?
+        if selector == "@current" { account = matches.count == 1 ? matches.first : nil }
+        else { account = matches.first { $0.id == selector } }
+        guard let account, field == "username" || field == "password" else {
+            let ids = matches.map(\.id).joined(separator: ", ")
+            throw HostError(ToolErrors.person("phone_credential_unknown", ids) ?? "", code: "phone_credential_unknown", subject: ids)
+        }
         let value = field == "username" ? account.username : account.password
-        return value.isEmpty ? nil : value
+        guard !value.isEmpty else { throw HostError(ToolErrors.person("phone_credential_field", "") ?? "", code: "phone_credential_field") }
+        return value
     }
 
     /// A short id the model can name: the label's letters, else "account", then a number if taken.
@@ -92,12 +102,7 @@ final class SavedAccounts: ObservableObject {
         return id
     }
 
-    /// The line that tells the engine which accounts exist, without their passwords.
-    var engineLine: String {
-        let rows = accounts.map { ["id": $0.id, "label": $0.label, "username": $0.username] }
-        let data = (try? JSONSerialization.data(withJSONObject: ["accounts": rows])) ?? Data("{\"accounts\":[]}".utf8)
-        return String(decoding: data, as: UTF8.self) + "\n"
-    }
+
 }
 
 /// 设置 › 权限 › 账号密码: the sign-ins 全自动 may type.
@@ -117,7 +122,8 @@ struct SavedAccountsPage: View {
                     }.buttonStyle(.plain).accessibilityIdentifier("savedAccount-" + account.id)
                 }
                 .onDelete { offsets in
-                    for index in offsets { try? store.delete(store.accounts[index].id) }
+                    let ids = offsets.compactMap { store.accounts.indices.contains($0) ? store.accounts[$0].id : nil }
+                    for id in ids { try? store.delete(id) }
                 }
                 Button {
                     editing = SavedAccount(id: "", label: "", username: "", password: "")
@@ -135,13 +141,21 @@ private struct SavedAccountEditor: View {
     @State private var problem: String?
 
     private var isNew: Bool { account.id.isEmpty }
-    private var ready: Bool { !account.label.trimmingCharacters(in: .whitespaces).isEmpty && !account.password.isEmpty }
+    private var ready: Bool {
+        !account.label.trimmingCharacters(in: .whitespaces).isEmpty && !account.password.isEmpty &&
+            account.bundleID?.wholeMatch(of: /[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+/) != nil
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("App 或网站", text: $account.label).accessibilityIdentifier("savedAccountLabel")
+                    TextField("名称", text: $account.label).accessibilityIdentifier("savedAccountLabel")
+                    TextField("App 标识符", text: Binding(get: { account.bundleID ?? "" }, set: { account.bundleID = $0.trimmingCharacters(in: .whitespacesAndNewlines) }))
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
                     TextField("账号", text: $account.username)
                         .textContentType(.username).autocorrectionDisabled()
                         #if os(iOS)

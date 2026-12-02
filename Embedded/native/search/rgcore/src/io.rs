@@ -7,6 +7,7 @@ on the phone are shown with the names the guest command used.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub struct Context {
@@ -23,6 +24,8 @@ pub struct Context {
     /// Whether a walked entry is one the guest would search (not a link or node it made).
     pub keep: Box<dyn Fn(&Path) -> bool + Send + Sync>,
     pub limit: usize,
+    /// Set when a write was rejected because it would exceed `limit`.
+    pub overflowed: AtomicBool,
     pub cancel: Box<dyn Fn() -> bool + Send + Sync>,
     pub out: Mutex<Vec<u8>>,
     pub err: Mutex<Vec<u8>>,
@@ -76,7 +79,8 @@ impl Write for Out {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         let mut out = context.out.lock().unwrap();
-        if out.len() + buf.len() > context.limit {
+        if out.len().saturating_add(buf.len()) > context.limit {
+            context.overflowed.store(true, Ordering::Relaxed);
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         out.extend_from_slice(buf);

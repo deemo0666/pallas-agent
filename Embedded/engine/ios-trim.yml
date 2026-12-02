@@ -1,0 +1,157 @@
+# Launch-time overlay for Pallas Agent on iOS (loaded via --patch in start.cjs).
+# Pallas Agent is a native SwiftUI client; it never opens the DSH browser GUI and cannot spawn
+# local desktop apps, PTYs, WebAssembly Office converters, or child Node processes.
+# Disabling these unused rows avoids loading 70+ plugins and reading ~9.4 MB of browser bundles
+# synchronously on every cold start.
+
+# Browser module graph & client HMR (only serves /plugins/<id>/client.js to a web browser)
+- id: modules
+  disabled: true
+- id: client-hmr
+  disabled: true
+
+# Desktop-only or unsupported on iOS (--jitless, no PTY, no desktop launchers, telemetry off)
+- id: office-to-pdf
+  disabled: true
+- id: open-in-app
+  disabled: true
+- id: terminal-controller
+  disabled: true
+# Not ptc-runtime: the standard agent preset's workflow-ptc and tool-workflow wait for it, and without
+# them session/create fails ("agent-preset/invalid"), so the app cannot open a conversation.
+- id: otel
+  disabled: true
+- id: desktop-product-telemetry
+  disabled: true
+- id: product-analytics
+  disabled: true
+- id: message-feedback
+  disabled: true
+- id: command-feedback
+  disabled: true
+- id: workspace-changes
+  disabled: true
+# Not cordis-host-runner: it serves dynamicCordisRunner/* for 全部功能 › 插件 › Cordis and gives the
+# model its inventory and invoke tools.
+- id: cordis-inspect-providers
+  disabled: true
+
+# Browser Web GUI plugins (dsh.client rows never rendered by the native iOS client)
+- id: ui-file-actions
+  disabled: true
+- id: ui-context-menu
+  disabled: true
+- id: ui-open-in-app
+  disabled: true
+- id: ui-settings-account
+  disabled: true
+- id: cordis-client-runner
+  disabled: true
+- id: ui-theme
+  disabled: true
+- id: locale
+  disabled: true
+- id: shortcuts
+  disabled: true
+- id: ui-shortcuts
+  disabled: true
+- id: ui-layout
+  disabled: true
+- id: ui-renderer
+  disabled: true
+- id: ui-session
+  disabled: true
+- id: resources
+  disabled: true
+- id: ui-sidebar
+  disabled: true
+- id: ui-sidebar-right
+  disabled: true
+- id: ui-sidebar-documentpreview
+  disabled: true
+- id: ui-sidebar-browser
+  disabled: true
+- id: ui-sidebar-terminal
+  disabled: true
+- id: ui-sidebar-files
+  disabled: true
+- id: ui-settings
+  disabled: true
+- id: ui-settings-general
+  disabled: true
+- id: ui-settings-models
+  disabled: true
+- id: ui-plugin-manager
+  disabled: true
+- id: ui-settings-plugin-inventory
+  disabled: true
+- id: ui-conversation
+  disabled: true
+- id: ui-approval
+  disabled: true
+- id: message-quotes
+  disabled: true
+- id: ui-chat
+  disabled: true
+- id: ui-brand-official
+  disabled: true
+- id: ui-attachment
+  disabled: true
+- id: ui-file-drag
+  disabled: true
+- id: ui-tool
+  disabled: true
+- id: ui-cordis
+  disabled: true
+- id: ui-deliverables
+  disabled: true
+- id: ui-workspace
+  disabled: true
+- id: ui-workflow-run
+  disabled: true
+- id: ui-input-trigger
+  disabled: true
+- id: ui-commands
+  disabled: true
+- id: ui-skill
+  disabled: true
+- id: ui-subagent
+  disabled: true
+- id: ui-reference
+  disabled: true
+- id: ui-secret-mask
+  disabled: true
+- id: ui-jobs
+  disabled: true
+- id: ui-schedule
+  disabled: true
+- id: ui-goal
+  disabled: true
+- id: ui-message-feedback
+  disabled: true
+- id: ui-model-selection
+  disabled: true
+- id: ui-permission
+  disabled: true
+- id: ui-agent-preset
+  disabled: true
+- id: entry-customization
+  disabled: true
+- id: ui-settings-session-log
+  disabled: true
+- id: ui-settings-plugins
+  disabled: true
+- id: ui-settings-shell
+  disabled: true
+- id: ui-settings-agent-loop
+  disabled: true
+- id: ui-settings-subagent
+  disabled: true
+- id: ui-settings-web-search
+  disabled: true
+- id: ui-plan
+  disabled: true
+- id: ui-user-questions
+  disabled: true
+- id: ui-trajectory
+  disabled: true

@@ -61,22 +61,32 @@ struct WorkspaceBrowserRows: View {
                 }
             }
             if !searchingFiles {
+                ScrollViewReader { reader in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         crumb(String(localized: "文件夹"), target: "")
                         let parts = path.split(separator: "/").map(String.init)
                         ForEach(parts.indices, id: \.self) { i in
                             Image(systemName: "chevron.right").font(.caption2).foregroundStyle(ChatColors.muted)
-                            crumb(parts[i], target: parts[...i].joined(separator: "/"))
+                            crumb(parts[i], target: parts[...i].joined(separator: "/")).id(i)
                         }
                     }
+                }.onChange(of: path, initial: true) { _, path in
+                    let count = path.split(separator: "/").count
+                    if count > 0 { reader.scrollTo(count - 1, anchor: .trailing) }
+                }
                 }
             }
         }.listRowBackground(ChatColors.chip)
-        .task(id: "\(path)|\(attempt)") { await list() }
+        .task(id: "\(host.sessionID)|\(root)|\(path)|\(attempt)") { await list() }
         .task(id: query) { await searchFiles() }
+        if let copied {
+            Section { Text(String(localized: "已复制 ") + copied).font(.callout) }.listRowBackground(Color.clear)
+                .task(id: copied) {
+                    do { try await Task.sleep(for: .seconds(2)); self.copied = nil } catch {}
+                }
+        }
         if searchingFiles { searchSection } else { folderSection }
-        if let copied { Section { Text(String(localized: "已复制 ") + copied).font(.caption).foregroundStyle(ChatColors.muted) }.listRowBackground(Color.clear) }
     }
 
     private func crumb(_ title: String, target: String) -> some View {
@@ -127,6 +137,12 @@ struct WorkspaceBrowserRows: View {
         }.contentShape(Rectangle())
     }
 
+    /// A file's row: an .html file of this phone's workspace opens as an app, where its scripts run; any
+    /// other file opens its preview.
+    @ViewBuilder private func fileLink<Content: View>(_ relative: String, @ViewBuilder label: @escaping () -> Content) -> some View {
+        NavigationLink { WorkspaceFilePreview(host: host, path: relative) } label: { label() }
+    }
+
     @ViewBuilder private func entryRow(_ entry: WorkspaceEntry) -> some View {
         let relative = child(entry.name)
         let line = [entry.size.map(HostPanelFormat.bytes), times[entry.name].map { HostPanelFormat.fileTime($0) }].compactMap { $0 }.joined(separator: " · ")
@@ -134,9 +150,7 @@ struct WorkspaceBrowserRows: View {
             if entry.directory {
                 Button { path = relative } label: { rowLabel(name: entry.name, directory: true, line: line) }.buttonStyle(.plain)
             } else {
-                NavigationLink { WorkspaceFilePreview(host: host, path: relative, absolute: absolute(relative)) } label: {
-                    rowLabel(name: entry.name, directory: false, line: line)
-                }
+                fileLink(relative) { rowLabel(name: entry.name, directory: false, line: line) }
             }
         }.accessibilityIdentifier(entry.name)
         .contextMenu {
@@ -160,9 +174,7 @@ struct WorkspaceBrowserRows: View {
                             if hit.directory {
                                 Button { query = ""; path = trimmed } label: { rowLabel(name: name, directory: true, line: parent, mono: true) }.buttonStyle(.plain)
                             } else {
-                                NavigationLink { WorkspaceFilePreview(host: host, path: trimmed, absolute: absolute(trimmed)) } label: {
-                                    rowLabel(name: name, directory: false, line: parent, mono: true)
-                                }
+                                fileLink(trimmed) { rowLabel(name: name, directory: false, line: parent, mono: true) }
                             }
                         }.contextMenu { Button("复制路径") { copy(absolute(trimmed)) } }
                     }
@@ -175,7 +187,11 @@ struct WorkspaceBrowserRows: View {
 
     private func copy(_ text: String) {
         PlatformPasteboard.copy(text)
+        #if os(iOS)
+        ActionNotice.show(String(localized: "已复制"))
+        #else
         copied = (text as NSString).lastPathComponent
+        #endif
     }
 
     private func list() async {
@@ -197,11 +213,21 @@ struct WorkspaceBrowserRows: View {
                 try Task.checkCancellation()
                 let chunk = files[start..<min(start + 6, files.count)]
                 start += 6
-                for entry in chunk {
-                    let stat = try? await host.rpc("workspaceFiles/stat", args: ["workspaceFileScopeId": host.sessionID, "path": child(entry.name)])
-                    try Task.checkCancellation()
-                    if let date = (stat?["version"] as? String).flatMap(HostPanelFormat.modified(fromVersion:)) { times[entry.name] = date }
+                let session = host.sessionID
+                let dates = await withTaskGroup(of: (String, Date?).self) { group in
+                    for entry in chunk {
+                        let path = child(entry.name)
+                        group.addTask {
+                            let stat = try? await host.rpc("workspaceFiles/stat", args: ["workspaceFileScopeId": session, "path": path])
+                            return (entry.name, (stat?["version"] as? String).flatMap(HostPanelFormat.modified(fromVersion:)))
+                        }
+                    }
+                    var found: [String: Date] = [:]
+                    for await (name, date) in group { found[name] = date }
+                    return found
                 }
+                try Task.checkCancellation()
+                times.merge(dates) { _, new in new }
             }
         } catch is CancellationError {
         } catch {
@@ -229,125 +255,31 @@ struct WorkspaceBrowserRows: View {
     }
 }
 
-/// One workspace file: an image, Markdown, a table or text; 打开 hands it to Quick Look, 复制路径 copies it.
+/// A file of the workspace browser: the shared preview page (`FilePreviewPage`).
 struct WorkspaceFilePreview: View {
     let host: Harness
     let path: String
-    let absolute: String
-    @AppStorage("chatTypeSize") private var typeSize = ChatTypeSize.standard
-    @State private var text: String?
-    @State private var version: String?
-    @State private var nextLine: Int?
-    @State private var image: PlatformImage?
-    @State private var failure: String?
-    @State private var loading = false
-    @State private var copied = false
-    @State private var opening = false
 
-    private var ext: String { (path as NSString).pathExtension.lowercased() }
-    private var isImage: Bool { ["png", "jpg", "jpeg", "gif", "webp", "heic", "bmp"].contains(ext) }
+    var body: some View { FilePreviewPage(source: .workspace(host, path: path, scope: nil)) }
 
-    static func symbol(for name: String) -> String {
-        let ext = (name as NSString).pathExtension.lowercased()
-        if ["png", "jpg", "jpeg", "gif", "webp", "heic", "svg", "bmp"].contains(ext) { return "photo" }
-        if ["mp4", "mov", "webm"].contains(ext) { return "film" }
-        if ["csv", "tsv", "xls", "xlsx"].contains(ext) { return "tablecells" }
-        if ["md", "markdown"].contains(ext) { return "text.alignleft" }
-        if ["zip", "gz", "tar", "7z"].contains(ext) { return "archivebox" }
-        if ["swift", "js", "ts", "py", "dart", "json", "sh", "go", "rs", "c", "h", "java", "kt", "yaml", "yml", "toml", "html", "css"].contains(ext) {
-            return "chevron.left.forwardslash.chevron.right"
-        }
-        return "doc.text"
-    }
-
-    var body: some View {
-        List {
-            if let image {
-                Image(platformImage: image).resizable().scaledToFit().frame(maxWidth: .infinity).listRowInsets(EdgeInsets())
-            } else if let text {
-                textBody(text)
-                if let nextLine { Button("读取更多行") { Task { await read(offset: nextLine) } }.disabled(loading) }
-            } else if let failure {
-                Text(failure).foregroundStyle(ChatColors.muted)
-                NavigationLink("打开") { HostDeliverablePreview(host: host, file: Self.deliverable(path)) }
-            } else { ProgressView().frame(maxWidth: .infinity) }
-            if copied { Text("已复制").font(.caption).foregroundStyle(ChatColors.muted) }
-        }.scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
-        .navigationTitle((path as NSString).lastPathComponent).inlineNavigationTitle()
-        .toolbar {
-            ToolbarItem(placement: .screenTrailing) {
-                Menu {
-                    Button { opening = true } label: { Label("打开", systemImage: "arrow.up.forward.app") }
-                    Button { PlatformPasteboard.copy(absolute); copied = true } label: { Label("复制路径", systemImage: "doc.on.doc") }
-                } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("更多操作")
-            }
-        }
-        .navigationDestination(isPresented: $opening) { HostDeliverablePreview(host: host, file: Self.deliverable(path)) }
-        .task { if isImage { await loadImage() } else { await read(offset: 1) } }
-    }
-
-    @ViewBuilder private func textBody(_ text: String) -> some View {
-        if ["md", "markdown"].contains(ext), let rich = try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
-            Text(rich).font(typeSize.font).textSelection(.enabled)
-        } else if ["csv", "tsv"].contains(ext), let table = Self.table(text, separator: ext == "tsv" ? "\t" : ","), table.count > 1 {
-            ScrollView(.horizontal) {
-                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
-                    ForEach(table.indices, id: \.self) { r in
-                        GridRow {
-                            ForEach(table[r].indices, id: \.self) { c in
-                                Text(verbatim: table[r][c]).font(r == 0 ? .caption.weight(.semibold) : .caption).lineLimit(3)
-                                    .frame(maxWidth: 220, alignment: .leading)
-                            }
-                        }
-                        if r == 0 { Divider() }
-                    }
-                }.padding(.vertical, 4)
-            }
-            Text("\(table.count - 1) 行 · \(table.first?.count ?? 0) 列").font(.caption).foregroundStyle(ChatColors.muted)
-        } else {
-            Text(verbatim: text).font(typeSize.font.monospaced()).textSelection(.enabled)
-        }
-    }
-
-    static func deliverable(_ path: String) -> HostDeliverable {
-        HostDeliverable(id: .init(sequence: 0, index: 0), turn: 0, path: path, detail: nil, generated: false)
-    }
+    static func symbol(for name: String) -> String { FileKind(name: name).symbol }
 
     /// A small CSV/TSV as rows of cells; nil when it is not a plain table.
-    static func table(_ text: String, separator: Character) -> [[String]]? {
-        let lines = text.split(whereSeparator: \.isNewline).prefix(200)
-        guard !lines.isEmpty, !text.contains("\"") else { return nil }
-        let rows = lines.map { $0.split(separator: separator, omittingEmptySubsequences: false).map { String($0).trimmingCharacters(in: .whitespaces) } }
-        let width = rows.first?.count ?? 0
-        guard width > 1, width <= 30 else { return nil }
-        return rows.map { row in Array(row.prefix(width)) + Array(repeating: "", count: max(0, width - row.count)) }
-    }
-
-    private func loadImage() async {
-        do {
-            let file = try await host.downloadWorkspaceFile(path)
-            defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
-            guard let picture = PlatformImage(data: try Data(contentsOf: file, options: .mappedIfSafe)) else { throw HostError(String(localized: "图片没能显示")) }
-            image = picture
-        } catch { if !Task.isCancelled { failure = error.localizedDescription } }
-    }
-
-    private func read(offset: Int) async {
-        loading = true
-        defer { loading = false }
-        do {
-            let page = try await host.rpc("workspaceFiles/read", args: ["workspaceFileScopeId": host.sessionID, "path": path, "range": ["offset": offset]])
-            guard let chunk = page["text"] as? String, let lines = page["lines"] as? Int, let stamp = page["version"] as? String else {
-                throw HostError(String(localized: "这个文件不能按文本预览"))
-            }
-            guard offset == 1 || stamp == version else { nextLine = nil; throw HostError(String(localized: "文件已更改，请重新打开。")) }
-            version = stamp
-            text = offset == 1 ? chunk : (text ?? "") + (lines > 0 ? "\n" + chunk : "")
-            nextLine = page["eof"] as? Bool == false && lines > 0 ? offset + lines : nil
-        } catch {
-            guard !Task.isCancelled else { return }
-            let code = (error as? HostError)?.code
-            failure = code == "workspace-file/not-text" ? String(localized: "这个文件不能按文本预览") : code == "workspace-file/too-large" ? String(localized: "文件太大，没法在这里预览") : error.localizedDescription
+    nonisolated static func table(_ text: String, separator: Character) -> [[String]]? {
+        var rows: [[String]] = [], row: [String] = [], field = ""
+        var quoted = false, index = text.startIndex
+        while index < text.endIndex {
+            let ch = text[index]
+            index = text.index(after: index)
+            if ch == "\"" && (quoted || field.isEmpty) {
+                if quoted && index < text.endIndex && text[index] == "\"" { field.append(ch); index = text.index(after: index) }
+                else { quoted.toggle() }
+            } else if !quoted && ch == separator { row.append(field); field = "" }
+            else if !quoted && ch.isNewline { row.append(field); rows.append(row); row = []; field = "" }
+            else { field.append(ch) }
         }
+        if !row.isEmpty || !field.isEmpty { row.append(field); rows.append(row) }
+        guard let width = rows.first?.count, width > 1 else { return nil }
+        return rows
     }
 }

@@ -14,39 +14,6 @@ enum BonjourCatalog {
     /// Computers running the Pallas Agent pairing plugin (`Tools/HostPairing/advertise.js`).
     static let pallasHost = "_pallas-host._tcp"
 
-    static let entries: [Entry] = [
-        .init(type: "_pallas-host._tcp", category: "pallas", summary: "Computers running DSH with the Pallas Agent pairing plugin", browseOnly: false),
-        .init(type: "_pallas-peer._tcp", category: "pallas", summary: "Other phones and iPads running Pallas Agent nearby", browseOnly: true),
-        .init(type: "_ictrl._tcp", category: "remote-control", summary: "Remote-control services (iControl and similar)", browseOnly: false),
-        .init(type: "_remotepairing-pairable-host._tcp", category: "apple-devices", summary: "Apple devices ready to pair for remote development", browseOnly: false),
-        .init(type: "_remotepairing._tcp", category: "apple-devices", summary: "Paired Apple devices offering remote development services", browseOnly: false),
-        .init(type: "_remoted._tcp", category: "apple-devices", summary: "Apple remote device services", browseOnly: false),
-        .init(type: "_hap._tcp", category: "smart-home", summary: "HomeKit accessories on IP", browseOnly: false),
-        .init(type: "_matter._tcp", category: "smart-home", summary: "Commissioned Matter devices", browseOnly: false),
-        .init(type: "_matterc._udp", category: "smart-home", summary: "Matter devices waiting to be commissioned", browseOnly: true),
-        .init(type: "_hue._tcp", category: "smart-home", summary: "Philips Hue bridges", browseOnly: false),
-        .init(type: "_airplay._tcp", category: "media", summary: "AirPlay receivers (Apple TV, smart TVs, speakers)", browseOnly: false),
-        .init(type: "_googlecast._tcp", category: "media", summary: "Google Cast devices", browseOnly: false),
-        .init(type: "_raop._tcp", category: "media", summary: "AirPlay audio receivers", browseOnly: false),
-        .init(type: "_spotify-connect._tcp", category: "media", summary: "Spotify Connect speakers", browseOnly: false),
-        .init(type: "_daap._tcp", category: "media", summary: "Shared music libraries (DAAP)", browseOnly: false),
-        .init(type: "_dpap._tcp", category: "media", summary: "Shared photo libraries (DPAP)", browseOnly: false),
-        .init(type: "_companion-link._tcp", category: "media", summary: "Apple devices offering Companion Link (remote, handoff)", browseOnly: false),
-        .init(type: "_ipp._tcp", category: "printing", summary: "IPP printers", browseOnly: false),
-        .init(type: "_ipps._tcp", category: "printing", summary: "IPP printers over TLS", browseOnly: false),
-        .init(type: "_printer._tcp", category: "printing", summary: "LPD printers", browseOnly: false),
-        .init(type: "_uscan._tcp", category: "printing", summary: "eSCL scanners", browseOnly: false),
-        .init(type: "_scanner._tcp", category: "printing", summary: "Network scanners", browseOnly: false),
-        .init(type: "_smb._tcp", category: "file-sharing", summary: "SMB file shares (Windows, macOS, NAS)", browseOnly: false),
-        .init(type: "_afpovertcp._tcp", category: "file-sharing", summary: "AFP file shares", browseOnly: false),
-        .init(type: "_nfs._tcp", category: "file-sharing", summary: "NFS exports", browseOnly: false),
-        .init(type: "_webdav._tcp", category: "file-sharing", summary: "WebDAV servers", browseOnly: false),
-        .init(type: "_http._tcp", category: "general", summary: "Web servers and device admin pages", browseOnly: false),
-        .init(type: "_https._tcp", category: "general", summary: "Web servers over TLS", browseOnly: false),
-        .init(type: "_ssh._tcp", category: "general", summary: "SSH servers", browseOnly: false),
-        .init(type: "_sftp-ssh._tcp", category: "general", summary: "SFTP servers", browseOnly: false),
-        .init(type: "_workstation._tcp", category: "general", summary: "Computers announcing themselves on the network", browseOnly: false),
-    ]
 
     static var categories: [String] { Array(Set(entries.map(\.category))).sorted() + ["other"] }
 
@@ -112,9 +79,9 @@ enum LanBrowse {
         }
         guard denied else { return nil }
         #if os(macOS)
-        return LanError("authorization_denied", "macOS denied local network access. Ask the user to allow Pallas Agent under System Settings › Privacy & Security › Local Network, then try again.")
+        return LanError.macPermission
         #else
-        return LanError("authorization_denied", "iOS denied local network access. Ask the user to allow Pallas Agent under Settings › Privacy & Security › Local Network, then try again.")
+        return LanError.iosPermission
         #endif
     }
 
@@ -131,7 +98,7 @@ enum LanBrowse {
                 browser.stateUpdateHandler = { state in
                     switch state {
                     case .failed(let error):
-                        once.finish(.failure(refusal(error) ?? LanError("not_available", "Browsing failed: \(error.debugDescription).")))
+                        once.finish(.failure(refusal(error) ?? LanError.browseFailed))
                         browser.cancel()
                     case .waiting(let error):
                         if let denied = refusal(error) { once.finish(.failure(denied)); browser.cancel() }
@@ -181,10 +148,10 @@ enum LanBrowse {
                     switch state {
                     case .ready:
                         if let path = connection.currentPath { once.finish(.success(path)) }
-                        else { once.finish(.failure(LanError("not_available", "The connection opened without a path."))) }
+                        else { once.finish(.failure(LanError.missingPath)) }
                         connection.cancel()
                     case .failed(let error):
-                        once.finish(.failure(refusal(error, path: connection.currentPath) ?? LanError("not_available", "The connection failed: \(error.debugDescription).")))
+                        once.finish(.failure(refusal(error, path: connection.currentPath) ?? LanError.connectionFailed))
                         connection.cancel()
                     case .waiting(let error):
                         if let denied = refusal(error, path: connection.currentPath) { once.finish(.failure(denied)); connection.cancel() }
@@ -193,7 +160,7 @@ enum LanBrowse {
                 }
                 connection.start(queue: LanQueue.queue)
                 LanQueue.queue.asyncAfter(deadline: .now() + seconds) {
-                    once.finish(.failure(LanError("not_available", "No connection within \(Int(seconds)) seconds.")))
+                    once.finish(.failure(LanError.connectionTimeout(Int(seconds))))
                     connection.cancel()
                 }
             }

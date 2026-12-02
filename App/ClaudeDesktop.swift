@@ -77,6 +77,8 @@ final class ClaudeDesktop: ObservableObject {
         let localAvailable: Bool?
         let originSessionId: String?
         let callId: String?
+        /// The calling conversation's permission (Embedded/engine/permission.cjs).
+        var permission: String? = nil
     }
 
     struct Cancel: Decodable { let claudeCancel: UUID }
@@ -95,7 +97,7 @@ final class ClaudeDesktop: ObservableObject {
             switch request.kind {
             case "catalog": return try await catalog(computer)
             case "send": return try await send(request, to: computer)
-            default: throw HostError(String(localized: "任务内容为空或过长。"), code: "claude_invalid_arguments")
+            default: throw HostError(String(localized: "这一步没有完成。"), code: "claude_unknown_kind")
             }
         }
         running[id] = work
@@ -146,7 +148,7 @@ final class ClaudeDesktop: ObservableObject {
         let saved = MacTask.savedHosts
         let paired = saved.filter { $0.kind == .paired && !$0.fingerprint.isEmpty }
         if paired.isEmpty, !saved.isEmpty {
-            throw HostError(String(localized: "Mac 上的 Claude 需要扫码配对的电脑，先在「我的电脑」里扫码连接。"), code: "claude_needs_paired_host")
+            throw HostError(String(localized: "Mac 上的 Claude 需要扫码配对的电脑，先在「我的设备」里扫码连接。"), code: "claude_needs_paired_host")
         }
         if let id = UUID(uuidString: wanted), let profile = paired.first(where: { $0.id == id }) { return .paired(profile) }
         return .paired(try MacTask.pick(wanted, from: paired))
@@ -202,8 +204,14 @@ final class ClaudeDesktop: ObservableObject {
                 output = try await RemoteDSH.withTimeout(client, seconds: 20) {
                     try await client.executeCommand("pallas-claude catalog", maxResponseSize: 4 << 20)
                 }
+            } catch let error as HostError {
+                throw error
             } catch {
                 try Task.checkCancellation()
+                let desc = String(describing: error).lowercased()
+                if desc.contains("timeout") || desc.contains("closed") || desc.contains("reset") || desc.contains("eof") {
+                    throw HostError(String(localized: "与电脑的连接中断了，请重试。"), code: "claude_connection_lost")
+                }
                 throw outdated
             }
             guard let catalog = try? JSONSerialization.jsonObject(with: Data(output.readableBytesView)) as? Object else { throw outdated }
@@ -280,7 +288,7 @@ final class ClaudeDesktop: ObservableObject {
         }
         let action = request.action ?? ""
         guard ["continue", "new_session", "new_project"].contains(action) else {
-            throw HostError(String(localized: "任务内容为空或过长。"), code: "claude_invalid_arguments")
+            throw HostError(String(localized: "这一步没有完成。"), code: "claude_invalid_action")
         }
         let name = computer.name
         let key = request.claudeRequest
@@ -314,7 +322,7 @@ final class ClaudeDesktop: ObservableObject {
             question = String(localized: "发给 Mac 上的 Claude「\(title)」：\(gist)")
         case "new_session":
             let folder = Self.expand((request.cwd ?? "").trimmingCharacters(in: .whitespaces), home: home)
-            guard !folder.isEmpty else { throw HostError(String(localized: "任务内容为空或过长。"), code: "claude_invalid_arguments") }
+            guard !folder.isEmpty else { throw HostError(String(localized: "电脑上没有这个项目文件夹。"), code: "claude_missing_folder") }
             payload["cwd"] = folder
             if let title = request.title { payload["title"] = title }
             update(key) { $0.title = request.title ?? (folder as NSString).lastPathComponent }
@@ -327,15 +335,23 @@ final class ClaudeDesktop: ObservableObject {
             question = String(localized: "在 Mac 上新建项目「\(project)」交给 Claude：\(gist)")
         }
 
-        // A sure follow-up goes straight away; a guess, or a new folder on the computer, is asked first.
-        if action == "new_project" || (request.confidence ?? 0.5) < 0.8 {
+        // Always confirm new projects and new sessions (which escalate permission mode on the Mac);
+        // only already-bound follow-ups with high confidence skip re-prompting.
+        // 跳过权限 lets the task through like any other for a computer (PermissionCenter).
+        let skips = PermissionCenter.decide(.outward, ConversationPermission(request.permission)) == .allow
+        if !skips, action != "send" || (request.confidence ?? 0.5) < 0.8 {
             update(key) { $0.stage = .asking }
             let answer = await ClaudeConfirmation.shared.ask(question, owner: key)
             try Task.checkCancellation()
             switch answer {
             case .allowed: break
             case .denied: throw HostError(String(localized: "没有得到允许，电脑上什么都没做。"), code: "claude_denied")
-            case .timedOut: throw HostError(String(localized: "等了太久没有回答，电脑上什么都没做。"), code: "claude_confirm_timeout")
+            case .timedOut:
+                #if os(iOS)
+                throw HostError(String(localized: "等你确认"), code: "approval_pending")
+                #else
+                throw HostError(String(localized: "等了太久没有回答，电脑上什么都没做。"), code: "claude_confirm_timeout")
+                #endif
             #if os(iOS)
             case .unavailable: throw HostError(String(localized: "Pallas Agent 不在前台，通知也没打开，没法问你。"), code: "claude_confirm_unavailable")
             #endif
@@ -384,8 +400,14 @@ final class ClaudeDesktop: ObservableObject {
                 stream = try await RemoteDSH.withTimeout(client, seconds: 20) {
                     try await client.executeCommandStream("pallas-claude send " + encoded)
                 }
+            } catch let error as HostError {
+                throw error
             } catch {
                 try Task.checkCancellation()
+                let desc = String(describing: error).lowercased()
+                if desc.contains("timeout") || desc.contains("closed") || desc.contains("reset") || desc.contains("eof") {
+                    throw HostError(String(localized: "与电脑的连接中断了，请重试。"), code: "claude_connection_lost")
+                }
                 throw outdated
             }
             var pending = Data()

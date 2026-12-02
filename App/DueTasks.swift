@@ -4,7 +4,7 @@ import UserNotifications
 
 /// 自动化任务 run on a timer inside the on-phone engine, and iOS suspends the app, timer included,
 /// soon after it leaves the screen: on a locked phone a task ran only when Pallas Agent was next
-/// opened, and nothing said so (7.5 minutes late on wode16, 2026-11-16). So every run time of an
+/// opened, and nothing said so (7.5 minutes late on an iPhone 16, 2026-11-16). So every run time of an
 /// active task also has a system notification, which iOS delivers whatever state the app is in;
 /// tapping it opens the app, where the engine runs what is due. When iOS grants a background
 /// refresh, due tasks run without anyone opening the app.
@@ -40,8 +40,15 @@ final class DueTasks {
         center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated {
                 EmbeddedEngine.shared.frontChanged(false)
-                let hold = UIApplication.shared.beginBackgroundTask(withName: "Task notifications")
-                DueTasks.shared.resync { if hold != .invalid { UIApplication.shared.endBackgroundTask(hold) } }
+                var hold: UIBackgroundTaskIdentifier = .invalid
+                hold = UIApplication.shared.beginBackgroundTask(withName: "Task notifications") {
+                    MainActor.assumeIsolated {
+                        if hold != .invalid { UIApplication.shared.endBackgroundTask(hold); hold = .invalid }
+                    }
+                }
+                DueTasks.shared.resync {
+                    if hold != .invalid { UIApplication.shared.endBackgroundTask(hold); hold = .invalid }
+                }
             }
         }
         center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
@@ -117,7 +124,7 @@ final class DueTasks {
             content.threadIdentifier = "tasks"
             content.userInfo = Self.info(run.task.sessionId)
             let parts = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: run.at)
-            try? await center.add(UNNotificationRequest(identifier: run.identifier, content: content,
+            try? await PAKernel.deliver(UNNotificationRequest(identifier: run.identifier, content: content,
                                                         trigger: UNCalendarNotificationTrigger(dateMatching: parts, repeats: false)))
         }
     }
@@ -148,7 +155,7 @@ final class DueTasks {
         content.threadIdentifier = "tasks"
         let session = ((task.raw["lastDelivery"] as? Object)?["targetSessionId"] as? String) ?? task.sessionId
         content.userInfo = Self.info(session)
-        try? await center.add(UNNotificationRequest(identifier: "task-ran:" + task.id, content: content, trigger: nil))
+        try? await PAKernel.deliver(UNNotificationRequest(identifier: "task-ran:" + task.id, content: content, trigger: nil))
     }
 
     /// A task's run in the background reached for the phone and now waits for Pallas Agent to be
@@ -167,8 +174,79 @@ final class DueTasks {
             content.interruptionLevel = .timeSensitive
             content.threadIdentifier = "tasks"
             content.userInfo = Self.info(session)
-            try? await center.add(UNNotificationRequest(identifier: Self.waitPrefix + id, content: content, trigger: nil))
+            try? await PAKernel.deliver(UNNotificationRequest(identifier: Self.waitPrefix + id, content: content, trigger: nil))
         }
+    }
+
+    // MARK: - Shortcuts
+
+    /// 「运行自动化任务」 (TaskIntents.swift). A time-of-day automation in Shortcuts starts it on time,
+    /// also on a locked phone, where nothing else wakes Pallas Agent when a task is due. Runs one task
+    /// now and waits for its turn while Shortcuts lets it. True when the turn finished in that time.
+    func runNow(_ id: String) async throws -> Bool {
+        guard EmbeddedEngine.enabled else {
+            throw HostError(String(localized: "这台设备没有开启本机运行。"), code: "device_engine_off")
+        }
+        guard Self.stored().contains(where: { $0.id == id }) else { throw HostError(ScheduleText.editError("schedule_not_found")) }
+        let began = ContinuousClock.now
+        let heartbeat = Task { @MainActor in
+            while !Task.isCancelled {
+                Self.logRun("alive", since: began)
+                try? await Task.sleep(for: .seconds(10))
+            }
+        }
+        defer { heartbeat.cancel() }
+        Self.logRun("start", since: began)
+        let endpoint = try await EmbeddedEngine.shared.start()
+        Self.logRun("engine ready", since: began)
+        let host = try Harness(address: endpoint.address)
+        defer { host.close() }
+        try await host.authenticate(token: endpoint.token)
+        waitingTasks.remove(id)
+        let value = try await host.call("schedule/run", ["id": id])
+        let code = value["code"] as? String
+        // Already queued or running: wait for that run instead.
+        if let code, code != "schedule_execution_pending" {
+            Log.engine.notice("task intent: schedule/run \(code, privacy: .public)")
+            throw HostError(code == "schedule_not_found" ? ScheduleText.editError(code) : String(localized: "没能发进对话，检查连接后再试"))
+        }
+        Self.logRun("delivered", since: began)
+        // Shortcuts cancels an action after 30 seconds and reports the run as failed, so the intent
+        // answers at 25 s. The background time held here ran out within a minute (on an iPad,
+        // 2026-11-22); a turn still open then freezes until Pallas Agent is next opened, and the
+        // notification says whether it finished or paused.
+        // A delivery answers with the task as it now is; a run already pending answers with only a code.
+        let item = code == nil ? ScheduleItem(value) : nil
+        let stored = item ?? Self.stored().first { $0.id == id }
+        let delivery = item?.raw["lastDelivery"] as? Object
+        TurnKeepAlive.shared.holdOffScreen(.init(
+            task: id, title: stored?.title ?? String(localized: "自动化任务"),
+            session: (delivery?["targetSessionId"] as? String) ?? stored?.sessionId,
+            deliveredAt: item?.lastDeliveredAt))
+        var started = false, quiet = 0
+        while !waitingTasks.contains(id), began.duration(to: .now) < .seconds(25) {
+            do { try await Task.sleep(for: .milliseconds(500)) } catch {
+                Self.logRun("cancelled by iOS", since: began)
+                throw error
+            }
+            if TurnKeepAlive.shared.active > 0 { started = true; quiet = 0; continue }
+            quiet += 1
+            // A turn starts within moments of the delivery; one never seen is over or never came.
+            if started ? quiet >= 4 : began.duration(to: .now) > .seconds(20) { break }
+        }
+        let finished = started && TurnKeepAlive.shared.active == 0 && !waitingTasks.contains(id)
+        Self.logRun(finished ? "finished" : waitingTasks.contains(id) ? "waiting for the person" : started ? "handed over" : "no turn seen", since: began)
+        resync()
+        return finished
+    }
+
+    /// How long a run from Shortcuts lasted and what iOS allowed it, for `log show` after the fact.
+    private static func logRun(_ step: String, since began: ContinuousClock.Instant) {
+        let app = UIApplication.shared
+        let seconds = Double((began.duration(to: .now) / .milliseconds(1)).rounded()) / 1000
+        let left = app.backgroundTimeRemaining
+        let state = ["active", "inactive", "background"][min(app.applicationState.rawValue, 2)]
+        Log.engine.notice("task intent \(step, privacy: .public) at \(seconds, privacy: .public) s, state \(state, privacy: .public), background left \(left > 1e6 ? "unlimited" : String(Int(left)), privacy: .public), locked \(!app.isProtectedDataAvailable, privacy: .public), turns \(TurnKeepAlive.shared.active, privacy: .public)")
     }
 
     // MARK: - Background refresh
@@ -206,15 +284,20 @@ final class DueTasks {
     /// only has to keep the app awake until those turns are over.
     private func woke(_ task: BGTask) {
         expired = false
-        task.expirationHandler = { Task { @MainActor in DueTasks.shared.expired = true } }
-        Task {
+        var completed = false
+        let finish: @MainActor (Bool) -> Void = { success in
+            guard !completed else { return }
+            completed = true
+            task.setTaskCompleted(success: success)
+        }
+        let work = Task {
             let due = Self.runsOffScreen(Self.overdue(Self.stored()))
             var finished = due.isEmpty
-            if !due.isEmpty, (try? await EmbeddedEngine.shared.start()) != nil {
+            if !due.isEmpty, !Task.isCancelled, (try? await EmbeddedEngine.shared.start()) != nil {
                 Log.engine.notice("task refresh: \(due.count, privacy: .public) due")
                 var quiet = 0
                 // A run that waits for the person keeps its turn open; nothing more happens until they come.
-                while !expired, quiet < 4, waitingTasks.isEmpty {
+                while !expired, !Task.isCancelled, quiet < 4, waitingTasks.isEmpty {
                     try? await Task.sleep(for: .milliseconds(500))
                     let waiting = Self.overdue(Self.stored()).contains { item in due.contains { $0.id == item.id } }
                     quiet = waiting || TurnKeepAlive.shared.active > 0 ? 0 : quiet + 1
@@ -224,12 +307,19 @@ final class DueTasks {
                 for item in due {
                     guard let after = now.first(where: { $0.id == item.id }), let at = item.scheduledAt,
                           let done = after.lastScheduledDelivery, done >= at.addingTimeInterval(-1), !waitingTasks.contains(item.id) else { continue }
-                    await report(after, finished: finished)
+                    if !finished { await report(after, finished: false) }
                 }
             }
-            await sync()
+            if !Task.isCancelled { await sync() }
             Log.engine.notice("task refresh ended, finished \(finished, privacy: .public)")
-            task.setTaskCompleted(success: finished)
+            finish(finished)
+        }
+        task.expirationHandler = {
+            Task { @MainActor in
+                DueTasks.shared.expired = true
+                work.cancel()
+                finish(false)
+            }
         }
     }
 }

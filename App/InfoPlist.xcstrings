@@ -575,67 +575,67 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Sichert Bilder aus Unterhaltungen, die du auswählst, in Fotos."
+            "value" : "Sichert Bilder aus Unterhaltungen sowie Bilder und Videos, die Pallas für dich sichern soll, in Fotos."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Save conversation images you choose to Photos."
+            "value" : "Save conversation images, and images and videos you ask Pallas to save, to Photos."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Guarda en Fotos las imágenes de conversación que elijas."
+            "value" : "Guarda en Fotos las imágenes de las conversaciones y las imágenes y vídeos que pidas a Pallas guardar."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Enregistre dans Photos les images de conversation que vous choisissez."
+            "value" : "Enregistre dans Photos les images des conversations, ainsi que les images et vidéos que vous demandez à Pallas d’enregistrer."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Salva in Foto le immagini delle conversazioni che scegli."
+            "value" : "Salva in Foto le immagini delle conversazioni e le immagini e i video che chiedi a Pallas di salvare."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "選択したチャットの画像を“写真”に保存します。"
+            "value" : "チャットの画像や、Pallas に保存を頼んだ画像とビデオを“写真”に保存します。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "선택한 대화 이미지를 사진에 저장해요."
+            "value" : "대화 이미지와 Pallas에게 저장을 요청한 이미지와 동영상을 사진에 저장해요."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Salva em Fotos as imagens da conversa que você escolher."
+            "value" : "Salva em Fotos as imagens das conversas e as imagens e vídeos que você pedir ao Pallas para salvar."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Сохраняет выбранные вами изображения из разговора в «Фото»."
+            "value" : "Сохраняет в «Фото» изображения из разговоров, а также изображения и видео, которые вы просите Pallas сохранить."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将你选择的对话图片保存到照片。"
+            "value" : "把对话里的图片，以及你让 Pallas 保存的图片和视频存到照片。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "將你選擇的對話圖片儲存到照片。"
+            "value" : "把對話裡的圖片，以及你讓 Pallas 儲存的圖片和影片存到照片。"
           }
         }
       }

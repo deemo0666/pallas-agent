@@ -106,7 +106,7 @@ struct SettingsRowLabel: View {
             if chevron {
                 Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(ChatColors.muted.opacity(0.6))
             }
-        }.frame(minHeight: SettingsStyle.rowHeight).contentShape(Rectangle())
+        }.padding(.vertical, 5).frame(minHeight: SettingsStyle.rowHeight).contentShape(Rectangle())
     }
 }
 
@@ -148,7 +148,7 @@ struct SettingsSegmented<Value: Hashable>: View {
                 Button { selection = option.0 } label: {
                     Text(option.1).font(.subheadline.weight(selected ? .semibold : .regular))
                         .foregroundStyle(selected ? ChatColors.ink : ChatColors.muted.opacity(enabled(option.0) ? 1 : 0.4))
-                        .lineLimit(1).padding(.horizontal, expand ? 4 : 10)
+                        .lineLimit(1).minimumScaleFactor(0.8).padding(.horizontal, expand ? 4 : 10)
                         .frame(maxWidth: expand ? .infinity : nil, minHeight: 30)
                         .background {
                             if selected {
@@ -215,7 +215,7 @@ struct SettingsCard<Content: View>: View {
                     .accessibilityAddTraits(.isHeader)
             }
             VStack(alignment: .leading, spacing: 0) { content }
-                .background(ChatColors.chip, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .background(ChatColors.chip).clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
             if let footer {
                 Text(footer).font(.caption).foregroundStyle(ChatColors.muted).padding(.horizontal, 16)
                     .fixedSize(horizontal: false, vertical: true)

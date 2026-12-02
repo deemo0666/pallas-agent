@@ -12,8 +12,8 @@ exports.bridge = function bridge(send, { desktop = false, folderPath } = {}) {
     const id = randomUUID();
     signal?.throwIfAborted();
     return new Promise((resolve, reject) => {
-      const abort = () => cancel('folder_request_cancelled');
-      const timer = setTimeout(() => cancel('folder_request_timeout'), 120000);
+      const abort = () => cancel(P.cancelled);
+      const timer = setTimeout(() => cancel(P.timedOut), 120000);
       function cancel(code) {
         if (desktop) { try { send({ folderCancel: id }); } catch {} }
         finish(new Error(code));
@@ -32,10 +32,18 @@ exports.bridge = function bridge(send, { desktop = false, folderPath } = {}) {
   }
 
   function register(ctx, defineTool) {
+    // Folder names and paths are the person's own text: never read as {{variables}}, and kept out of the
+    // system prompt (runtime context instead), so adding a folder does not rewrite the cached prompt.
     ctx.systemPrompt.section({
       name: 'tool:' + name,
       order: ctx.systemPrompt.getSectionOrder('TOOL_READ'),
-      text: ({scope}) => ctx.tools.get(name, scope) ? (desktop ? P.desktop : P.system(open)) : '',
+      text: ({scope}) => ctx.tools.get(name, scope) ? (desktop ? P.desktop : P.system(open.length > 0)) : '',
+      interpolate: false,
+    });
+    if (!desktop) ctx.systemPrompt.context?.({
+      // Next to the working directory (100).
+      name: 'iphone_files:folders', order: 105, required: true, interpolate: false,
+      text: ({scope}) => ctx.tools.get(name, scope) ? P.folders(open) : '',
     });
     ctx.tools.register(defineTool({
       name,
@@ -48,7 +56,7 @@ exports.bridge = function bridge(send, { desktop = false, folderPath } = {}) {
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{type: 'text', text: value}] },
       async execute(args, exec) {
-        if (!actions.includes(args?.action)) throw new Error('folder_invalid_action');
+        if (!actions.includes(args?.action)) throw new Error(P.invalid);
         const value = await request(args, exec.signal);
         if (!folderPath || args.action !== 'folders') return value;
         return JSON.stringify(JSON.parse(value).map(folder => ({ ...folder, path: folderPath(folder.id) })));
@@ -69,8 +77,9 @@ exports.bridge = function bridge(send, { desktop = false, folderPath } = {}) {
 
 exports.install = function install(send) {
   const folders = exports.bridge(send);
-  globalThis[Symbol.for('dsh.ios.folderTool')] = folders.register;
-  return line => {
-    if (line.startsWith('{')) folders.receive(JSON.parse(line));
+  globalThis[Symbol.for('dsh.ios.folderTool')] = (ctx, defineTool) => {
+    globalThis[Symbol.for('dsh.ios.appleModelContext')]?.(ctx);
+    folders.register(ctx, defineTool);
   };
+  return message => folders.receive(message);
 };

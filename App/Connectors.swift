@@ -54,9 +54,12 @@ enum ConnectorID: String, CaseIterable, Identifiable, Codable {
         }
     }
 
-    /// The connectors this build can offer: a mail service needs its OAuth client ID, which builds without
-    /// PALLAS_GOOGLE_CLIENT_ID / PALLAS_MICROSOFT_CLIENT_ID lack. Lists show these, not `allCases`.
-    static var available: [ConnectorID] { allCases.filter { $0.mail.map { $0.clientID != nil } ?? true } }
+    /// The connectors this build can offer: a mail service must be turned on (`MailProvider.allCases`) and have its
+    /// OAuth client ID, which builds without PALLAS_GOOGLE_CLIENT_ID / PALLAS_MICROSOFT_CLIENT_ID lack.
+    /// Lists show these, not `allCases`.
+    static var available: [ConnectorID] {
+        allCases.filter { $0.mail.map { MailProvider.allCases.contains($0) && $0.clientID != nil } ?? true }
+    }
 
     var installed: Bool {
         guard let scheme = appScheme else { return true }

@@ -95,15 +95,19 @@ struct OnboardingFlow: View {
         NavigationStack(path: $path) {
             VStack(spacing: 0) {
                 topBar
-                Group {
-                    switch step {
-                    case .welcome: welcome
-                    case .model: model
-                    case .call, .control, .phone: EmptyView()
-                    case .first: first
-                    }
+                GeometryReader { available in
+                    ScrollView {
+                        Group {
+                            switch step {
+                            case .welcome: welcome
+                            case .model: model
+                            case .call, .control, .phone: EmptyView()
+                            case .first: first
+                            }
+                        }
+                        .frame(maxWidth: 520, minHeight: available.size.height).frame(maxWidth: .infinity)
+                    }.scrollBounceBehavior(.basedOnSize)
                 }
-                .frame(maxWidth: 520).frame(maxWidth: .infinity, maxHeight: .infinity)
                 .id(step).transition(.opacity)
             }
             .padding(.horizontal, 24).padding(.bottom, 16)
@@ -150,11 +154,11 @@ struct OnboardingFlow: View {
     private var welcome: some View {
         VStack(alignment: .leading, spacing: 0) {
             Spacer()
-            CatMark().fill(ChatColors.tertiary).frame(width: 55, height: 35).padding(.bottom, 22)
-                .accessibilityHidden(true)
+            // The same portrait the chat greets with next.
+            PallasAvatar(size: 64).padding(.bottom, 22)
             #if os(iOS)
             Text("你手机里的私人助理").font(.system(size: 30, weight: .semibold))
-            Text("替你查、替你记、替你打电话，在手机上把事办了").font(.body).foregroundStyle(ChatColors.secondary).padding(.top, 8)
+            Text("替你查、替你记，随时把事办了").font(.body).foregroundStyle(ChatColors.secondary).padding(.top, 8)
             #else
             Text("Pallas Agent").font(.system(size: 30, weight: .semibold))
             #endif

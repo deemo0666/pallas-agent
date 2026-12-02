@@ -7,7 +7,8 @@ struct SessionExportView: View {
     let host: Harness
     private enum Action { case share, save }
     @State private var busy: Action?
-    @State private var archive: URL?
+    @State private var archive: DownloadedDeliverable?
+    @State private var exportTask: Task<Void, Never>?
     @State private var sharing = false
     #if os(iOS)
     @State private var saving = false
@@ -27,18 +28,18 @@ struct SessionExportView: View {
             if let failure { Section { Text(failure).foregroundStyle(.red) } }
             if let notice { Section { Text(notice).accessibilityIdentifier("exportSaved") } }
         }.scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
-        .sheet(isPresented: $sharing) { if let archive { ExportShareSheet(items: [archive]) } }
+        .sheet(isPresented: $sharing) { if let archive { ExportShareSheet(items: [archive.url], retaining: archive) } }
         #if os(iOS)
         .sheet(isPresented: $saving) {
             if let archive {
-                ExportDocumentSaver(url: archive) { destination in
+                ExportDocumentSaver(url: archive.url) { destination in
                     if let destination { notice = String(localized: "已存到「") + destination.lastPathComponent + String(localized: "」") }
                     saving = false
                 }
             }
         }
         #endif
-        .onDisappear { if let archive { try? FileManager.default.removeItem(at: archive.deletingLastPathComponent()) } }
+        .onDisappear { exportTask?.cancel(); exportTask = nil; archive = nil }
     }
 
     private func row(_ action: Action, symbol: String, title: String) -> some View {
@@ -55,12 +56,17 @@ struct SessionExportView: View {
     private func run(_ action: Action) {
         guard busy == nil else { return }
         busy = action; failure = nil; notice = nil
-        Task {
+        exportTask = Task {
             defer { busy = nil }
             do {
                 guard let exporter else { throw HostError(String(localized: "没能导出"), code: "session-export/unavailable") }
                 let file: URL
-                if let archive { file = archive } else { file = try await exporter.exportSessionLog(host.sessionID); archive = file }
+                if let archive { file = archive.url } else {
+                    let download = DownloadedDeliverable(try await exporter.exportSessionLog(host.sessionID))
+                    guard !Task.isCancelled else { return }
+                    archive = download
+                    file = download.url
+                }
                 if action == .share { sharing = true }
                 else {
                     #if os(macOS)
@@ -72,6 +78,7 @@ struct SessionExportView: View {
                     #endif
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 let code = (error as? HostError)?.code ?? ""
                 failure = code == "session-export/http-404" ? String(localized: "找不到这个对话了") : code == "connection-closed" ? String(localized: "未连接") : String(localized: "没能导出")
             }
@@ -82,6 +89,7 @@ struct SessionExportView: View {
 #if os(macOS)
 struct ExportShareSheet: View {
     let items: [URL]
+    var retaining: DownloadedDeliverable? = nil
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -94,7 +102,12 @@ struct ExportShareSheet: View {
 #else
 struct ExportShareSheet: UIViewControllerRepresentable {
     let items: [URL]
-    func makeUIViewController(context: Context) -> UIActivityViewController { UIActivityViewController(activityItems: items, applicationActivities: nil) }
+    var retaining: DownloadedDeliverable? = nil
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        controller.completionWithItemsHandler = { [retaining] _, _, _, _ in withExtendedLifetime(retaining) {} }
+        return controller
+    }
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 

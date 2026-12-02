@@ -13,63 +13,25 @@ struct SessionModes: Equatable {
     }
 
     var risky: Bool { preset == "danger-full-access" || preset == "auto" }
+
+    /// The modes last read from the host, kept across launches: the composer's chip shows them while the engine starts,
+    /// so the row under the field is there from the first frame.
+    static var remembered: SessionModes {
+        var modes = SessionModes()
+        modes.preset = UserDefaults.standard.string(forKey: "lastSessionPreset")
+        modes.plan = UserDefaults.standard.bool(forKey: "lastSessionPlan")
+        return modes
+    }
+
+    static func remember(_ modes: SessionModes) {
+        guard let preset = modes.preset else { return }
+        UserDefaults.standard.set(preset, forKey: "lastSessionPreset")
+        UserDefaults.standard.set(modes.plan, forKey: "lastSessionPlan")
+    }
+
     var title: String {
         if plan { return String(localized: "先列计划") }
         return preset.map { PermissionOption(value: $0).title } ?? String(localized: "权限")
-    }
-}
-
-struct ComposerModeMenu: View {
-    @ObservedObject var chat: Conversation
-    let permissions: () -> Void
-    @State private var changingPlan = false
-
-    var body: some View {
-        if !chat.botSession {
-            let modes = chat.sessionModes
-            Menu {
-                Button(action: permissions) {
-                    Label("权限", systemImage: "lock.shield")
-                }.accessibilityIdentifier("plusPermission")
-                Toggle(isOn: Binding(get: { chat.sessionModes.plan }, set: changePlan)) {
-                    Label("先列计划再动手", systemImage: "list.bullet.clipboard")
-                }.accessibilityIdentifier("plusPlanMode").disabled(changingPlan)
-            } label: {
-                HStack(spacing: 4) {
-                    if modes.risky { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
-                    Text(verbatim: modes.title)
-                }.font(.system(size: 12.5)).lineLimit(1)
-                    .padding(.horizontal, 12).frame(minHeight: 36)
-                    .background(ChatColors.muted.opacity(0.12), in: Capsule())
-            }
-            .accessibilityLabel(modes.title).accessibilityIdentifier("composerModes")
-        }
-    }
-
-    private func changePlan(_ on: Bool) {
-        guard !changingPlan else { return }
-        changingPlan = true
-        Task {
-            defer { changingPlan = false }
-            await chat.setComposerPlan(on)
-        }
-    }
-}
-
-struct ComposerApprovalStatus: View {
-    let stop: () -> Void
-
-    var body: some View {
-        HStack {
-            HStack(spacing: 6) {
-                Image(systemName: "checkmark.shield").foregroundStyle(.orange)
-                Text("这个对话都允许")
-                Button(action: stop) { Image(systemName: "xmark").font(.caption2.weight(.bold)) }
-                    .buttonStyle(.plain).accessibilityLabel("停止都允许")
-            }.font(.caption.weight(.medium)).padding(.horizontal, 12).frame(height: 30).chatCapsule()
-                .foregroundStyle(ChatColors.ink).accessibilityIdentifier("autoApprovePill")
-            Spacer()
-        }
     }
 }
 
@@ -86,10 +48,10 @@ struct ComposerQueuedMessage: View {
             Text(verbatim: text).font(.caption).foregroundStyle(ChatColors.muted).lineLimit(1)
             Spacer(minLength: 0)
             if let cancel {
-                Button(action: cancel) { Image(systemName: "xmark").frame(width: 22, height: 22).contentShape(Rectangle()) }
+                Button(action: cancel) { Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle()) }
                     .buttonStyle(.plain).accessibilityLabel("取消排队").accessibilityIdentifier("cancelQueuedMessage")
             }
-        }.padding(.horizontal, 14).frame(height: 34).chatCapsule()
+        }.padding(.horizontal, 14).frame(minHeight: 44).chatCapsule()
             .accessibilityElement(children: .contain).accessibilityIdentifier("queuedMessage")
     }
 }

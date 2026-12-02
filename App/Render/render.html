@@ -19,20 +19,24 @@ html, body { margin: 0; padding: 0; background: transparent; -webkit-text-size-a
 <body><div id="stage"></div>
 <script>
 let serial = 0;
+let initializedMermaidTheme = null;
+let fontsReady = false;
 // KaTeX's fonts load lazily: measured before they arrive, a formula comes out too narrow and is then
-// exported cut off. Ask for every face up front, and settle layout and fonts again before measuring.
+// exported cut off. Ask for every face up front, and settle layout and fonts once before measuring.
 const fontsLoaded = Promise.all(['KaTeX_Main', 'KaTeX_Math', 'KaTeX_AMS', 'KaTeX_Size1', 'KaTeX_Size2', 'KaTeX_Size3', 'KaTeX_Size4',
   'KaTeX_Caligraphic', 'KaTeX_Fraktur', 'KaTeX_SansSerif', 'KaTeX_Script', 'KaTeX_Typewriter']
-  .flatMap((family) => ['16px ' + family, 'bold 16px ' + family, 'italic 16px ' + family].map((font) => document.fonts.load(font).catch(() => null))));
+  .flatMap((family) => ['16px ' + family, 'bold 16px ' + family, 'italic 16px ' + family].map((font) => document.fonts.load(font).catch(() => null))))
+  .then(() => document.fonts.ready)
+  .then(() => { fontsReady = true; });
 async function settle() {
-  await fontsLoaded;
+  if (!fontsReady) await fontsLoaded;
   void document.getElementById('stage').offsetWidth;
-  await document.fonts.ready;
-  await new Promise((resolve) => {
-    // Offscreen views can pause animation frames even after fonts and layout are ready.
-    const timer = setTimeout(resolve, 100);
-    requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timer); resolve(); }));
-  });
+  if (!fontsReady) {
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, 60);
+      requestAnimationFrame(() => { clearTimeout(timer); resolve(); });
+    });
+  }
 }
 function clean() {
   // Mermaid may leave its scratch elements behind after a failure.
@@ -46,14 +50,37 @@ window.draw = async function (job) {
   stage.style.padding = (job.kind === 'mermaid' ? 2 : 1) + 'px';
   try {
     if (job.kind === 'mermaid') {
-      mermaid.initialize({
-        startOnLoad: false, securityLevel: 'strict', suppressErrorRendering: true,
-        theme: job.dark ? 'dark' : 'default', fontFamily: '-apple-system, "PingFang SC", sans-serif',
-        flowchart: { useMaxWidth: false, htmlLabels: false }, sequence: { useMaxWidth: false },
-        gantt: { useMaxWidth: false }, class: { useMaxWidth: false }, state: { useMaxWidth: false },
-        er: { useMaxWidth: false }, journey: { useMaxWidth: false }, pie: { useMaxWidth: false },
-        mindmap: { useMaxWidth: false }, timeline: { useMaxWidth: false }, gitGraph: { useMaxWidth: false }
-      });
+      const theme = (job.dark ? 'dark' : 'light') + job.color;
+      if (initializedMermaidTheme !== theme) {
+        // The same colours as ```visual blocks (visual.html): soft fills, hairlines, rounded boxes.
+        const d = job.dark;
+        const ramp = ['#7F77DD', '#1D9E75', '#D85A30', '#D4537E', '#378ADD', '#BA7517', '#639922', '#888780'];
+        mermaid.initialize({
+          startOnLoad: false, securityLevel: 'strict', suppressErrorRendering: true,
+          theme: 'base', fontFamily: '-apple-system, "PingFang SC", sans-serif',
+          themeVariables: {
+            darkMode: d, fontFamily: '-apple-system, "PingFang SC", sans-serif', fontSize: '14px', background: 'transparent',
+            primaryColor: d ? '#444441' : '#F1EFE8', primaryBorderColor: d ? '#888780' : '#B4B2A9', primaryTextColor: d ? '#F1EFE8' : '#2C2C2A',
+            secondaryColor: d ? '#085041' : '#E1F5EE', secondaryBorderColor: d ? '#5DCAA5' : '#5DCAA5', secondaryTextColor: d ? '#E1F5EE' : '#085041',
+            tertiaryColor: d ? '#3C3489' : '#EEEDFE', tertiaryBorderColor: d ? '#AFA9EC' : '#AFA9EC', tertiaryTextColor: d ? '#EEEDFE' : '#3C3489',
+            lineColor: d ? '#B4B2A9' : '#888780', textColor: job.color,
+            clusterBkg: d ? '#04342C' : '#E1F5EE', clusterBorder: d ? '#0F6E56' : '#9FE1CB', titleColor: job.color,
+            edgeLabelBackground: d ? '#2C2C2A' : '#FFFFFF', nodeTextColor: d ? '#F1EFE8' : '#2C2C2A',
+            actorBkg: d ? '#444441' : '#F1EFE8', actorBorder: d ? '#888780' : '#B4B2A9', actorTextColor: d ? '#F1EFE8' : '#2C2C2A',
+            signalColor: d ? '#B4B2A9' : '#5F5E5A', signalTextColor: job.color, noteBkgColor: d ? '#633806' : '#FAEEDA', noteTextColor: d ? '#FAEEDA' : '#633806', noteBorderColor: '#EF9F27',
+            pie1: ramp[0], pie2: ramp[1], pie3: ramp[2], pie4: ramp[3], pie5: ramp[4], pie6: ramp[5], pie7: ramp[6], pie8: ramp[7],
+            pieStrokeColor: d ? '#2C2C2A' : '#FFFFFF', pieStrokeWidth: '1.5px', pieOuterStrokeWidth: '0px', pieTitleTextColor: job.color, pieSectionTextColor: '#FFFFFF', pieLegendTextColor: job.color,
+            xyChart: { backgroundColor: 'transparent', titleColor: job.color, xAxisLabelColor: job.color, yAxisLabelColor: job.color, xAxisTitleColor: job.color, yAxisTitleColor: job.color,
+              xAxisLineColor: d ? '#5F5E5A' : '#D3D1C7', yAxisLineColor: d ? '#5F5E5A' : '#D3D1C7', xAxisTickColor: d ? '#5F5E5A' : '#D3D1C7', yAxisTickColor: d ? '#5F5E5A' : '#D3D1C7', plotColorPalette: ramp.join(',') }
+          },
+          flowchart: { useMaxWidth: false, htmlLabels: false, curve: 'basis', padding: 14, nodeSpacing: 36, rankSpacing: 44 }, sequence: { useMaxWidth: false },
+          gantt: { useMaxWidth: false }, class: { useMaxWidth: false }, state: { useMaxWidth: false },
+          er: { useMaxWidth: false }, journey: { useMaxWidth: false }, pie: { useMaxWidth: false },
+          mindmap: { useMaxWidth: false }, timeline: { useMaxWidth: false }, gitGraph: { useMaxWidth: false },
+          xyChart: { useMaxWidth: false, width: 360, height: 240 }, block: { useMaxWidth: false }
+        });
+        initializedMermaidTheme = theme;
+      }
       await mermaid.parse(job.source);
       const out = await mermaid.render('chart' + (++serial), job.source);
       clean();
@@ -61,6 +88,11 @@ window.draw = async function (job) {
       const svg = stage.querySelector('svg');
       if (!svg) throw new Error('no chart');
       svg.removeAttribute('style');
+      // Rounded boxes and hairlines, like the rest of the chat's drawings.
+      svg.querySelectorAll('.node rect, rect.actor, rect.note, rect.task, rect.section0, rect.section1').forEach((r) => { r.setAttribute('rx', '8'); r.setAttribute('ry', '8'); r.style.strokeWidth = '0.75px'; });
+      svg.querySelectorAll('.cluster rect').forEach((r) => { r.setAttribute('rx', '12'); r.setAttribute('ry', '12'); r.style.strokeWidth = '0.75px'; });
+      svg.querySelectorAll('.node polygon, .node circle, .node path.basic').forEach((n) => { n.style.strokeWidth = '0.75px'; });
+      svg.querySelectorAll('.flowchart-link, .edgePath path, .messageLine0, .messageLine1').forEach((e) => { e.style.strokeWidth = '1.2px'; });
       const box = svg.viewBox && svg.viewBox.baseVal;
       if (box && box.width > 0 && box.height > 0) {
         svg.setAttribute('width', box.width); svg.setAttribute('height', box.height);

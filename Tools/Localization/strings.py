@@ -63,18 +63,19 @@ def shortcut_keys(derived):
     return keys
 
 
-def source_keys(derived):
+def source_keys(derived, root=ROOT, files=None):
+    """Keys the code asks for: Xcode's *.stringsdata (`files`, else those under `derived`) plus the runtime keys below."""
     keys = set()
-    for path in stringsdata(derived):
+    for path in files if files is not None else stringsdata(derived):
         for table, items in json.load(open(path, encoding='utf-8')).get('tables', {}).items():
             if table != 'AppShortcuts':
                 keys.update(item['key'] for item in items)
-    for path in glob.glob(os.path.join(ROOT, 'App', '*.swift')):
+    for path in glob.glob(os.path.join(root, 'App', '*.swift')):
         for line in open(path, encoding='utf-8'):
             if re.search(r'\benum \w+\s*:\s*String\b', line) or re.match(r'\s*case \w+ = "', line):
                 keys.update(k for k in re.findall(r'= "([^"]*)"', line) if HAN.search(k))
     # 本机引擎抛给界面的中文报错（Error('…') / message:'…'），App 显示时按目录取译文。
-    for path in glob.glob(os.path.join(ROOT, 'Embedded', 'engine', '*.[cm]js')):
+    for path in glob.glob(os.path.join(root, 'Embedded', 'engine', '*.[cm]js')):
         text = open(path, encoding='utf-8').read()
         keys.update(k for k in re.findall(r"(?:Error\(|message:\s*)'([^'\n]*)'", text) if HAN.search(k))
     return keys | RUNTIME_KEYS

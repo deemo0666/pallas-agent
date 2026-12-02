@@ -12,7 +12,12 @@ import UIKit
 
 @MainActor
 enum ModelService {
-    private static let network = URLSession(configuration: .ephemeral, delegate: RedirectPolicy(), delegateQueue: nil)
+    private static func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let config = URLSessionConfiguration.forPallasConnection(to: request.url)
+        let session = URLSession(configuration: config, delegate: RedirectPolicy(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        return try await session.data(for: request)
+    }
 
     private static func localHost(_ host: String) -> Bool {
         let name = host.lowercased()
@@ -49,7 +54,7 @@ enum ModelService {
             request.setValue(DeepSeekAccount.agent, forHTTPHeaderField: "User-Agent")
         }
         else { request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
-        let (data, response) = try await network.data(for: request)
+        let (data, response) = try await Self.data(for: request)
         try Self.check(response, request: request, stage: String(localized: "获取模型"))
         guard let json = try JSONSerialization.jsonObject(with: data) as? Object, let list = json["data"] as? [Object]
         else { throw HostError(String(localized: "服务端没有返回模型列表。")) }
@@ -92,18 +97,29 @@ enum ModelService {
         let png = image.pngData()
         #endif
         guard let png else { throw HostError(String(localized: "无法生成读图测试。")) }
-        var request = URLRequest(url: endpoint.appendingPathComponent("responses"))
+        let responses = ThirdPartyChannel.responses(base)
+        var request = URLRequest(url: endpoint.appendingPathComponent(responses ? "responses" : "chat/completions"))
         request.httpMethod = "POST"
         request.timeoutInterval = 50
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let content: [Object] = [["type":"input_text","text":"Read the five digits. Reply only with the digits."],
-                                 ["type":"input_image","image_url":"data:image/png;base64," + png.base64EncodedString()]]
-        request.httpBody = try JSONSerialization.data(withJSONObject: [
-            "model": model, "store": false, "stream": true, "instructions": "Read the supplied test image.",
-            "input": [["role":"user","content": content]]
-        ] as Object)
-        let (data, response) = try await network.data(for: request)
+        let picture = "data:image/png;base64," + png.base64EncodedString()
+        if responses {
+            let content: [Object] = [["type":"input_text","text": AppPrompts.imageProbe],
+                                     ["type":"input_image","image_url": picture]]
+            request.httpBody = try JSONSerialization.data(withJSONObject: [
+                "model": model, "store": false, "stream": true, "instructions": AppPrompts.imageProbeInstructions,
+                "input": [["role":"user","content": content]]
+            ] as Object)
+        } else {
+            let content: [Object] = [["type":"text","text": AppPrompts.imageProbe],
+                                     ["type":"image_url","image_url": ["url": picture]]]
+            request.httpBody = try JSONSerialization.data(withJSONObject: [
+                "model": model, "stream": true,
+                "messages": [["role":"system","content": AppPrompts.imageProbeInstructions], ["role":"user","content": content]]
+            ] as Object)
+        }
+        let (data, response) = try await Self.data(for: request)
         try check(response, request: request, stage: String(localized: "验证图片输入"))
         var answer = ""
         for line in String(decoding: data, as: UTF8.self).split(separator: "\n") where line.hasPrefix("data:") {
@@ -111,6 +127,8 @@ enum ModelService {
             guard let event = (try? JSONSerialization.jsonObject(with: json)) as? Object else { continue }
             if event["type"] as? String == "response.output_text.delta" { answer += event["delta"] as? String ?? "" }
             if event["type"] as? String == "response.output_text.done", let final = event["text"] as? String { answer = final }
+            // Chat Completions: choices[0].delta.content
+            if let delta = ((event["choices"] as? [Object])?.first?["delta"] as? Object)?["content"] as? String { answer += delta }
         }
         guard answer.trimmingCharacters(in: .whitespacesAndNewlines) == expected else { throw HostError(String(localized: "模型没有正确读出测试图。")) }
         try Task.checkCancellation()

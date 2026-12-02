@@ -84,7 +84,7 @@ final class ShortcutRunner {
         mac.cancel(id)
         #elseif os(iOS)
         guard let waiting, waiting.id == id else { return }
-        finish(.failure(code: "cancelled", message: "The tool call was cancelled."))
+        finish(.cancelled)
         #endif
     }
 
@@ -100,26 +100,25 @@ final class ShortcutRunner {
         case "success":
             finish(.output(value("result") ?? ""))
         case "cancel":
-            finish(.failure(code: "cancelled", message: "The person stopped the shortcut."))
+            finish(.stopped)
         default:
-            let message = value("errorMessage") ?? value("error") ?? ""
-            finish(.failure(code: "shortcut_failed", message: message.isEmpty ? "The shortcut did not run." : message))
+            finish(.runFailed)
         }
         return true
     }
 
     private func run(id: UUID, name: String, input: String?) async -> Outcome {
-        guard !name.isEmpty else { return .failure(code: "invalid_args", message: "Pass name, the shortcut's exact name.") }
+        guard !name.isEmpty else { return .missingName }
         guard let probe = URL(string: "shortcuts://"), UIApplication.shared.canOpenURL(probe) else {
-            return .failure(code: "not_available", message: "The Shortcuts app is not installed.")
+            return .unavailable
         }
         guard UIApplication.shared.applicationState == .active else {
-            return .failure(code: "not_available", message: "Pallas Agent must be on screen to open the Shortcuts app; ask the person to open it and try again.")
+            return .needsForeground
         }
         guard let url = Self.url(id: id, name: name, input: input) else {
-            return .failure(code: "invalid_args", message: "The name or input could not be put in a link.")
+            return .invalidLink
         }
-        if waiting != nil { finish(.failure(code: "cancelled", message: "Another shortcut was started.")) }
+        if waiting != nil { finish(.superseded) }
         Log.engine.notice("run_shortcut opening Shortcuts")
         return await withCheckedContinuation { continuation in
             leftApp = false
@@ -127,12 +126,12 @@ final class ShortcutRunner {
             Task { [weak self] in
                 try? await Task.sleep(for: Self.limit)
                 guard let self, self.waiting?.id == id else { return }
-                self.finish(.failure(code: "timeout", message: "The shortcut did not finish within 10 minutes."))
+                self.finish(.timeout)
             }
             UIApplication.shared.open(url) { [weak self] opened in
                 MainActor.assumeIsolated {
                     guard !opened, let self, self.waiting?.id == id else { return }
-                    self.finish(.failure(code: "not_available", message: "The Shortcuts app did not open."))
+                    self.finish(.openFailed)
                 }
             }
         }
@@ -144,7 +143,7 @@ final class ShortcutRunner {
         Task { [weak self] in
             try? await Task.sleep(for: Self.grace)
             guard let self, self.waiting?.id == id else { return }
-            self.finish(.failure(code: "no_callback", message: "The person came back to Pallas Agent before the shortcut reported back; it may still be running or may have stopped."))
+            self.finish(.noCallback)
         }
     }
 

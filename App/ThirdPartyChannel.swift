@@ -89,8 +89,12 @@ enum ThirdPartyChannel {
     /// Where the endpoint's last `GET /models` answer is kept, so the route can offer all of them.
     private static func listKey(_ base: String) -> String { "thirdPartyModels." + base }
 
+    /// How a kept list was read: 2 also takes oMLX's `model_type: vlm` as image input (ModelBudget.register).
+    private static let listRules = 2
+
     static func remember(_ models: [String], base: String) {
         UserDefaults.standard.set(models, forKey: listKey(base))
+        UserDefaults.standard.set(listRules, forKey: listKey(base) + ".rules")
     }
 
     /// The endpoint's last `GET /models` answer, unfiltered.
@@ -110,8 +114,18 @@ enum ThirdPartyChannel {
     /// each with what this phone learned about it.
     static func profile(base: String, model: String, listed: [String] = [], keyRef: String = keyRef(for: route)) -> Object {
         let ids = [model] + listed.filter { $0 != model && chats($0) }
-        return ["displayName": ThirdPartyProviders.displayName(base), "api": "openai-responses", "baseURL": base,
+        return ["displayName": ThirdPartyProviders.displayName(base), "api": api(for: base), "baseURL": base,
                 "apiKeyEnv": keyRef, "models": ids.map { entry(base: base, model: $0) }]
+    }
+
+    /// The engine API a 第三方接入 address speaks. Only OpenAI itself is sure to serve `/responses`;
+    /// DeepSeek, Moonshot, 智谱, 硅基流动 and most other OpenAI-compatible services serve Chat
+    /// Completions only, and a Responses route there fails every turn.
+    nonisolated static func api(for base: String) -> String {
+        responses(base) ? "openai-responses" : "openai-completions"
+    }
+    nonisolated static func responses(_ base: String) -> Bool {
+        URL(string: base)?.host?.lowercased() == "api.openai.com"
     }
 
     /// `GET /models` also lists speech, transcription, image, embedding and moderation models;
@@ -132,14 +146,16 @@ enum ThirdPartyChannel {
         let efforts = ModelBudget.efforts(service: base, model: model).filter(levels.contains)
         if efforts.contains(where: { $0 != "off" }) { entry["reasoningEfforts"] = Dictionary(uniqueKeysWithValues: efforts.map { ($0, $0) }) }
         let budget = ModelBudget.resolve(ModelBudget.key(service: base, model: model))
-        if budget.source != String(localized: "默认") { entry["contextWindow"] = budget.window }
+        if budget.source != .standard { entry["contextWindow"] = budget.window }
         return entry
     }
 
     /// Makes the host's routes match 第三方接入: stores each entry's key and writes its route when
     /// it differs; routes of entries that are gone or have no key or model are removed.
-    static func sync(_ providers: [ThirdPartyProvider], to host: Harness, refreshModels: Bool = false) async throws {
-        let described = try await host.rpc("settings/describe", args: [:])
+    static func sync(_ providers: [ThirdPartyProvider], to host: Harness, refreshModels: Bool = false, described cachedDescribed: Object? = nil) async throws {
+        let described: Object
+        if let cachedDescribed { described = cachedDescribed }
+        else { described = try await host.rpc("settings/describe", args: [:]) }
         guard described["writable"] as? Bool == true,
               let section = (described["namespaces"] as? [Object])?.first(where: { $0["ns"] as? String == namespace }),
               let revision = section["revision"] as? Int else { throw HostError(String(localized: "本机不支持自定义模型服务。")) }
@@ -155,7 +171,8 @@ enum ThirdPartyChannel {
             // These answer with no value: read them with `rpcValue`, which accepts that.
             _ = try await host.rpcValue("credentials/set", args: ["ref": provider.keyRef, "value": key])
             var listed = UserDefaults.standard.stringArray(forKey: listKey(provider.base)) ?? []
-            if refreshModels || listed.isEmpty {
+            // A list read under older rules is read again once.
+            if refreshModels || listed.isEmpty || UserDefaults.standard.integer(forKey: listKey(provider.base) + ".rules") < listRules {
                 do {
                     listed = try await ModelService.models(base: provider.base, key: key)
                     remember(listed, base: provider.base)

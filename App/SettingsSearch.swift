@@ -6,7 +6,7 @@ enum SettingsTarget: String, Hashable, Identifiable {
     case phone, phoneCall, webSearch, plugins, theme, textSize, foldTurns
     case interface, enterSends, quickPanel, tableTint, notifications, privacy, sharedLinks
     case remoteHosts, engine, engineParams, about, licenses, community
-    case performance, engineStatus, diagnostics, language, folders, tailscale, connectors, observe
+    case performance, engineStatus, diagnostics, language, folders, tailscale, connectors, observe, storage
     var id: String { rawValue }
 }
 
@@ -21,12 +21,13 @@ struct SettingsSpot: Identifiable {
     private static let root = String(localized: "设置")
     private static let accountPath = [root, String(localized: "账号与模型")]
     private static let abilityPath = [root, String(localized: "能力")]
-    private static let chatPath = [root, String(localized: "对话")]
+    private static let chatPath = [root]
     private static let generalPath = [root, String(localized: "通用")]
     private static let advancedPath = [root, String(localized: "高级")]
     private static let helpPath = [root, String(localized: "帮助与关于")]
 
     private static let openSpots: [SettingsSpot] = [
+        .init(target: .chatGPT, title: "ChatGPT", path: accountPath, keywords: String(localized: "ChatGPT,OpenAI,登录,账号,订阅,Codex")),
         .init(target: .account, title: String(localized: "DeepSeek 账号"), path: accountPath, keywords: String(localized: "账号,余额,充值,登录,退出登录,API Key,用量,DeepSeek")),
         .init(target: .thirdParty, title: String(localized: "使用自己的 API Key"), path: accountPath, keywords: String(localized: "API Key,Base URL,OpenAI,Responses,接入,第三方接入,服务商,对话长度,上下文长度,第三方模型")),
         .init(target: .models, title: String(localized: "模型"), path: accountPath, keywords: String(localized: "模型服务,渠道,供应商,换模型,OpenRouter,ChatGPT,Claude,新对话默认")),
@@ -46,6 +47,7 @@ struct SettingsSpot: Identifiable {
         .init(target: .quickPanel, title: String(localized: "左滑快捷入口"), path: generalPath + [String(localized: "界面")], keywords: String(localized: "左滑,快捷入口,手势,滑动,目录,自定义目录,快捷,常用入口")),
         .init(target: .tableTint, title: String(localized: "表格底色"), path: generalPath + [String(localized: "界面")], keywords: String(localized: "表格,底色,表头,斑马纹,条纹,背景")),
         .init(target: .notifications, title: String(localized: "通知"), path: generalPath, keywords: String(localized: "提醒,推送,横幅,消息,铃声")),
+        .init(target: .storage, title: String(localized: "存储空间"), path: generalPath, keywords: String(localized: "存储,空间,缓存,清除缓存,清理,磁盘,占用,临时文件,日志,Linux,空对话")),
         .init(target: .privacy, title: String(localized: "隐私与分享"), path: generalPath, keywords: String(localized: "隐私,数据,日志,分享,统计")),
         .init(target: .sharedLinks, title: String(localized: "我的分享链接"), path: generalPath + [String(localized: "隐私与分享")], keywords: String(localized: "分享链接,链接,公开链接,分享")),
         .init(target: .about, title: String(localized: "关于"), path: helpPath, keywords: String(localized: "关于,版本,版本号,许可,源代码,Apache-2.0,检查更新,Star,原作者")),

@@ -112,9 +112,9 @@ diff -ru a/node_modules/@deepseek-ai/dsh-app-boot/lib/index.js b/node_modules/@d
 +	return fact;
 +}
 +const manifestTexts = /* @__PURE__ */ new Map();
-+/** Package manifests under the bundle are read once per run; anything else goes to the disk. */
++/** Package manifests and immutable YAML patches under the bundle are read once per run; anything else goes to the disk. */
 +function readFileSync(path, options) {
-+	if (!(options === "utf8" && immutablePath(path) && path.endsWith(".json"))) return fsReadFileSync(path, options);
++	if (!(options === "utf8" && immutablePath(path) && (path.endsWith(".json") || path.endsWith(".yml") || path.endsWith(".yaml")))) return fsReadFileSync(path, options);
 +	let text = manifestTexts.get(path);
 +	if (text === void 0) {
 +		text = fsReadFileSync(path, options);

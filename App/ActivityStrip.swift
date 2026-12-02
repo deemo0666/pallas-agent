@@ -11,6 +11,8 @@ struct RunActivity: Equatable {
     var title: String
     var detail = ""
     var detailIsCode = false
+    /// The same in words for a glance (the pill under Pallas's portrait): no raw command or path, no count.
+    var plain: String?
 
     /// 在等你：图形和标题换成警示色。
     var waitingOnUser: Bool { kind == .approval || kind == .question }
@@ -40,9 +42,10 @@ struct RunActivity: Equatable {
                 let running = chat.messages.reversed().prefix { !$0.outgoing }
                     .filter { $0.tool.map { chat.toolStatus($0, turn: nil) == .running } ?? false }.count
                 let more = running > 1 ? String(localized: "等 \(running) 项") : ""
+                var plain = step.plainLine(in: chat.workspace)
                 return RunActivity(kind: .tool, title: step.name == "memory" ? String(localized: "正在整理记忆") : step.verb,
                                    detail: [step.summary(in: chat.workspace), more].filter { !$0.isEmpty }.joined(separator: "  "),
-                                   detailIsCode: step.summaryIsCode)
+                                   detailIsCode: step.summaryIsCode, plain: plain)
             }
             if let notice = message.notice {
                 // The request failed and the engine is trying again: say so instead of "waiting".
@@ -114,7 +117,7 @@ struct ActivityStrip: View {
         let tint: Color = activity.waitingOnUser ? .orange : ChatColors.ink
         return HStack(spacing: 8) {
             HStack(spacing: 6) {
-                Text(activity.title).font(.system(size: 12, weight: .semibold)).foregroundStyle(tint).lineLimit(1)
+                Text(activity.title).font(.system(size: 12, weight: .semibold)).foregroundStyle(tint).lineLimit(1).layoutPriority(1)
                 if !activity.detail.isEmpty || flavor != nil {
                     second(flavor).lineLimit(1).truncationMode(.tail)
                 }
@@ -122,7 +125,7 @@ struct ActivityStrip: View {
             .id(activity.title + "\u{0}" + activity.detail + "\u{0}" + (flavor ?? ""))
             .transition(.opacity)
             .frame(maxWidth: .infinity, alignment: .leading)
-            Text(Self.clock(elapsed)).font(.system(size: 12).monospacedDigit())
+            Text(Self.clock(elapsed)).font(.system(size: 12).monospacedDigit()).fixedSize()
                 .foregroundStyle(activity.waitingOnUser ? Color.orange : ChatColors.tertiary)
         }
         .animation(Motion.std(Motion.quick), value: activity)

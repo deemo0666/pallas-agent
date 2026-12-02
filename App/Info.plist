@@ -9,6 +9,7 @@
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).notice.watch</string>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).pairing</string>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).tasks.due</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).tasks.idle</string>
 	</array>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
@@ -23,7 +24,7 @@
 			<string>Default</string>
 			<key>LSItemContentTypes</key>
 			<array>
-				<string>io.github.maao514.dshlocal.conversation</string>
+				<string>$(PRODUCT_BUNDLE_IDENTIFIER).conversation</string>
 			</array>
 		</dict>
 		<dict>
@@ -47,6 +48,7 @@
 		<dict>
 			<key>CFBundleURLSchemes</key>
 			<array>
+				<string>dshlocal</string>
 				<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 			</array>
 		</dict>
@@ -75,8 +77,6 @@
 	<array>
 		<string>_pallas-host._tcp</string>
 		<string>_ictrl._tcp</string>
-		<string>_remotepairing-pairable-host._tcp</string>
-		<string>_remotepairing._tcp</string>
 		<string>_remoted._tcp</string>
 		<string>_hap._tcp</string>
 		<string>_matter._tcp</string>
@@ -119,7 +119,7 @@
 	<key>NSMicrophoneUsageDescription</key>
 	<string>语音输入时将你的话转成文字，接管 AI 电话时让对方听见你。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>将你选择的对话图片保存到照片。</string>
+	<string>把对话里的图片，以及你让 Pallas 保存的图片和视频存到照片。</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
 	<string>你让 Pallas 记待办时，把它加到提醒事项，也能帮你查看和勾掉。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
@@ -166,7 +166,7 @@
 				<string>public.json</string>
 			</array>
 			<key>UTTypeIdentifier</key>
-			<string>io.github.maao514.dshlocal.conversation</string>
+			<string>$(PRODUCT_BUNDLE_IDENTIFIER).conversation</string>
 			<key>UTTypeTagSpecification</key>
 			<dict>
 				<key>public.filename-extension</key>

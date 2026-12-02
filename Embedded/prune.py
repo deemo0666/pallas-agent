@@ -8,7 +8,10 @@ import subprocess
 import sys
 
 # Type declarations, source maps, Windows debug symbols and addon sources: nothing Node resolves at run time.
-SUFFIXES = {".ts", ".mts", ".cts", ".tsx", ".map", ".pdb", ".cc", ".cpp", ".c", ".h", ".hh", ".gyp", ".gypi", ".S"}
+# Desktop static and import libraries (.a, .lib) and Windows binaries are never loaded on the phone, and
+# App Store Connect rejects an upload that carries any of them ("Invalid bundle structure").
+SUFFIXES = {".ts", ".mts", ".cts", ".tsx", ".map", ".pdb", ".cc", ".cpp", ".c", ".h", ".hh", ".gyp", ".gypi", ".S",
+            ".a", ".lib", ".dll", ".exe"}
 DOCS = ("README", "CHANGELOG", "HISTORY")
 FOLDERS = {"test", "tests", "__tests__", "example", "examples", "docs", "benchmark", "benchmarks"}
 # NodeMobile runs with --jitless, which has no WebAssembly, so the Office converter can never start;
@@ -16,10 +19,40 @@ FOLDERS = {"test", "tests", "__tests__", "example", "examples", "docs", "benchma
 UNUSABLE = [
     "@deepseek-ai/libreoffice-kit-wasm/assets/soffice.wasm",
     "@deepseek-ai/libreoffice-kit-wasm/assets/soffice.data",
+    # 0.2.3 (with dsh 0.2.2-rc.5) renamed them; 151 MB the phone can never run.
+    "@deepseek-ai/libreoffice-kit-wasm/assets/dsoffice.wasm",
+    "@deepseek-ai/libreoffice-kit-wasm/assets/dsoffice.data",
     "@deepseek-ai/libreoffice-kit-wasm/sources",
     "@deepseek-ai/dsh-experimental-inspector/lib/devtools",
+    # Browser Web GUI assets: Pallas Agent is a native SwiftUI client and disables dsh-client-modules
+    # (ios-trim.yml). Keep package.json for dsh-app-boot resolution, drop the built browser dist.
+    "@deepseek-ai/dsh-web-frontend/dist",
     "node-pty/prebuilds",
+    # libreoffice-kit 0.2.3: the desktop frame-forwarding SDK as static libraries for building an addon.
+    "@deepseek-ai/libreoffice-kit/frame-forwarding/prebuilds",
 ]
+
+
+def prune_browser_client_bundles(modules):
+    """Drop browser-only ./client bundles from @deepseek-ai packages (never served on iOS)."""
+    scope = modules / "@deepseek-ai"
+    if not scope.is_dir():
+        return
+    for pkg in scope.iterdir():
+        lib = pkg / "lib"
+        if not lib.is_dir():
+            continue
+        index_text = (lib / "index.js").read_text(errors="ignore") if (lib / "index.js").is_file() else ""
+        for item in lib.iterdir():
+            if not item.is_file() or item.is_symlink():
+                continue
+            name = item.name
+            is_client = (
+                name.startswith("client-")
+                or (name.startswith("client.") and name.endswith((".js", ".css", ".mjs", ".cjs")))
+            )
+            if is_client and name not in index_text:
+                item.unlink()
 
 
 def packages(modules):
@@ -39,6 +72,7 @@ def prune_engine(engine):
             target.mkdir()  # static file servers still get a folder to point at
         else:
             target.unlink(missing_ok=True)
+    prune_browser_client_bundles(modules)
     for package in packages(modules):
         # First-party packages keep their folders: skills and templates live under such names.
         if package.parent.name != "@deepseek-ai":

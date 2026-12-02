@@ -125,6 +125,8 @@ struct RecentTaskView: View {
         } else {
             askLink
         }
+        #elseif APP_STORE
+        askLink
         #else
         if task?.status.live == true {
             stopButton(StopPhoneActivityIntent())

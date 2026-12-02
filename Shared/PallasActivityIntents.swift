@@ -3,14 +3,13 @@ import Foundation
 
 // The Live Activity's and the controls' buttons, compiled into the app and into PallasWidgets. iOS runs a
 // `LiveActivityIntent` in the app's process without bringing it to the front, so the phone-control turn
-// (which stops on `willEnterForeground`) goes on. They take no parameters: a parameter on the Live
-// Activity's button did not reach the app (chronod "decode: missing data", wode16, iOS 27); the app
-// knows which question its Live Activity shows.
+// (which stops on `willEnterForeground`) goes on. Each answer carries the identifier from the displayed ActivityKit state.
 
 /// Set by the app at launch; nil inside PallasWidgets.
 @MainActor
 enum PallasIntentHandlers {
-    static var answer: ((Bool) -> Void)?
+    /// `owner`: the answer came from a button that asked for Face ID or the passcode first.
+    static var answer: ((_ token: String, _ allowed: Bool, _ owner: Bool) -> Void)?
     static var stopPhone: (() -> Void)?
     static var recordScreen: (() async -> Void)?
 }
@@ -40,11 +39,32 @@ struct RecordScreenIntent: AppIntent {
 /// 允许 on the Live Activity.
 struct AllowStepIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "允许这一步"
+    static let isDiscoverable = false
+    @Parameter(title: "请求") var token: String?
     init() {}
+    init(token: String) { self.token = token }
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        PallasIntentHandlers.answer?(true)
+        PallasIntentHandlers.answer?(token ?? "", true, false)
+        return .result()
+    }
+}
+
+/// 允许 on the Live Activity for a step that pays, sends, deletes or orders in the 付款和发送要刷脸 mode.
+/// iOS asks for Face ID or the passcode before it runs, also while the iPhone is unlocked and another
+/// app is in front.
+struct AllowOwnerStepIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "允许这一步"
+    static var authenticationPolicy: IntentAuthenticationPolicy { .requiresLocalDeviceAuthentication }
+    static let isDiscoverable = false
+    @Parameter(title: "请求") var token: String?
+    init() {}
+    init(token: String) { self.token = token }
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        PallasIntentHandlers.answer?(token ?? "", true, true)
         return .result()
     }
 }
@@ -52,15 +72,19 @@ struct AllowStepIntent: LiveActivityIntent {
 /// 不允许 on the Live Activity.
 struct DenyStepIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "不允许这一步"
+    static let isDiscoverable = false
+    @Parameter(title: "请求") var token: String?
     init() {}
+    init(token: String) { self.token = token }
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        PallasIntentHandlers.answer?(false)
+        PallasIntentHandlers.answer?(token ?? "", false, false)
         return .result()
     }
 }
 
+#if !APP_STORE
 /// 停下手机操控, from Control Center, the Action button, the Lock Screen or the medium widget.
 struct StopPhoneActivityIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "停下手机操控"
@@ -75,3 +99,4 @@ struct StopPhoneActivityIntent: LiveActivityIntent {
         return .result()
     }
 }
+#endif

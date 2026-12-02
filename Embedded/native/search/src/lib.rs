@@ -155,9 +155,9 @@ pub fn run(argv: &[String], cwd: &Path, root: Option<&Path>, cancelled: &dyn Fn(
         return out;
     }
     let mut walk = WalkBuilder::new(&root);
-    walk.overrides(overrides).hidden(!command.hidden).threads(1);
+    walk.overrides(overrides).hidden(!command.hidden).parents(false).git_global(false).threads(1);
     if command.no_ignore {
-        walk.ignore(false).git_ignore(false).git_global(false).git_exclude(false).parents(false);
+        walk.ignore(false).git_ignore(false).git_exclude(false);
     }
     let mut errored = false;
     let mut files = vec![];
@@ -224,6 +224,8 @@ pub fn run(argv: &[String], cwd: &Path, root: Option<&Path>, cancelled: &dyn Fn(
             let mut printer = JSONBuilder::new().build(vec![]);
             let mut total = Stats::new();
             let mut skipped = 0usize;
+            let mut walk_searcher = SearcherBuilder::new().line_number(true).binary_detection(BinaryDetection::quit(b'\x00')).build();
+            let mut explicit_searcher = SearcherBuilder::new().line_number(true).binary_detection(BinaryDetection::none()).build();
             for (explicit, path) in &files {
                 if cancelled() {
                     out.stderr.push_str("rg: cancelled\n");
@@ -239,8 +241,7 @@ pub fn run(argv: &[String], cwd: &Path, root: Option<&Path>, cancelled: &dyn Fn(
                 }
                 // Ripgrep maps a file named on its command line into memory, where a NUL byte neither
                 // ends the search nor is rewritten; a file met while walking is given up at the first NUL.
-                let binary = if *explicit { BinaryDetection::none() } else { BinaryDetection::quit(b'\x00') };
-                let mut searcher = SearcherBuilder::new().line_number(true).binary_detection(binary).build();
+                let searcher = if *explicit { &mut explicit_searcher } else { &mut walk_searcher };
                 let display = shown(path, &root, named);
                 let mut sink = printer.sink_with_path(&matcher, &display);
                 match searcher.search_path(&matcher, path, &mut sink) {

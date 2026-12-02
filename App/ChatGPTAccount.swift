@@ -79,6 +79,7 @@ final class ChatGPTAccount: NSObject, ObservableObject {
     private var refreshing: Task<Credential, Error>?
     private var timer: Task<Void, Never>?
     private var modelRequest = 0
+    private var signOutGeneration = 0
 
     override init() {
         super.init()
@@ -381,6 +382,7 @@ final class ChatGPTAccount: NSObject, ObservableObject {
     }
 
     private func runRefresh() async throws -> Credential {
+        let generation = signOutGeneration
         guard let current = Self.load(Credential.self, Self.credentialKey),
               let registration = Self.load(Registration.self, Self.registrationKey) else {
             throw HostError(String(localized: "请先用 ChatGPT 登录。"))
@@ -392,14 +394,16 @@ final class ChatGPTAccount: NSObject, ObservableObject {
             ])
             var next = try Self.credential(from: token, idToken: (token["id_token"] as? String) ?? current.idToken)
             if next.scopes.isEmpty { next.scopes = current.scopes }
-            // Another refresh or a sign-out may have replaced the record meanwhile.
-            guard Self.load(Credential.self, Self.credentialKey)?.refresh == current.refresh else {
-                return Self.load(Credential.self, Self.credentialKey) ?? next
+            // Another refresh or a sign-out may have replaced or cleared the record meanwhile.
+            guard !Task.isCancelled, signOutGeneration == generation, signedIn,
+                  Self.load(Credential.self, Self.credentialKey)?.refresh == current.refresh else {
+                throw CancellationError()
             }
             try Self.store(next, Self.credentialKey)
             revision += 1
             return next
         } catch let failure as TokenFailure where failure.terminal {
+            guard signOutGeneration == generation else { throw CancellationError() }
             try? Self.store(Optional<Credential>.none, Self.credentialKey)
             signedIn = false
             clearModels()
@@ -534,11 +538,17 @@ final class ChatGPTAccount: NSObject, ObservableObject {
 
     // MARK: Sign-out
 
-    /// Revokes the renewable session, then clears the tokens. The client and host ID stay for the next sign-in.
+    /// Clears local tokens immediately, then best-effort revokes the renewable session on the server.
     func signOut() async {
+        signOutGeneration += 1
         timer?.cancel(); timer = nil
+        refreshing?.cancel(); refreshing = nil
         let credential = Self.load(Credential.self, Self.credentialKey)
         let registration = Self.load(Registration.self, Self.registrationKey)
+        try? Self.store(Optional<Credential>.none, Self.credentialKey)
+        signedIn = false; pendingActivation = false
+        clearModels()
+        revision += 1
         var revoked = credential == nil
         if let credential, let registration {
             for delay in [0.0, 1.0, 3.0] {
@@ -556,11 +566,7 @@ final class ChatGPTAccount: NSObject, ObservableObject {
                 if code < 500 { break }
             }
         }
-        try? Self.store(Optional<Credential>.none, Self.credentialKey)
-        signedIn = false; pendingActivation = false
-        clearModels()
         status = revoked ? "" : String(localized: "本机已退出，ChatGPT 那边的注销没有确认。可以在 ChatGPT 设置里断开 Pallas Agent。")
-        revision += 1
     }
 }
 
@@ -602,13 +608,16 @@ enum ChatGPTChannel {
     }
 
     /// Makes the engine match the account: signed in, its token and route; signed out, neither.
-    static func sync(to host: Harness, refreshModels: Bool = false) async throws {
+    @discardableResult
+    static func sync(to host: Harness, refreshModels: Bool = false, described cachedDescribed: Object? = nil) async throws -> Bool {
         let account = ChatGPTAccount.shared
         if account.signedIn && (refreshModels || account.models.isEmpty) { try await account.loadModels() }
-        let described = try await host.rpc("settings/describe", args: [:])
+        let described: Object
+        if let cachedDescribed { described = cachedDescribed }
+        else { described = try await host.rpc("settings/describe", args: [:]) }
         guard described["writable"] as? Bool == true,
               let section = (described["namespaces"] as? [Object])?.first(where: { $0["ns"] as? String == namespace }),
-              let revision = section["revision"] as? Int else { return }
+              let revision = section["revision"] as? Int else { return false }
         let current = ((section["value"] as? Object)?["providers"] as? Object)?[route] as? Object
         let id = ObjectIdentifier(host)
         if account.signedIn && !account.models.isEmpty {
@@ -618,15 +627,17 @@ enum ChatGPTChannel {
                 pushed[id] = token
             }
             let desired = profile(account.models)
-            if let current, desired.allSatisfy({ field, value in (current[field] as? NSObject)?.isEqual(value) == true }) { return }
+            if let current, desired.allSatisfy({ field, value in (current[field] as? NSObject)?.isEqual(value) == true }) { return false }
             _ = try await host.rpcValue("settings/mutate", args: ["ns": namespace, "expectedRevision": revision,
                                                                   "ops": [["op": "set", "path": ["providers", route], "value": desired]]])
+            return true
         } else {
             pushed[id] = nil
-            guard owns(route: route, profile: current) else { return }
+            guard owns(route: route, profile: current) else { return false }
             _ = try await host.rpcValue("settings/mutate", args: ["ns": namespace, "expectedRevision": revision,
                                                                   "ops": [["op": "unset", "path": ["providers", route]]]])
             _ = try? await host.rpcValue("credentials/unset", args: ["ref": keyRef])
+            return true
         }
     }
 

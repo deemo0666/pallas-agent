@@ -14,6 +14,10 @@ extension View {
 
     func chatCapsule() -> some View { glass(Capsule()) }
 
+    func composerControlFrame() -> some View {
+        frame(width: 44, height: 44).contentShape(Rectangle())
+    }
+
     /// `.borderedProminent` in the ink primary colour, with a label that reads on it: pages set
     /// `ChatColors.ink` as their foreground, which would otherwise draw the label in the fill's own brightness.
     func prominentButton() -> some View { modifier(ProminentButton()) }
@@ -108,7 +112,7 @@ struct ChatHeading<Trailing: View>: View {
                             .breathing(busy)
                         Text(subtitle).font(.caption2).foregroundStyle(ChatColors.muted).lineLimit(1).contentTransition(.opacity)
                     }
-                }.padding(.horizontal, 16).frame(height: 44)
+                }.padding(.horizontal, 16).padding(.vertical, 3).frame(minHeight: 44)
                 .animation(Motion.std(Motion.standard), value: title)
                 .animation(Motion.std(Motion.standard), value: subtitle)
                 .chatCapsule()
@@ -155,43 +159,68 @@ struct ContextRing: View {
 struct ComposerIcon: View {
     let symbol: String
     var active = false
+    /// A tool beside the field: the secondary colour.
+    var muted = false
+    /// The filled circle's colour when [active] (send is the accent blue, as Muse's; stop is ink).
+    var fill: Color = ChatColors.primary
     var body: some View {
-        Image(systemName: symbol).font(.system(size: 18, weight: .medium)).frame(width: 36, height: 36)
-            .foregroundStyle(active ? ChatColors.onPrimary : ChatColors.ink)
-            .background(active ? ChatColors.primary : Color.clear, in: Circle())
+        Image(systemName: symbol).font(.system(size: active ? 16 : 18, weight: active ? .semibold : .medium)).frame(width: active ? 34 : 36, height: active ? 34 : 36)
+            .foregroundStyle(active ? (fill == ChatColors.primary ? ChatColors.onPrimary : .white) : muted ? ChatColors.muted : ChatColors.ink)
+            .background(active ? fill : Color.clear, in: Circle())
+            .composerControlFrame()
     }
 }
 
-struct FilterChips: View {
-    @Binding var selection: RemoteSessionFilter
-    var options = RemoteSessionFilter.allCases
-    var unreadCount = 0
-    var body: some View {
-        HStack(spacing: 7) {
-            ForEach(options, id: \.self) { value in
-                Button { selection = value } label: {
-                    HStack(spacing: 3) {
-                        Text(value.rawValue.localized)
-                        if value == .unread && unreadCount > 0 { Text("\(unreadCount)") }
-                    }.font(.caption.weight(.semibold))
-                        .padding(.horizontal, 13).padding(.vertical, 7)
-                        .foregroundStyle(value == selection ? ChatColors.onPrimary : ChatColors.muted)
-                        .background(value == selection ? ChatColors.primary : ChatColors.segmentWell, in: Capsule())
-                }.buttonStyle(.plain).accessibilityLabel(value.rawValue.localized)
-                    .accessibilityAddTraits(selection == value ? .isSelected : [])
-            }
-            Spacer(minLength: 0)
+/// The composer's three parts, the leading button, the field and the trailing buttons, in a line while the words fit
+/// on one, or as a card: the field across the top, the buttons on a row under it, left and right. The same children
+/// in both, so the field keeps its place in the view tree (and the keyboard) when the composer changes shape.
+struct ComposerLayout: Layout {
+    var tall: Bool
+    var spacing: CGFloat = 2
+    /// The field's inset from the card's edge, and the gap between it and the button row, when tall.
+    var inset: CGFloat = 12
+    var gap: CGFloat = 2
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard subviews.count == 3 else { return .zero }
+        let width = proposal.width ?? 320
+        let lead = subviews[0].sizeThatFits(.unspecified), trail = subviews[2].sizeThatFits(.unspecified)
+        if tall {
+            let field = subviews[1].sizeThatFits(ProposedViewSize(width: width - inset * 2, height: nil))
+            return CGSize(width: width, height: 6 + field.height + gap + max(lead.height, trail.height))
         }
+        let fieldWidth = max(40, width - lead.width - trail.width - spacing * 2)
+        let field = subviews[1].sizeThatFits(ProposedViewSize(width: fieldWidth, height: nil))
+        return CGSize(width: width, height: max(lead.height, trail.height, field.height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 3 else { return }
+        let lead = subviews[0].sizeThatFits(.unspecified), trail = subviews[2].sizeThatFits(.unspecified)
+        if tall {
+            let fieldWidth = bounds.width - inset * 2
+            let field = subviews[1].sizeThatFits(ProposedViewSize(width: fieldWidth, height: nil))
+            subviews[1].place(at: CGPoint(x: bounds.minX + inset, y: bounds.minY + 6), anchor: .topLeading,
+                              proposal: ProposedViewSize(width: fieldWidth, height: field.height))
+            let row = max(lead.height, trail.height)
+            subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.maxY - row / 2), anchor: .leading, proposal: .unspecified)
+            subviews[2].place(at: CGPoint(x: bounds.maxX, y: bounds.maxY - row / 2), anchor: .trailing, proposal: .unspecified)
+            return
+        }
+        let fieldWidth = max(40, bounds.width - lead.width - trail.width - spacing * 2)
+        subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.midY), anchor: .leading, proposal: .unspecified)
+        subviews[1].place(at: CGPoint(x: bounds.minX + lead.width + spacing, y: bounds.midY), anchor: .leading,
+                          proposal: ProposedViewSize(width: fieldWidth, height: nil))
+        subviews[2].place(at: CGPoint(x: bounds.maxX, y: bounds.midY), anchor: .trailing, proposal: .unspecified)
     }
 }
 
-/// When a screen is wide enough for two columns (iPad in landscape, an unfolded phone), and how wide
-/// the left one is: 320 on a big screen, half on a smaller one so the split falls on the fold.
-/// Portrait iPads and phones keep one column.
+/// When a screen is wide enough for two columns (iPad in landscape, large portrait iPad, or Mac window),
+/// and how wide the left one is: capped at 320 pt and 36% of width so the main pane keeps generous space.
 enum SplitLayout {
     static func column(for size: CGSize, regular: Bool) -> CGFloat? {
-        guard regular, size.width > size.height, size.width >= 700 else { return nil }
-        return size.width < 1000 ? (size.width / 2).rounded() : 320
+        guard regular, size.width >= 900 || (size.width > size.height && size.width >= 700) else { return nil }
+        return min(320, (size.width * 0.36).rounded())
     }
 }
 
@@ -205,64 +234,7 @@ extension EnvironmentValues {
     }
 }
 
-/// One 全部功能 entry: a line icon on a 52 pt card-coloured square, the name under it.
-struct FeatureTileLabel: View {
-    let title: String
-    let symbol: String
-    var enabled = true
-
-    var body: some View {
-        VStack(spacing: 6) {
-            LineGlyph(name: symbol, size: 24).foregroundStyle(ChatColors.ink)
-                .frame(width: 52, height: 52)
-                .background(ChatColors.chip, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            Text(title).font(.system(size: 12)).foregroundStyle(ChatColors.ink)
-                .multilineTextAlignment(.center).lineLimit(2).minimumScaleFactor(0.85)
-        }.frame(maxWidth: .infinity).opacity(enabled ? 1 : 0.4).contentShape(Rectangle())
-    }
-}
-
-/// The Pallas logo: a black-and-white cat head on a 22 × 14 pixel grid, drawn in body colour.
-struct CatMark: Shape {
-    private static let rows = [
-        ".####............####.",
-        "##..##..######..##..##",
-        "##..##############..##",
-        "######################",
-        "######################",
-        "####...########...####",
-        "######...####...######",
-        "#######..####..#######",
-        "######################",
-        "##...#####..#####...##",
-        ".###..####..####..###.",
-        ".##..####.##.####..##.",
-        "..##################..",
-        "....##############....",
-    ]
-
-    func path(in rect: CGRect) -> Path {
-        let scale = min(rect.width / 22, rect.height / 14)
-        let origin = CGPoint(x: rect.midX - 11 * scale, y: rect.midY - 7 * scale)
-        var path = Path()
-        for (y, row) in Self.rows.enumerated() {
-            // One rect per run of pixels, so no hairline seams show between neighbours.
-            var x = 0
-            let pixels = Array(row)
-            while x < pixels.count {
-                guard pixels[x] == "#" else { x += 1; continue }
-                var end = x
-                while end < pixels.count, pixels[end] == "#" { end += 1 }
-                path.addRect(CGRect(x: origin.x + CGFloat(x) * scale, y: origin.y + CGFloat(y) * scale,
-                                    width: CGFloat(end - x) * scale, height: scale * 1.02))
-                x = end
-            }
-        }
-        return path
-    }
-}
-
-/// The new conversation's empty state: a faint cat head, the greeting for the hour,
+/// The new conversation's empty state: Pallas's portrait, the greeting for the hour,
 /// one short line, then what fits the state: sign-in when there is no model, examples to tap and
 /// the folder chip when ready, 「重试」 when the connection failed, nothing when only reopening helps.
 struct ChatWelcome: View {
@@ -282,6 +254,8 @@ struct ChatWelcome: View {
     var signIn: (() -> Void)? = nil
     /// 用 ChatGPT 登录 (本机).
     var chatGPT: (() -> Void)? = nil
+    /// 用 Claude 登录 (本机).
+    var claude: (() -> Void)? = nil
     /// Puts an example in the composer; it is not sent.
     var suggest: ((String) -> Void)? = nil
     /// The host is this phone itself: it starts, it does not connect.
@@ -290,6 +264,14 @@ struct ChatWelcome: View {
     var relaunch = false
     /// The last attempt went wrong (an error is showing), as opposed to never having been made.
     var failed = false
+    /// 本机正在热/冷启且此前已有可用模型：首帧直接展示可点的示例与欢迎语，避免「正在启动…」挡住操作。
+    var warmWelcome = false
+    /// The main conversation with nothing in it yet: 「想让我办点什么？」 and the things to ask in two columns; the
+    /// portrait is already in the header above. Otherwise (a new side chat) the portrait alone.
+    var pallas = false
+    /// A new 无痕旁聊: Pallas in sunglasses and what it promises.
+    var incognito = false
+    var tapBackground: () -> Void = {}
 
     /// One example per thing it can do: apps on the phone, files, the computer, a timed task.
     /// `label` is the chip; `text` is what goes into the composer.
@@ -315,7 +297,7 @@ struct ChatWelcome: View {
     }
 
     private var subtitle: String {
-        if !offline {
+        if !offline || warmWelcome {
             if !needsAI { return String(localized: "今天想做点什么？") }
             return configureAI != nil || signIn != nil ? String(localized: "接入模型后就能开始") : String(localized: "还没有可用的模型")
         }
@@ -332,56 +314,84 @@ struct ChatWelcome: View {
     }
 
     var body: some View {
-        // Its spacers' minimums add up to about 345 pt. Above a tall keyboard (微信输入法 is
-        // 348 pt) less is left, and a VStack that cannot shrink overflows both ends: the header
-        // slides under the status bar and the composer's bottom row under the keyboard. Scroll then,
-        // from the bottom.
-        ViewThatFits(in: .vertical) {
-            content
-            ScrollView { content }.defaultScrollAnchor(.bottom)
-                .scrollBounceBehavior(.basedOnSize).scrollDismissesKeyboard(.interactively)
+        GeometryReader { viewport in
+            ScrollView {
+                content
+                    .frame(maxWidth: .infinity, minHeight: viewport.size.height)
+                    .background { Color.clear.contentShape(Rectangle()).onTapGesture(perform: tapBackground) }
+            }
+            .defaultScrollAnchor(.bottom)
+            .scrollBounceBehavior(.basedOnSize).scrollDismissesKeyboard(.interactively)
         }
     }
 
     private var content: some View {
         VStack(spacing: 0) {
             Spacer(minLength: 16)
-            CatMark().fill(ChatColors.tertiary).frame(width: 55, height: 35).padding(.bottom, 14)
-                .accessibilityHidden(true)
-            Text(Self.greeting()).font(.system(size: 32, weight: .semibold)).modifier(StaggeredRise(index: 0))
-            Text(subtitle).font(.body).foregroundStyle(ChatColors.secondary).padding(.top, 6)
-                .contentTransition(.opacity).modifier(StaggeredRise(index: 1))
-            if offline && connecting {
-                // Same height as the pill below, so nothing jumps when the connection settles.
-                ConnectingDots().frame(minHeight: 40).padding(.top, 12)
-                    .transition(.opacity).accessibilityHidden(true)
-            } else if offline {
-                // Reopening the app is the only way back: no button that would fail again.
-                if !relaunch {
-                    Button(action: reconnect ?? chooseHost) {
-                        Text(offlineAction).font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 18).frame(minHeight: 40)
-                            .foregroundStyle(ChatColors.onPrimary).background(ChatColors.primary, in: Capsule())
-                    }.buttonStyle(.pressable).padding(.top, 12).accessibilityIdentifier("emptyReconnect")
-                        .transition(.opacity.combined(with: .scale(scale: 0.96)))
-                }
-            } else if needsAI {
-                setup
-            }
-            if ready {
-                // Things to ask sit right above the composer, where the thumb already is.
-                Spacer(minLength: 24)
-                VStack(alignment: .leading, spacing: 6) {
-                    if showsFolder, let chooseWorkspace { folderRow(chooseWorkspace).padding(.horizontal, 16) }
-                    if suggest != nil { exampleList }
-                }.frame(maxWidth: 600, alignment: .leading).padding(.bottom, 10)
+            if ready && !pallas {
+                // A new side chat: Pallas, waiting for the topic.
+                PallasAvatar(size: 64, shades: incognito).modifier(StaggeredRise(index: 0))
+                if incognito { IncognitoNote().padding(.top, 12).modifier(StaggeredRise(index: 1)) }
+                if showsFolder, let chooseWorkspace { folderRow(chooseWorkspace).padding(.horizontal, 16).padding(.top, 16) }
             } else {
-                Spacer(minLength: 40)
-                Spacer(minLength: 0).frame(maxHeight: 60)
+                if !pallas {
+                    PallasAvatar(size: 64).padding(.bottom, 14)
+                }
+                Text(pallas ? String(localized: "想让我办点什么？") : Self.greeting())
+                    .font(pallas ? .title.weight(.bold) : .system(size: 32, weight: .semibold))
+                    .multilineTextAlignment(.center).padding(.horizontal, 16).modifier(StaggeredRise(index: 0))
+                if !(pallas && ready) {
+                    Text(subtitle).font(.body).multilineTextAlignment(.center).padding(.horizontal, 16).foregroundStyle(ChatColors.secondary).padding(.top, 6)
+                        .contentTransition(.opacity).modifier(StaggeredRise(index: 1))
+                }
+                if offline && connecting && !warmWelcome {
+                    // Same height as the pill below, so nothing jumps when the connection settles.
+                    ConnectingDots().frame(minHeight: 40).padding(.top, 12)
+                        .transition(.opacity).accessibilityHidden(true)
+                } else if offline && !warmWelcome {
+                    // Reopening the app is the only way back: no button that would fail again.
+                    if !relaunch {
+                        Button(action: reconnect ?? chooseHost) {
+                            Text(offlineAction).font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 18).frame(minHeight: 40)
+                                .foregroundStyle(ChatColors.onPrimary).background(ChatColors.primary, in: Capsule())
+                        }.buttonStyle(.pressable).padding(.top, 12).accessibilityIdentifier("emptyReconnect")
+                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    }
+                } else if needsAI {
+                    setup
+                } else if pallas, suggest != nil {
+                    suggestionGrid.padding(.top, 16)
+                }
             }
+            Spacer(minLength: 40)
+            Spacer(minLength: 0).frame(maxHeight: 60)
         }.frame(maxWidth: .infinity, maxHeight: .infinity).foregroundStyle(ChatColors.ink)
         .animation(Motion.reduced ? nil : Motion.std(Motion.standard), value: subtitle)
         .animation(Motion.reduced ? nil : Motion.std(Motion.standard), value: offline)
+    }
+
+    /// Things to ask, two to a row: the line icon, then the words.
+    private var suggestionGrid: some View {
+        let examples = Array(shownExamples.prefix(4))
+        return LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+            ForEach(examples.indices, id: \.self) { index in
+                let example = examples[index]
+                Button { suggest?(example.text) } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: example.symbol).font(.system(size: 17)).foregroundStyle(ChatColors.muted).frame(width: 22)
+                        Text(example.label).font(.subheadline).foregroundStyle(ChatColors.ink).multilineTextAlignment(.leading).lineLimit(2)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 8).frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+                    .background(ChatColors.chip, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                }.buttonStyle(.pressable).accessibilityLabel(example.text).accessibilityIdentifier("emptyExample-\(index)")
+            }
+        }
+        .frame(maxWidth: 600).padding(.horizontal, 16)
+        .modifier(StaggeredRise(index: 2))
+        .task { await ideas.refresh() }
     }
 
     /// No model yet: an OpenAI key first (the default service for new phones), a DeepSeek sign-in second.
@@ -415,8 +425,8 @@ struct ChatWelcome: View {
         }.padding(.top, 12)
     }
 
-    /// Online with a model: the examples and the folder show.
-    private var ready: Bool { !offline && !needsAI }
+    /// Online with a model (or warm-starting with a known model): the examples and the folder show.
+    private var ready: Bool { (!offline || warmWelcome) && !needsAI }
 
     /// On this phone the one folder is the app's own 「workspace」, which means nothing to its owner;
     /// any other folder (and every computer's) is worth naming.
@@ -434,37 +444,6 @@ struct ChatWelcome: View {
         }.buttonStyle(.pressable)
             .accessibilityLabel(String(localized: "文件夹：") + host).accessibilityHint("切换文件夹").accessibilityIdentifier("emptyWorkspace")
             .modifier(StaggeredRise(index: 2))
-    }
-
-    /// Things to ask for, one tap away from the composer: two rows of chips that scroll sideways
-    /// when they do not fit (larger type, longer languages).
-    private var exampleList: some View {
-        let examples = shownExamples
-        let half = (examples.count + 1) / 2
-        return VStack(alignment: .leading, spacing: 8) {
-            exampleRow(examples, Array(examples.indices.prefix(half)))
-            exampleRow(examples, Array(examples.indices.dropFirst(half)))
-        }
-        .modifier(StaggeredRise(index: 3))
-        .task { await ideas.refresh() }
-    }
-
-    private func exampleRow(_ examples: [StarterIdeas.Example], _ indices: [Int]) -> some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 8) {
-                ForEach(indices, id: \.self) { index in
-                    let example = examples[index]
-                    Button { suggest?(example.text) } label: {
-                        HStack(spacing: 7) {
-                            Image(systemName: example.symbol).font(.system(size: 14)).foregroundStyle(ChatColors.tertiary)
-                            Text(example.label).font(.subheadline).lineLimit(1)
-                        }.padding(.horizontal, 14).frame(height: 40)
-                            .background(ChatColors.chip, in: Capsule())
-                    }.buttonStyle(.pressable).accessibilityLabel(example.text).accessibilityIdentifier("emptyExample-\(index)")
-                }
-            }.padding(.horizontal, 16)
-        }
-        .scrollIndicators(.hidden).scrollBounceBehavior(.basedOnSize, axes: .horizontal)
     }
 }
 
@@ -496,6 +475,7 @@ struct ChatHeadingBar<Content: View>: View {
     var body: some View {
         let away = aside && vertical == .compact
         content
+            .transformEnvironment(\.manulVisible) { $0 = $0 && !away }
             .opacity(away ? 0 : 1)
             .offset(y: away ? -11 : 0)
             .frame(height: away ? 8 : nil, alignment: .top)

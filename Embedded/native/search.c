@@ -54,7 +54,16 @@ napi_value search_files(napi_env env, napi_callback_info info) {
         return NULL;
     }
     Search *search = calloc(1, sizeof(Search));
+    if (!search) {
+        napi_throw_error(env, NULL, "out of memory");
+        return NULL;
+    }
     search->request = malloc(length + 1);
+    if (!search->request) {
+        free(search);
+        napi_throw_error(env, NULL, "out of memory");
+        return NULL;
+    }
     napi_get_value_string_utf8(env, args[0], search->request, length + 1, NULL);
     search->cancel = cancel;
     // Keeps the byte the worker thread reads alive until it has finished.

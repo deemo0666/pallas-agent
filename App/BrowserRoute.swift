@@ -13,11 +13,22 @@ struct BrowserRoute: Identifiable {
     /// Cut at the first full-width punctuation mark, and for this phone's own pages, where paths
     /// are plain ASCII, at the first character that is not.
     static func trimmed(_ url: URL) -> URL {
-        let text = url.absoluteString.removingPercentEncoding ?? url.absoluteString
+        let raw = url.absoluteString
         let local = ["127.0.0.1", "localhost", "::1"].contains(url.host?.lowercased() ?? "")
-        guard let cut = text.firstIndex(where: { punctuation.contains($0) || (local && !$0.isASCII) }), cut > text.startIndex,
-              let shorter = URL(string: String(text[..<cut])) else { return url }
+        // Keep the original percent escapes, including reserved query delimiters in a valid prefix.
+        let marker = local ? "%[89A-Fa-f][0-9A-Fa-f]" : punctuation.map {
+            $0.utf8.map { String(format: "%%%02X", $0) }.joined()
+        }.joined(separator: "|")
+        guard let cut = raw.range(of: marker, options: [.regularExpression, .caseInsensitive])?.lowerBound,
+              let shorter = URL(string: String(raw[..<cut])) else { return url }
         return shorter
+    }
+
+    /// An explicitly encoded or delimited Markdown destination may contain punctuation itself.
+    static func destination(_ url: URL, in markdown: String) -> URL {
+        let raw = url.absoluteString
+        if markdown.contains(raw) || markdown.contains("](\(raw.removingPercentEncoding ?? raw))") { return url }
+        return trimmed(url)
     }
 
     private static let punctuation = Set("。，、；：！？）」』】》〉…“”‘’（「『【《〈　～")
@@ -29,7 +40,7 @@ struct BrowserRoute: Identifiable {
         var pages: [URL] = []
         for run in parsed.runs {
             guard let link = run.link, accepts(link), ["127.0.0.1", "localhost"].contains(link.host?.lowercased() ?? "") else { continue }
-            let page = trimmed(link)
+            let page = destination(link, in: markdown)
             if !pages.contains(page) { pages.append(page) }
         }
         return Array(pages.prefix(3))

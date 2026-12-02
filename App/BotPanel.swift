@@ -70,6 +70,7 @@ final class BotTeamStore: ObservableObject {
 struct BotPanel: View {
     let host: Harness
     let open: (String) -> Void
+    @State private var roomToDelete: String?
     @StateObject private var store: BotTeamStore
     @State private var newRoom = false
     @State private var details: String?
@@ -112,6 +113,9 @@ struct BotPanel: View {
             }
         }
         .groupedList().scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
+        .confirmationDialog("删除群聊？", isPresented: Binding(get: { roomToDelete != nil }, set: { if !$0 { roomToDelete = nil } }), titleVisibility: .visible, presenting: roomToDelete) { id in
+            Button("删除", role: .destructive) { Task { await store.change("delete-room", ["id": id]) } }
+        }
         .disabled(store.busy).task { await store.refresh() }.refreshable { await store.refresh() }
         .sheet(isPresented: $newRoom) {
             NewRoomSheet(store: store) { newRoom = false }.desktopSheet(width: 460, height: 380)
@@ -206,7 +210,7 @@ struct BotPanel: View {
             }.buttonStyle(.plain)
             .contextMenu {
                 Button("编辑") { editingRoom = id }
-                Button("删除", role: .destructive) { Task { await store.change("delete-room", ["id": id]) } }
+                Button("删除", role: .destructive) { roomToDelete = id }
             }
         }
     }
@@ -256,7 +260,7 @@ private struct BotDetailsPage: View {
                     TextField("文件夹", text: $folder, prompt: Text("团队文件夹")).noAutomaticCapitalization().autocorrectionDisabled()
                     Button("保存") { save(bot) }
                         .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || !changed(bot))
-                }.listRowBackground(ChatColors.chip)
+                }.disabled(store.readOnly != nil).listRowBackground(ChatColors.chip)
                 Section {
                     if let usage {
                         usageRow(String(localized: "近 24 小时"), usage["day"] as? Object)
@@ -283,21 +287,21 @@ private struct BotDetailsPage: View {
                         }
                     } else if let memoryError { Text("没能读取记忆").foregroundStyle(ChatColors.muted); Text(memoryError).font(.caption) }
                     else { ProgressView().frame(maxWidth: .infinity) }
-                    Button { adding = true } label: { Label("添加记忆", systemImage: "plus") }
+                    Button { adding = true } label: { Label("添加记忆", systemImage: "plus") }.disabled(store.readOnly != nil)
                 } header: { Text(((memory?["entries"] as? [Any])?.count).map { "记忆 · \($0)" } ?? "记忆") }
                 .listRowBackground(ChatColors.chip)
                 Section {
                     Button(store.isMain(id) ? "取消主 Bot" : "设为主 Bot") { Task { await store.change("set-main", ["id": id, "main": !store.isMain(id)]) } }
                     Button("复制 Bot") { Task { await store.change("duplicate-bot", ["id": id]) } }
                     Button("删除 Bot", role: .destructive) { deleting = true }
-                }.listRowBackground(ChatColors.chip)
+                }.disabled(store.readOnly != nil).listRowBackground(ChatColors.chip)
             } else {
                 Section { HostEmptyState(symbol: "person.crop.circle.badge.questionmark", title: String(localized: "这个 Bot 已不在")) }.listRowBackground(Color.clear)
             }
         }
         .scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
         .navigationTitle(store.bot(id)?["name"] as? String ?? "Bot").inlineNavigationTitle()
-        .disabled(store.busy || store.readOnly != nil)
+        .disabled(store.busy)
         .task {
             guard !loaded, let bot = store.bot(id) else { return }
             loaded = true
@@ -319,7 +323,7 @@ private struct BotDetailsPage: View {
             Button("取消", role: .cancel) { newMemory = "" }
         }
         .confirmationDialog("删除「\(store.bot(id)?["name"] as? String ?? "Bot")」？", isPresented: $deleting, titleVisibility: .visible) {
-            Button("删除 Bot", role: .destructive) { Task { await store.change("delete-bot", ["id": id]); dismiss() } }
+            Button("删除 Bot", role: .destructive) { Task { if await store.change("delete-bot", ["id": id]) != nil { dismiss() } } }
         } message: { Text("它的对话还在，记忆会移到归档里。") }
     }
 
@@ -374,7 +378,7 @@ private struct NewBotPage: View {
                 TextField("角色", text: $role, prompt: Text("一句话说它是做什么的"))
                 TextField("说明", text: $instructions, prompt: Text("它该怎么做事，有什么要注意的"), axis: .vertical).lineLimit(3...10)
             }.listRowBackground(ChatColors.chip)
-            if let issue = store.issue, creating == false, store.state == nil { Section { Text(issue).foregroundStyle(.red) } }
+            if let issue = store.issue, !creating { Section { Text(issue).foregroundStyle(.red) } }
         }
         .scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
         .navigationTitle("新建 Bot").inlineNavigationTitle()
@@ -468,7 +472,7 @@ private struct RoomSettingsPage: View {
         }
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
-                Button("保存") { Task { await store.change("update-room", ["id": id, "name": name, "workDir": folder]); dismiss() } }
+                Button("保存") { Task { if await store.change("update-room", ["id": id, "name": name, "workDir": folder]) != nil { dismiss() } } }
                     .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }

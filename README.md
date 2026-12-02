@@ -2,7 +2,7 @@
 
 <p align="center">
   <b>An AI assistant that works across iPhone, iPad, and Mac</b><br>
-  <a href="https://testflight.apple.com/join/73Pbt1su">Join the TestFlight beta</a> · <a href="#install-phone-control-with-the-dsh-plugin">Set up phone control</a> · <a href="README.zh-CN.md">简体中文</a>
+  <a href="https://testflight.apple.com/join/73Pbt1su">Join the TestFlight beta</a> · <a href="#turn-on-phone-control">Set up phone control</a> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 Start a chat on your iPhone or iPad. Ask Pallas to call a restaurant, add an event to Calendar, use another app, or process a spreadsheet with Python in its built-in Linux environment. You can name another paired iPhone or iPad, or a Mac running DSH Web, to take the task. Pallas brings replies and files back to the original chat.
@@ -17,7 +17,7 @@ Pallas Agent is a native Swift and SwiftUI app with a mobile-adapted [DeepSeek H
 
 ## Getting started
 
-Install the app from TestFlight, then sign in with ChatGPT or DeepSeek, or add an OpenAI-compatible endpoint. Start a chat under **This iPhone** and switch models from the composer. [AI phone calls](#ai-phone-calls) use a separately configured cloud number and API key. For phone control, [install the companion runner with the DSH plugin](#install-phone-control-with-the-dsh-plugin).
+Install the app from TestFlight, then sign in with ChatGPT or DeepSeek, or add an OpenAI-compatible endpoint. Start a chat under **This iPhone** and switch models from the composer. [AI phone calls](#ai-phone-calls) use a separately configured cloud number and API key. [Phone control](#turn-on-phone-control) sets up on the device on iOS 27, or through the Mac installer on iOS 18–26.
 
 ## What you can do
 
@@ -58,24 +58,14 @@ Pallas reads the screen, taps, swipes and types on the device, then checks the r
 
 By default, Pallas asks before key actions such as opening an app, sending, deleting or paying. Switch back to Pallas or lock the phone to stop control. After setup, phone control works unplugged. Cellular-only operation was verified on an iPhone 17 Pro running iOS 27.
 
-#### Install phone control with the DSH plugin
+#### Turn on phone control
 
-Use a Mac with macOS 13 or later and DSH Web set up, plus a USB cable. First install a Pallas Agent `0.5.1` build that includes **Allow Computer Control** on the iPhone. If you sideloaded the main app under the same Apple Account, use build `0.5.1 (18)` with the original installer's shared entitlements. [Version requirements and setup](https://github.com/deemo0666/pallas-iphone-dsh-plugin#install-into-dsh)
+Phone control is an optional feature of the TestFlight version and needs a separate control component. Two ways to install it:
 
-1. Download the plugin ZIP on your Mac. In Terminal, change to the folder containing it, then unpack, verify and install the plugin into the DSH Web profile. [Download the macOS plugin v0.3.3](https://github.com/deemo0666/pallas-iphone-dsh-plugin/releases/download/v0.3.3/dsh-local-pair-0.3.3-macos.zip)
+- **On the device** (iOS / iPadOS 27 or later): in Pallas Agent, open **Settings › Capabilities › Phone Control**, tap **Install Plugin**, then **Start Setup**. A card above the message box takes you through each step: allow local network access and the VPN, pair in Settings, sign in with a free Apple Account and trust the developer. If Developer Mode has never been on, a few steps come first, with one restart. Renewals then happen on their own. The plugin's source is [pallas-phone-control](https://github.com/deemo0666/pallas-phone-control).
+- **With the Mac installer** (iOS / iPadOS 18–26, or if you'd rather use a computer; beta): on a Mac with macOS 13 or later, [download the Pallas Phone Control Installer](https://pallas-agent.pages.dev/downloads/Pallas-Phone-Control-Installer.zip), unzip and open it, connect the device that has Pallas Agent from TestFlight with a cable, click **Install Phone Control**, turn on Developer Mode and sign in to your Apple Account when the window asks, then trust the developer under **Settings › General › VPN & Device Management** on the device. Free-account signatures expire after 7 days; connect the Mac again before then and reinstall. The installer has not yet been through a full acceptance run with a real free account.
 
-   ```sh
-   unzip dsh-local-pair-0.3.3-macos.zip -d pallas-dsh-0.3.3 &&
-     cd pallas-dsh-0.3.3 &&
-     shasum -a 256 -c SHA256SUMS &&
-     dsh plugin --profile web add ./dsh-local-pair-0.3.3-macos.tgz
-   ```
-
-2. Start or restart `dsh web` and open the link it prints in your Mac browser. Connect and unlock the iPhone over USB. Tap **Trust** on the iPhone if prompted.
-3. In the DSH Web sidebar, open **Pallas iPhone Control → Install and repair**. Select the iPhone and click **Install phone control**. Follow the installer prompts to sign in with your Apple Account, enter the verification code, and turn on and confirm Developer Mode on the iPhone.
-4. Once DSH shows **Phone control installed**, open Pallas Agent on your iPhone. Under **Settings → Capabilities → Phone Control**, turn it on and tap **Try Phone Control** to verify the installation with Calculator.
-
-When the signature expires, reconnect the iPhone to the Mac and click **Install phone control** again. **Repair control runtime** prepares the developer environment for a Runner that's already installed. [The plugin's USB installation guide](https://github.com/deemo0666/pallas-iphone-dsh-plugin#install-the-runner-on-the-iphone)
+Then tap **Try Phone Control** under **Settings › Capabilities › Phone Control** and check that the Calculator test passes. If you already use DSH Web on a computer, the Pallas iPhone Control plugin can also install the component over USB; see the [plugin's USB instructions](https://github.com/deemo0666/pallas-iphone-dsh-plugin/blob/main/README.md#install-the-runner-on-the-iphone).
 
 ### Run code and work with files on the phone
 

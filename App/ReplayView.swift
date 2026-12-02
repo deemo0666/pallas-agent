@@ -206,7 +206,7 @@ struct ReplayView: View {
             if !event.detail.isEmpty {
                 let live = !full && elapsed < span.answer
                 let fraction = min(1, max(0, (elapsed - span.start) / max(0.001, span.answer - span.start)))
-                let thinking = live ? String(event.detail.prefix(Int(Double(event.detail.count) * fraction))) + "▍" : event.detail
+                let thinking = live ? String(event.detail.prefix(Int(Double(event.detail.count) * fraction))) : event.detail
                 ChatStepsView(thinking: thinking, steps: [], live: live).id(turnComplete)
             }
             if !event.text.isEmpty, full || elapsed >= span.answer {
@@ -250,7 +250,7 @@ struct ReplayView: View {
     private func revealed(_ event: ReplayEvent, span: ReplayTiming.Span) -> String {
         guard !full, elapsed < span.end else { return event.text }
         let progress = min(1, max(0, (elapsed - span.answer) / max(0.001, span.end - span.answer)))
-        return String(event.text.prefix(Int(Double(event.text.count) * progress))) + "▍"
+        return String(event.text.prefix(Int(Double(event.text.count) * progress)))
     }
 
     private var visibleCount: Int {

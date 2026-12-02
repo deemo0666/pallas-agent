@@ -23,7 +23,22 @@ final class CommunityStore: ObservableObject {
             if Self.offline { throw HostError(String(localized: "连不上插件目录")) }
             let catalog = try await HostMarketCatalog.fetch()
             guard !Task.isCancelled else { return }
-            picks = .loaded(Array(catalog.plugins.filter { $0.featured && !$0.webOnly }.prefix(6)))
+            // Only plugins this app can install: an interface plugin's package.json says so. One that
+            // cannot be read stays (its page checks again).
+            let featured = Array(catalog.plugins.filter { $0.featured && !$0.webOnly }.prefix(40))
+            let allowed = await withTaskGroup(of: (Int, Bool).self) { group in
+                for (index, plugin) in featured.enumerated() {
+                    group.addTask {
+                        guard let manifest = try? await PluginPolicy.manifest(spec: plugin.spec, registry: plugin.registry) else { return (index, true) }
+                        return (index, PluginPolicy.refusal(manifest) == nil)
+                    }
+                }
+                var allowed = Set<Int>()
+                for await (index, ok) in group where ok { allowed.insert(index) }
+                return allowed
+            }
+            guard !Task.isCancelled else { return }
+            picks = .loaded(Array(featured.indices.filter(allowed.contains).map { featured[$0] }.prefix(6)))
         } catch {
             if !Task.isCancelled { picks = .failed(error.localizedDescription) }
         }

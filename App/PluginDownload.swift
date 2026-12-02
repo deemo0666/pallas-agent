@@ -13,7 +13,7 @@ enum PluginDownload {
     }
 
     /// Downloads `spec` (`name` or `name@version`) and stages it for the on-device plugin manager.
-    static func stage(spec: String, registry: String? = nil) async throws -> PluginArchiveImportSheet.StagedPackage {
+    static func stage(spec: String, registry: String? = nil, expectedIntegrity: String? = nil) async throws -> PluginPackage.Staged {
         guard let (name, version) = PluginPolicy.npmName(spec) else {
             throw Failure(code: "unsupported-source", message: PluginSharePlan.onlineRefusal)
         }
@@ -28,13 +28,13 @@ enum PluginDownload {
         if let refusal = PluginPolicy.refusal(manifest) { throw Failure(code: "ui-plugin", message: refusal) }
 
         let data = try await download(tarball)
-        guard matches(data, integrity: integrity) else {
+        guard matches(data, integrity: integrity), expectedIntegrity.map({ matches(data, integrity: $0) }) ?? true else {
             throw Failure(code: "integrity-mismatch", message: String(localized: "下载的「\(name)」和发布的内容对不上，已停止安装。请稍后重试。"))
         }
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".tgz")
         try data.write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
-        let staged = try await Task.detached(priority: .userInitiated) { try PluginArchiveImportSheet.stage(file) }.value
+        let staged = try await Task.detached(priority: .userInitiated) { try PluginPackage.stageArchive(file) }.value
         do {
             guard staged.name == name else {
                 throw Failure(code: "name-mismatch", message: String(localized: "下载到的是「\(staged.name)」，不是「\(name)」，已停止安装。"))
@@ -76,7 +76,7 @@ enum PluginDownload {
     private static func json(_ url: URL) async throws -> Object {
         var request = URLRequest(url: url, timeoutInterval: 20)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await BoundedHTTP.data(for: request, limit: 8 * 1024 * 1024, followHTTPSRedirects: true)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 404 { throw Failure(code: "not-found", message: String(localized: "找不到这个插件或版本，可能已下架。")) }
         guard status == 200, let object = try JSONSerialization.jsonObject(with: data) as? Object else {
@@ -86,11 +86,18 @@ enum PluginDownload {
     }
 
     private static func download(_ url: URL) async throws -> Data {
-        let (data, response) = try await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 60))
+        let data: Data, response: URLResponse
+        do {
+            (data, response) = try await BoundedHTTP.data(for: URLRequest(url: url, timeoutInterval: 60),
+                                                          limit: PluginArchive.maxArchive, followHTTPSRedirects: true)
+        } catch BoundedTransferError.tooLarge {
+            throw Failure(code: "too-large", message: String(localized: "插件包超过 64 MB。"))
+        } catch {
+            throw Failure(code: "download-failed", message: String(localized: "插件下载失败，请检查网络后重试。"))
+        }
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
             throw Failure(code: "download-failed", message: String(localized: "插件下载失败，请检查网络后重试。"))
         }
-        guard data.count <= PluginArchive.maxArchive else { throw Failure(code: "too-large", message: String(localized: "插件包超过 64 MB。")) }
         return data
     }
 }

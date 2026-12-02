@@ -16,13 +16,13 @@ struct PermissionOption: Identifiable, Equatable {
         self.init(value: value, name: object["name"] as? String ?? "", detail: object["description"] as? String)
     }
 
-    /// The official names of the built-in presets; others keep the host's name.
+    /// The official names of the built-in presets, after Claude Code's permission modes; others keep the host's name.
     var title: String {
         switch value {
-        case "read-only": String(localized: "只看不改")
-        case "workspace-write": String(localized: "改动先问我")
-        case "danger-full-access": String(localized: "全部放行")
-        case "auto": String(localized: "AI 帮我把关")
+        case "read-only": String(localized: "询问权限")
+        case "workspace-write": String(localized: "自动接受编辑")
+        case "danger-full-access": String(localized: "跳过权限")
+        case "auto": String(localized: "自动模式")
         case "custom": String(localized: "自定义")
         default: name.isEmpty ? value : name
         }
@@ -38,10 +38,22 @@ struct PermissionOption: Identifiable, Equatable {
     /// Presets that stop asking before commands run need a confirmation first.
     var risk: (title: String, body: String, action: String)? {
         switch value {
-        case "danger-full-access": (String(localized: "开启全部放行？"), String(localized: "执行命令、改动文件（包括授权文件夹里的文件）、让电脑执行任务之前，都不再问你。"), String(localized: "开启全部放行"))
-        case "auto": (String(localized: "开启 AI 帮我把关？"), String(localized: "每次操作由 AI 判断放不放行，可能误判。"), String(localized: "开启 AI 帮我把关"))
+        case "danger-full-access": Self.skipRisk
+        case "auto": (String(localized: "开启自动模式？"), String(localized: "每次操作由 AI 判断放不放行，可能误判。"), String(localized: "开启自动模式"))
         default: nil
         }
+    }
+
+    /// Turning on 跳过权限 says what still asks, after 跳过权限时仍要我确认 (PermissionSettings).
+    static var skipRisk: (title: String, body: String, action: String) {
+        var body = String(localized: "执行命令、改动文件（包括授权文件夹里的文件）、交给电脑或其他设备之前，都不再问你。")
+        switch (PermissionSettings.confirmMoney, PermissionSettings.confirmOutward) {
+        case (true, true): body += String(localized: "付款、下单、删除和发送仍会问你。")
+        case (true, false): body += String(localized: "付款、下单、删除仍会问你。")
+        case (false, true): body += String(localized: "发消息、发邮件和打电话仍会问你。")
+        case (false, false): break
+        }
+        return (String(localized: "开启跳过权限？"), body, String(localized: "开启跳过权限"))
     }
 }
 
@@ -101,7 +113,11 @@ struct HostPermissionView: View {
     @State private var confirming: Change?
     @State private var folderCount: Int?
     @AppStorage(AuthorizedFolders.bookmarksKey) private var folderBookmarks = Data()
-    @AppStorage(MacTask.autoAllowKey) private var macAutoAllow = false
+    @AppStorage(PermissionSettings.confirmMoneyKey) private var confirmMoney = true
+    @AppStorage(PermissionSettings.confirmOutwardKey) private var confirmOutward = false
+    @AppStorage(PermissionSettings.ownerKey) private var ownerForSerious = false
+    @AppStorage(PermissionSettings.peerCapKey) private var peerCap = "workspace-write"
+    @ObservedObject private var fullAuto = FullAuto.shared
     #if os(macOS)
     private var local: Bool { host?.usesEmbeddedEngine == true }
     #else
@@ -159,19 +175,30 @@ struct HostPermissionView: View {
                 ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear)
             }
             if local {
-                // The same kind of choice as the conversation presets above: ask first, or let it through.
+                // What 跳过权限 still asks about, for the engine's tools and the app's own steps alike (PermissionCenter).
                 Section {
-                    choice(String(localized: "每次先问我"), selected: !macAutoAllow, id: "macTaskAsk") { macAutoAllow = false }
-                    choice(String(localized: "全部放行"), selected: macAutoAllow, id: "macTaskAutoAllow") { macAutoAllow = true }
-                } header: { Text("电脑任务") }.listRowBackground(ChatColors.chip)
+                    Toggle("付款、下单、删除", isOn: $confirmMoney).accessibilityIdentifier("permissionConfirmMoney")
+                    Toggle("发消息、发邮件、打电话", isOn: $confirmOutward).accessibilityIdentifier("permissionConfirmOutward")
+                } header: { Text("跳过权限时仍要我确认") }.listRowBackground(ChatColors.chip)
             }
             #if os(iOS)
             if local {
                 Section {
+                    Toggle(PhoneConfirmation.faceIDTitle, isOn: $ownerForSerious).accessibilityIdentifier("permissionOwnerForSerious")
+                }.listRowBackground(ChatColors.chip)
+                Section {
+                    // This conversation runs to the end without stopping for you (FullAuto). Turning it on is the
+                    // approval for everything, so nothing asks again, this switch included.
+                    if let session {
+                        Toggle("这个对话全自动", isOn: Binding(get: { fullAuto.isOn(session) }, set: { on in
+                            fullAuto.set(on, session: session)
+                        })).accessibilityIdentifier("permissionFullAuto")
+                    }
                     NavigationLink { SavedAccountsPage() } label: {
                         LabeledContent("账号密码", value: SavedAccounts.shared.accounts.isEmpty ? "" : String(localized: "\(SavedAccounts.shared.accounts.count) 个"))
                     }.accessibilityIdentifier("permissionAccounts")
                 } header: { Text("全自动") }.listRowBackground(ChatColors.chip)
+
             }
             #endif
             if local {

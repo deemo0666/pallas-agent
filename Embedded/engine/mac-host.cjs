@@ -3,6 +3,8 @@
 // send, the reply and workspace paths of fetched files cross these pipes.
 const { randomUUID } = require('node:crypto');
 const P = require('./prompts/mac-task.cjs');
+/** The task ledger, when this build has one: a mac_task is open work until its reply comes. */
+const ledger = () => globalThis[Symbol.for('dsh.ios.taskLedger')];
 
 // Images the person attached to this conversation, one list per message, oldest first.
 function attachedImages(session) {
@@ -65,7 +67,7 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{type: 'text', text: value}] },
       async execute(args, exec) {
-        if (!hasHost) throw new Error('mac_no_host');
+        if (!hasHost) throw new Error(P.notConnected);
         const id = randomUUID();
         exec.signal?.throwIfAborted();
         // Only the engine can supply a session's directory. The model supplies file paths within it.
@@ -78,17 +80,17 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
           const chosen = args.images === 'all' ? messages.flat() : (messages.at(-1) ?? []);
           for (const image of chosen) {
             const path = attachments?.imageHostPath?.(image);
-            if (!path) throw new Error('mac_task_image_unavailable');
+            if (!path) throw new Error(P.noImage);
             outgoing.push({ path, name: image.name || `${String(image.attachmentId).slice(7, 19)}.${String(image.mediaType).split('/')[1] || 'jpg'}` });
           }
         }
         for (const path of Array.isArray(args.files) ? args.files : []) {
           if (typeof path === 'string' && path.trim()) outgoing.push({ workspacePath: path.trim() });
         }
-        if (outgoing.length > 12) throw new Error('mac_task_too_many_files: send at most 12 files at once');
+        if (outgoing.length > 12) throw new Error(P.tooMany);
         return new Promise((resolve, reject) => {
-          const abort = () => cancel('mac_task_cancelled');
-          const timer = setTimeout(() => cancel('mac_task_timeout'), 30 * 60000);
+          const abort = () => cancel(P.cancelled);
+          const timer = setTimeout(() => cancel(P.timedOut), 30 * 60000);
           function cancel(code) {
             try { send({ macCancel: id }); } catch {}
             finish(new Error(code));
@@ -97,12 +99,16 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
             clearTimeout(timer);
             exec.signal?.removeEventListener('abort', abort);
             pending.delete(id);
+            ledger()?.finish('computer:' + id, !error ? 'done' : error.message === P.cancelled ? 'cancelled' : 'failed');
             if (error) reject(error); else resolve(value);
           }
           pending.set(id, finish);
           exec.signal?.addEventListener('abort', abort, {once: true});
+          ledger()?.start({ id: 'computer:' + id, kind: 'computer', title: String(args.task ?? ''), source: session?.id,
+            ...(typeof args.host === 'string' && args.host ? { device: args.host } : {}) });
           try {
             send({ macRequest: id, task: String(args.task ?? ''), approval: approvalPolicy(session),
+              permission: require('./permission.cjs').permissionOf(session),
               ...(session ? { sessionId: session.id, callId: exec.callId } : {}),
               ...(workspace ? { workspace } : {}),
               ...(typeof args.host === 'string' && args.host ? { host: args.host } : {}),
@@ -123,5 +129,5 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
 exports.install = function install(send) {
   const { register, receive } = exports.bridge(send);
   globalThis[Symbol.for('dsh.ios.macTool')] = register;
-  return line => { if (line.startsWith('{')) receive(JSON.parse(line)); };
+  return message => receive(message);
 };

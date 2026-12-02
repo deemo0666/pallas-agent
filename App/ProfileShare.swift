@@ -394,7 +394,19 @@ struct ProfileImportPlan {
     /// Fields of the share that look like credentials or local paths: never written.
     let ignored: [String]
 
-    static let sensitiveNamespaces: Set<String> = ["permission", "bash-sandbox", "pwsh-sandbox", "agent-loop", "subagent", "session-log-deepseek"]
+    static let sensitiveNamespaces: Set<String> = ["permission", "bash-sandbox", "pwsh-sandbox", "agent-loop", "subagent", "session-log-deepseek", routes]
+
+    /// The model routes. A shared code may add a route, but never says which of this phone's keys or
+    /// tokens a route uses, and never moves a route that is already here to another address: with
+    /// either, the next turn would send this phone's credential to whoever wrote the code.
+    static let routes = "llm-pi-ai"
+    static func routeChangeAllowed(_ diff: Diff, current: Object) -> Bool {
+        guard let leaf = diff.path.last else { return false }
+        if leaf == "apiKeyEnv" { return false }
+        guard leaf == "baseURL" else { return true }
+        guard diff.path.count >= 3, diff.path[0] == "providers" else { return false }
+        return (current["providers"] as? Object)?[diff.path[1]] == nil
+    }
 
     static func make(_ payload: ProfileSharePayload, on host: Harness) async throws -> ProfileImportPlan {
         let described = try await host.rpc("settings/describe", args: [:])
@@ -416,7 +428,12 @@ struct ProfileImportPlan {
                 continue
             }
             let current = section["value"] as? Object ?? [:]
-            let diffs = Self.diffs(values, current, user: section["user"] as? Object)
+            var diffs = Self.diffs(values, current, user: section["user"] as? Object)
+            if ns == Self.routes {
+                let kept = diffs.filter { Self.routeChangeAllowed($0, current: current) }
+                ignored += diffs.filter { !Self.routeChangeAllowed($0, current: current) }.map { ns + "." + $0.key }
+                diffs = kept
+            }
             if diffs.isEmpty { unchanged.append(ns); continue }
             let adds = diffs.allSatisfy { Self.value(at: $0.path, in: section["user"] as? Object) == nil }
             changes.append(Change(ns: ns, kind: writable ? (adds ? .add : .change) : .readOnly, diffs: diffs,

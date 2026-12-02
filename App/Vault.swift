@@ -19,32 +19,50 @@ enum Vault {
         lockedAccounts.contains(account) ? kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly : kSecAttrAccessibleWhenUnlockedThisDeviceOnly
     }
 
-    private static let migrated: Void = {
-        // Items saved before tasks could run on a locked phone. Fails quietly while locked; the next launch tries again.
+    private static let migrationLock = NSLock()
+    private static var migrationDone = false
+
+    private static func migrateIfNeeded() {
+        migrationLock.lock()
+        if migrationDone { migrationLock.unlock(); return }
+        migrationLock.unlock()
+
+        // Items saved before tasks could run on a locked phone. Retry later if currently locked.
+        var allAccessible = true
         for account in lockedAccounts {
             let item: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
-            SecItemUpdate(item as CFDictionary, [kSecAttrAccessible as String: accessible(account)] as CFDictionary)
+            let status = SecItemUpdate(item as CFDictionary, [kSecAttrAccessible as String: accessible(account)] as CFDictionary)
+            if status == errSecInteractionNotAllowed { allAccessible = false }
         }
         let old: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: formerService,
                                   kSecMatchLimit as String: kSecMatchLimitAll, kSecReturnAttributes as String: true, kSecReturnData as String: true]
         var found: CFTypeRef?
-        guard SecItemCopyMatching(old as CFDictionary, &found) == errSecSuccess, let items = found as? [[String: Any]] else { return }
-        var moved = true
-        for item in items {
-            guard let account = item[kSecAttrAccount as String] as? String, let data = item[kSecValueData as String] as? Data else { continue }
-            var add: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                                      kSecAttrAccount as String: account, kSecValueData as String: data,
-                                      kSecAttrAccessible as String: accessible(account)]
-            let status = SecItemAdd(add as CFDictionary, nil)
-            if status != errSecSuccess && status != errSecDuplicateItem { moved = false }
-            add.removeAll()
+        let copyStatus = SecItemCopyMatching(old as CFDictionary, &found)
+        if copyStatus == errSecInteractionNotAllowed { allAccessible = false }
+        if copyStatus == errSecSuccess, let items = found as? [[String: Any]] {
+            var moved = true
+            for item in items {
+                guard let account = item[kSecAttrAccount as String] as? String, let data = item[kSecValueData as String] as? Data else { continue }
+                var add: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+                                          kSecAttrAccount as String: account, kSecValueData as String: data,
+                                          kSecAttrAccessible as String: accessible(account)]
+                let status = SecItemAdd(add as CFDictionary, nil)
+                if status != errSecSuccess && status != errSecDuplicateItem { moved = false }
+                add.removeAll()
+            }
+            // Only drop the old items once every one of them is safely under the new name.
+            if moved { SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: formerService] as CFDictionary) }
+            else { allAccessible = false }
         }
-        // Only drop the old items once every one of them is safely under the new name.
-        if moved { SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: formerService] as CFDictionary) }
-    }()
+        if allAccessible {
+            migrationLock.lock()
+            migrationDone = true
+            migrationLock.unlock()
+        }
+    }
 
     private static func query(_ account: String) -> [String: Any] {
-        _ = migrated
+        migrateIfNeeded()
         return [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
     }
     #endif

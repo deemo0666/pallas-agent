@@ -188,25 +188,114 @@ final class DSBotInbox: ObservableObject {
         save()
     }
 
+    /// Chunked SSE reader avoiding byte-by-byte AsyncBytes overhead while keeping empty-line event framing intact.
+    private final class ChunkedSSE: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: AsyncThrowingStream<Data, Error>.Continuation?
+        private var responseContinuation: CheckedContinuation<URLResponse, Error>?
+        private var session: URLSession?
+        private var task: URLSessionDataTask?
+
+        func open(_ request: URLRequest, configuration: URLSessionConfiguration) async throws -> (URLResponse, AsyncThrowingStream<Data, Error>) {
+            var streamCont: AsyncThrowingStream<Data, Error>.Continuation!
+            let stream = AsyncThrowingStream<Data, Error> { cont in
+                streamCont = cont
+                cont.onTermination = { [weak self] _ in self?.close() }
+            }
+            let response: URLResponse = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { respCont in
+                    let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+                    let task = session.dataTask(with: request)
+                    self.lock.lock()
+                    self.continuation = streamCont
+                    self.responseContinuation = respCont
+                    self.session = session
+                    self.task = task
+                    self.lock.unlock()
+                    task.resume()
+                }
+            } onCancel: {
+                self.close()
+            }
+            return (response, stream)
+        }
+
+        func close() {
+            lock.lock()
+            let task = self.task
+            let session = self.session
+            let respCont = self.responseContinuation
+            let streamCont = self.continuation
+            self.task = nil; self.session = nil; self.responseContinuation = nil; self.continuation = nil
+            lock.unlock()
+            task?.cancel()
+            session?.invalidateAndCancel()
+            respCont?.resume(throwing: CancellationError())
+            streamCont?.finish()
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            lock.lock()
+            let respCont = self.responseContinuation
+            self.responseContinuation = nil
+            lock.unlock()
+            respCont?.resume(returning: response)
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            let cont = lock.withLock { continuation }
+            cont?.yield(data)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            lock.lock()
+            let respCont = self.responseContinuation
+            let streamCont = self.continuation
+            let sessionRef = self.session
+            self.responseContinuation = nil; self.continuation = nil; self.session = nil; self.task = nil
+            lock.unlock()
+            sessionRef?.finishTasksAndInvalidate()
+            if let error {
+                respCont?.resume(throwing: error)
+                streamCont?.finish(throwing: error)
+            } else {
+                respCont?.resume(throwing: URLError(.badServerResponse))
+                streamCont?.finish()
+            }
+        }
+    }
+
     /// One `GET api/bot/feed` until it ends.
     private func listen(_ host: Harness) async throws {
         guard let (session, base) = host.pluginRoute("api/bot/feed") else { throw HostError(String(localized: "这台设备收不到 AI 团队的消息。")) }
         var request = base
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 3600
-        let (bytes, response) = try await session.bytes(for: request)
+        let sse = ChunkedSSE()
+        let (response, chunks) = try await sse.open(request, configuration: session.configuration)
+        defer { sse.close() }
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw HostError(String(localized: "收不到 AI 团队的消息。请稍后重试。")) }
         // Lines are split here, not with `bytes.lines`: that sequence skips the empty lines that end each event.
         var parser = DSBotFeedParser()
-        var line: [UInt8] = []
-        for try await byte in bytes {
-            guard byte == 0x0A else { line.append(byte); continue }
-            if line.last == 0x0D { line.removeLast() }
-            let text = String(decoding: line, as: UTF8.self)
-            line.removeAll(keepingCapacity: true)
-            if let (event, value) = parser.take(text) {
-                guard !Task.isCancelled, self.host === host else { return }
-                try await handle(event, value)
+        var buffer = Data()
+        for try await chunk in chunks {
+            buffer.append(chunk)
+            var cursor = buffer.startIndex
+            while let nl = buffer[cursor...].firstIndex(of: 0x0A) {
+                var end = nl
+                if end > cursor, buffer[buffer.index(before: end)] == 0x0D { end = buffer.index(before: end) }
+                let text = String(decoding: buffer[cursor..<end], as: UTF8.self)
+                cursor = buffer.index(after: nl)
+                if let (event, value) = parser.take(text) {
+                    guard !Task.isCancelled, self.host === host else { return }
+                    try await handle(event, value)
+                }
+            }
+            if cursor > buffer.startIndex {
+                buffer.removeSubrange(buffer.startIndex..<cursor)
             }
         }
     }
@@ -354,11 +443,15 @@ final class DSBotNotifications: NSObject, ObservableObject, UNUserNotificationCe
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                             withCompletionHandler completionHandler: @escaping () -> Void) {
         let info = response.notification.request.content.userInfo
+        let phone = response.notification.request.content.categoryIdentifier == PhoneConfirmation.category
+        let engineApproval = info["kind"] as? String == "engine-approval" ? info["event"] as? String : nil
+        let token = PhoneConfirmation.token(in: info)
         let action = response.actionIdentifier
         let route = action == UNNotificationDefaultActionIdentifier ? DSBotRoute(userInfo: info) : nil
-        let reply = [TurnKeepAlive.doneKind, DueTasks.kind].contains(info["kind"] as? String ?? "") ? info["session"] as? String : nil
+        let reply = [TurnKeepAlive.doneKind, DueTasks.kind, "engine-approval"].contains(info["kind"] as? String ?? "") ? info["session"] as? String : nil
         DispatchQueue.main.async { [route] in
             MainActor.assumeIsolated {
+                if phone { PhoneConfirmation.shared.respond(token: token, action: action); return }
                 if let route { DSBotNotifications.shared.route = route }
                 else if let reply { DSBotNotifications.shared.replySession = reply }
             }

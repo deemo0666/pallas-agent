@@ -56,13 +56,32 @@ def prepare(temp, stage):
     search = src.parent / ".build/search"
     run("cargo", "build", "--locked", "--release", "--lib", "--target", "aarch64-apple-ios", cwd=src / "native/search",
         env={**os.environ, "CARGO_TARGET_DIR": str(search), "IPHONEOS_DEPLOYMENT_TARGET": "17.0"})
-    run("xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64-apple-ios17.0", "-isysroot", sdk,
-        "-dynamiclib", "-fobjc-arc", "-O2", "-I", temp / "include/node", "-F", frameworks, "-framework", "Foundation",
+    clang = ["xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64-apple-ios17.0", "-isysroot", sdk, "-F", frameworks]
+    objects = []
+    for source in sorted((src / "native").glob("*.[cm]")):
+        obj = temp / (source.name + ".o")
+        run(*clang, "-fobjc-arc", "-O2", "-g", "-I", temp / "include/node", "-c", source, "-o", obj)
+        objects.append(obj)
+    run(*clang, "-dynamiclib", "-framework", "Foundation",
         "-framework", "ImageIO", "-framework", "CoreGraphics", "-framework", "Security", "-framework", "NodeMobile", "-install_name", "@rpath/DshSystem.framework/DshSystem",
-        *sorted((src / "native").glob("*.[cm]")), search / "aarch64-apple-ios/release/libdsh_search.a", "-o", system / "DshSystem")
+        *objects, search / "aarch64-apple-ios/release/libdsh_search.a", "-o", system / "DshSystem")
     (system / "Info.plist").write_bytes(plistlib.dumps(dict(CFBundleIdentifier="io.dshlocal.DshSystem",
         CFBundleExecutable="DshSystem", CFBundleName="DshSystem", CFBundlePackageType="FMWK",
         CFBundleShortVersionString="1.0", CFBundleVersion="1", MinimumOSVersion="17.0")))
+    # Keep the original function names before prune() strips local symbols from shipped binaries.
+    symbols = stage / "dSYMs"
+    symbols.mkdir()
+    for framework in sorted(frameworks.glob("*.framework")):
+        binary = framework / framework.stem
+        if framework != system:
+            # Upstream object files are unavailable. Drop their build-machine debug map while
+            # retaining the local and exported function names for address-to-function lookup.
+            symbol_input = temp / framework.stem
+            run("xcrun", "strip", "-S", "-o", symbol_input, binary)
+        else:
+            symbol_input = binary
+        run("xcrun", "dsymutil", symbol_input, "-o", symbols / (framework.name + ".dSYM"))
+    run("xcrun", "strip", "-S", system / "DshSystem")
     shutil.copytree(src / "engine", engine)
     modules = dependencies(temp / "host", src)
     for path in modules.rglob("*"):
@@ -79,6 +98,11 @@ def prepare(temp, stage):
     # Companion of patches/zz-session-deletion.diff, which imports it by this name.
     shutil.copyfile(src / "session-deletion/core.mjs",
                     engine / "node_modules/@deepseek-ai/dsh-session-persistence-jsonl/lib/dsh-local-deletion.mjs")
+    bundler = temp / "host-bundler"
+    if (src / "bundle_host_deps.mjs").is_file() and (src / "guest/bundler/package-lock.json").is_file():
+        shutil.copytree(src / "guest/bundler", bundler, ignore=shutil.ignore_patterns("node_modules"))
+        run("npm", "ci", "--no-fund", "--no-audit", cwd=bundler)
+        run("node", src / "bundle_host_deps.mjs", engine, bundler)
     prune(stage)
     (stage / "ready").touch()
 

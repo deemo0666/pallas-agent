@@ -1,3 +1,4 @@
+import ActivityKit
 import LocalAuthentication
 import SwiftUI
 import UserNotifications
@@ -9,12 +10,10 @@ import UserNotifications
 final class PhoneConfirmation: ObservableObject {
     static let shared = PhoneConfirmation()
 
-    /// `faceID` asks like `ask`, and paying, sending, deleting or ordering also needs Face ID (or the passcode) to allow.
-    enum Mode: String { case ask, faceID, auto }
-    static let modeKey = "phoneConfirmMode"
-    static var mode: Mode { Mode(rawValue: UserDefaults.standard.string(forKey: modeKey) ?? "") ?? .ask }
-    /// Key steps wait for the person.
-    static var asks: Bool { mode != .auto }
+    /// Whether a step asks is PermissionCenter's call. `faceID`: 付款和发送要刷脸 is on, so allowing a
+    /// paying, sending, deleting or ordering step also needs Face ID (or the passcode).
+    enum Mode: String { case ask, faceID }
+    static var mode: Mode { PermissionSettings.ownerForSerious ? .faceID : .ask }
 
     /// The name of the `faceID` choice, after what this iPhone unlocks with.
     static var faceIDTitle: String {
@@ -26,8 +25,6 @@ final class PhoneConfirmation: ObservableObject {
         default: return String(localized: "付款和发送要输密码")
         }
     }
-    /// False until the person has picked a mode, which the first switch-on asks for.
-    static var chosen: Bool { UserDefaults.standard.string(forKey: modeKey) != nil }
 
     static let category = "phone-confirm"
     private static let allowAction = "allow"
@@ -47,21 +44,56 @@ final class PhoneConfirmation: ObservableObject {
         var all = false
     }
 
+    private struct Pending {
+        let owner: UUID
+        let requiresOwner: Bool
+        let reply: AsyncStream<(outcome: Outcome, all: Bool)>.Continuation
+        var hasBanners = false
+        /// The question's text and whether it offers 「这一轮都允许」, to ask again inside Pallas Agent.
+        var step = ""
+        var offerAll = false
+    }
+
     /// The question shown inside Pallas Agent.
     @Published private(set) var question: Question?
-    private var waiting: [UUID: (owner: UUID, resume: CheckedContinuation<Bool?, Never>)] = [:]
+    private var waiting: [UUID: Pending] = [:]
+    func isWaiting(_ owner: UUID) -> Bool { waiting.values.contains { $0.owner == owner } }
+    func hasQuestion(_ token: UUID) -> Bool { waiting[token] != nil }
+    private var pendingQuestions: [Question] = []
+    private var promptWindow: UIWindow?
+    private weak var previousWindow: UIWindow?
+    private var closingPrompt = false
+    private let bannerCleanup = DispatchQueue(label: "Pallas.confirmation.bannerCleanup", qos: .utility)
     /// Face ID or passcode checks still on screen, by question.
     private var checking: [UUID: LAContext] = [:]
-    /// Questions answered 「这一轮都允许」, until their `ask` reads the answer.
-    private var allowedAll: Set<UUID> = []
+
+    private var foregroundObserver: NSObjectProtocol?
+
+    /// A question asked while the person was in another app (by banner or the Live Activity) is asked
+    /// again inside Pallas Agent when they come back to it, so it does not sit unseen until it times out.
+    private func watchForeground() {
+        guard foregroundObserver == nil else { return }
+        foregroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                                                                    object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { PhoneConfirmation.shared.askAgainInside() }
+        }
+    }
+
+    private func askAgainInside() {
+        for (token, entry) in waiting where question?.id != token && checking[token] == nil
+            && !pendingQuestions.contains(where: { $0.id == token }) {
+            pendingQuestions.append(Question(id: token, step: entry.step, owner: entry.requiresOwner, all: entry.offerAll && !entry.requiresOwner))
+        }
+        showNextQuestion()
+    }
 
     static func registerCategory() {
         // On the Lock Screen, 允许 asks for Face ID or the passcode first.
         let allow = UNNotificationAction(identifier: allowAction, title: String(localized: "允许"), options: [.authenticationRequired])
         let deny = UNNotificationAction(identifier: "deny", title: String(localized: "不允许"), options: [.destructive])
-        UNUserNotificationCenter.current().setNotificationCategories([
-            UNNotificationCategory(identifier: category, actions: [allow, deny], intentIdentifiers: [], options: [.customDismissAction]),
-        ])
+        // One call sets every category the app has: the engine's approvals held for the person go with it.
+        var categories = [UNNotificationCategory(identifier: category, actions: [allow, deny], intentIdentifiers: [], options: [.customDismissAction])]
+        UNUserNotificationCenter.current().setNotificationCategories(Set(categories))
     }
 
     /// Whether banners can reach the person; asks iOS the first time.
@@ -82,81 +114,174 @@ final class PhoneConfirmation: ObservableObject {
 
     /// `offerAll`: the question inside Pallas Agent also offers 「这一轮都允许」, and `all` says it was picked.
     /// Banners and the Live Activity keep 允许 / 不允许, which allow this step only.
-    func ask(_ step: String, owner: UUID, serious: Bool = false, offerAll: Bool) async -> (outcome: Outcome, all: Bool) {
+    func ask(_ step: String, owner: UUID, serious: Bool = false, offerAll: Bool, persistentLowRisk: Bool = false) async -> (outcome: Outcome, all: Bool) {
+        guard !Task.isCancelled else { return (.denied, false) }
         cancel(owner)
         let token = UUID()
-        if UIApplication.shared.applicationState == .active {
-            question = Question(id: token, step: step, owner: serious && Self.mode == .faceID, all: offerAll && !(serious && Self.mode == .faceID))
-        } else if !(serious && Self.mode == .faceID), await TaskActivity.shared.ask(step, token: token) {
-            // 允许 / 不允许 are on the Live Activity (`AllowStepIntent`), which answers without bringing Pallas Agent forward.
-            // The reminder still goes out as a banner, whose long-press buttons answer even when the Live Activity's cannot.
-            await Self.remind(step, token: token)
-        } else {
-            let center = UNUserNotificationCenter.current()
-            let status = await center.notificationSettings().authorizationStatus
-            guard status == .authorized || status == .ephemeral else { return (.unavailable, false) }
-            let content = UNMutableNotificationContent()
-            content.title = String(localized: "要继续这一步吗？")
-            // Opening the banner brings Pallas Agent to the front, which ends the turn: the buttons are under a long press.
-            content.body = step + "\n" + String(localized: "长按这条通知来回答。")
-            content.categoryIdentifier = Self.category
-            content.sound = .default
-            content.userInfo = [Self.tokenKey: token.uuidString]
-            // Gets through a Focus: the step waits on this answer.
-            content.interruptionLevel = .timeSensitive
-            do { try await center.add(UNNotificationRequest(identifier: Self.identifier(token), content: content, trigger: nil)) }
-            catch { return (.unavailable, false) }
-            // Nothing can count down on a banner, so a second one says the wait is about to end.
-            await Self.remind(step, token: token)
-        }
-        let answer: Bool? = await withCheckedContinuation { continuation in
-            waiting[token] = (owner, continuation)
-            Task {
-                try? await Task.sleep(for: Self.limit)
-                self.answer(token, allowed: nil)
+        let requiresOwner = serious && Self.mode == .faceID
+        let (answers, reply) = AsyncStream<(outcome: Outcome, all: Bool)>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        waiting[token] = Pending(owner: owner, requiresOwner: requiresOwner, reply: reply, step: step, offerAll: offerAll)
+        watchForeground()
+        // A reply, cancellation or timeout can arrive while iOS is still scheduling the banner.
+        let presentation = Task {
+            guard !Task.isCancelled, waiting[token] != nil else { return }
+            if !(await present(step, token: token, requiresOwner: requiresOwner, offerAll: offerAll)) {
+                finish(token, with: .unavailable)
             }
         }
-        let all = allowedAll.remove(token) != nil
-        switch answer {
-        case true?: return (.allowed, all)
-        case false?: return (.denied, false)
-        case nil: return (.timedOut, false)
+        let timeout = Task {
+            do { try await Task.sleep(for: Self.limit) } catch { return }
+            // Do not abort an in-progress Face ID / passcode prompt right at the 2-minute mark.
+            guard checking[token] == nil else { return }
+            answer(token, allowed: nil)
+        }
+        defer {
+            presentation.cancel()
+            timeout.cancel()
+            if waiting[token] != nil { answer(token, allowed: false) }
+        }
+        return await withTaskCancellationHandler {
+            var iterator = answers.makeAsyncIterator()
+            return await iterator.next() ?? (.denied, false)
+        } onCancel: {
+            Task { @MainActor in self.answer(token, allowed: false) }
         }
     }
 
+    private func present(_ step: String, token: UUID, requiresOwner: Bool, offerAll: Bool) async -> Bool {
+        if UIApplication.shared.applicationState == .active {
+            pendingQuestions.append(Question(id: token, step: step, owner: requiresOwner, all: offerAll && !requiresOwner))
+            showNextQuestion()
+            return true
+        }
+        if await TaskActivity.shared.ask(step, token: token, owner: requiresOwner) {
+            if waiting[token] != nil { await remind(step, token: token, buttons: !requiresOwner) }
+            return true
+        }
+        guard !requiresOwner, waiting[token] != nil else { return false }
+        let center = UNUserNotificationCenter.current()
+        let status = await center.notificationSettings().authorizationStatus
+        guard waiting[token] != nil, status == .authorized || status == .ephemeral else { return false }
+        let content = UNMutableNotificationContent()
+        content.title = String(localized: "要继续这一步吗？")
+        content.body = step + "\n" + String(localized: "长按这条通知来回答。")
+        content.categoryIdentifier = Self.category
+        content.sound = .default
+        content.userInfo = [Self.tokenKey: token.uuidString]
+        content.interruptionLevel = .timeSensitive
+        do { try await post(UNNotificationRequest(identifier: Self.identifier(token), content: content, trigger: nil), for: token) }
+        catch { return false }
+        if waiting[token] != nil { await remind(step, token: token) }
+        return true
+    }
+
+    private func showNextQuestion() {
+        guard !closingPrompt, question == nil, checking.isEmpty, !pendingQuestions.isEmpty else { return }
+        let next = pendingQuestions.removeFirst()
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first(where: { $0.activationState == .foregroundActive }) else {
+            // App moved to background while queued: fall back to Live Activity / notification instead of failing immediately.
+            Task {
+                guard waiting[next.id] != nil else { return }
+                if !(await present(next.step, token: next.id, requiresOwner: next.owner, offerAll: next.all)) {
+                    finish(next.id, with: .unavailable)
+                }
+            }
+            return
+        }
+        previousWindow = scene.keyWindow
+        previousWindow?.endEditing(true)
+        let window = UIWindow(windowScene: scene)
+        let presenter = UIViewController()
+        presenter.view.backgroundColor = .clear
+        window.backgroundColor = .clear
+        window.windowLevel = .alert + 1
+        window.rootViewController = presenter
+        promptWindow = window
+        window.makeKeyAndVisible()
+        question = next
+        let alert = UIAlertController(title: String(localized: "要继续这一步吗？"), message: next.step + "\n" + Self.waitNote, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: String(localized: "不允许"), style: .cancel) { _ in self.answer(next.id, allowed: false) })
+        alert.addAction(UIAlertAction(title: String(localized: "允许"), style: .default) { _ in self.allow(next) })
+        if next.all {
+            alert.addAction(UIAlertAction(title: String(localized: "这一轮都允许"), style: .default) { _ in self.answer(next.id, allowed: true, all: true) })
+        }
+        presenter.present(alert, animated: true)
+    }
+
+    private func closePrompt() {
+        question = nil
+        guard let window = promptWindow, !closingPrompt else { return }
+        closingPrompt = true
+        let finish = {
+            let wasKey = window.isKeyWindow
+            window.isHidden = true
+            if wasKey { self.previousWindow?.makeKey() }
+            self.previousWindow = nil; self.promptWindow = nil; self.closingPrompt = false
+            self.showNextQuestion()
+        }
+        if let alert = window.rootViewController?.presentedViewController {
+            if let transition = alert.transitionCoordinator, alert.isBeingDismissed {
+                transition.animate(alongsideTransition: nil) { _ in finish() }
+            } else { alert.dismiss(animated: true, completion: finish) }
+        } else { finish() }
+    }
+
     /// The banner that says the wait is about to end, `remindAfter` from now.
-    private static func remind(_ step: String, token: UUID) async {
+    private func remind(_ step: String, token: UUID, buttons: Bool = true) async {
         let reminder = UNMutableNotificationContent()
         reminder.title = String(localized: "还在等你回答")
         reminder.body = step + "\n" + String(localized: "30 秒后就不再等了，这一步不会执行。")
-        reminder.categoryIdentifier = category
+        if buttons { reminder.categoryIdentifier = Self.category }
         reminder.sound = .default
-        reminder.userInfo = [tokenKey: token.uuidString]
+        reminder.userInfo = [Self.tokenKey: token.uuidString]
         reminder.interruptionLevel = .timeSensitive
-        try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: reminderIdentifier(token), content: reminder,
-                                                          trigger: UNTimeIntervalNotificationTrigger(timeInterval: remindAfter, repeats: false)))
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: Self.remindAfter, repeats: false)
+        try? await post(UNNotificationRequest(identifier: Self.reminderIdentifier(token), content: reminder, trigger: trigger), for: token)
+    }
+
+    private func post(_ request: UNNotificationRequest, for token: UUID) async throws {
+        guard waiting[token] != nil else { throw CancellationError() }
+        try await UNUserNotificationCenter.current().add(request)
+        if waiting[token] != nil { waiting[token]?.hasBanners = true }
+        else { removeBanners(token) }
     }
 
     /// `allowed` nil: nobody answered in time. `all`: 「这一轮都允许」.
     func answer(_ token: UUID, allowed: Bool?, all: Bool = false) {
-        if question?.id == token { question = nil }
-        if all, allowed == true, waiting[token] != nil { allowedAll.insert(token) }
+        finish(token, with: allowed.map { $0 ? .allowed : .denied } ?? .timedOut, all: all)
+    }
+
+    private func finish(_ token: UUID, with outcome: Outcome, all: Bool = false) {
+        guard let entry = waiting.removeValue(forKey: token) else { return }
+        pendingQuestions.removeAll { $0.id == token }
+        if question?.id == token { closePrompt() }
         TaskActivity.shared.answered(token)
         // Timed out or cancelled while iOS was asking: take its sheet away.
         checking.removeValue(forKey: token)?.invalidate()
+        entry.reply.yield((outcome, all && outcome == .allowed && !entry.requiresOwner))
+        entry.reply.finish()
+        if entry.hasBanners { removeBanners(token) }
+        showNextQuestion()
+    }
+
+    private func removeBanners(_ token: UUID) {
         let banners = [Self.identifier(token), Self.reminderIdentifier(token)]
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: banners)
-        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: banners)
-        waiting.removeValue(forKey: token)?.resume.resume(returning: allowed)
+        // These calls can wait synchronously for the iOS notification service.
+        bannerCleanup.async {
+            let center = UNUserNotificationCenter.current()
+            center.removePendingNotificationRequests(withIdentifiers: banners)
+            center.removeDeliveredNotifications(withIdentifiers: banners)
+        }
     }
 
     /// 允许 in Pallas Agent: a step that needs the device owner runs only after Face ID or the passcode.
     func allow(_ question: Question) {
+        guard self.question?.id == question.id, waiting[question.id] != nil else { return }
         guard question.owner else { return answer(question.id, allowed: true) }
         // Hidden while iOS asks; a failed or cancelled check does not allow the step.
-        if self.question?.id == question.id { self.question = nil }
         let context = LAContext()
         checking[question.id] = context
+        closePrompt()
         Task {
             let allowed = (try? await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: question.step)) ?? false
             guard checking.removeValue(forKey: question.id) != nil else { return }
@@ -172,14 +297,20 @@ final class PhoneConfirmation: ObservableObject {
     /// A notification's buttons. Tapping the banner opens Pallas Agent, which stops the turn anyway
     /// (phone control stops on `willEnterForeground`), so its question is already answered "no" by then.
     func respond(token raw: String?, action: String) {
-        guard let raw, let token = UUID(uuidString: raw) else { return }
-        answer(token, allowed: action == Self.allowAction)
+        guard let raw else { return }
+        // Swiping away a reminder banner should not silently deny the pending Live Activity prompt.
+        if action == UNNotificationDismissActionIdentifier { return }
+        respond(token: raw, allowed: action == Self.allowAction)
     }
 
     /// The Live Activity's buttons.
-    func respond(token raw: String, allowed: Bool) {
-        guard let token = UUID(uuidString: raw), waiting[token] != nil else { return }
-        answer(token, allowed: allowed)
+    func respond(token raw: String, allowed: Bool, authenticated: Bool = false) {
+        guard let token = UUID(uuidString: raw) else { return }
+        if let entry = waiting[token] {
+            guard !allowed || !entry.requiresOwner || authenticated else { return }
+            answer(token, allowed: allowed)
+            return
+        }
     }
 
     nonisolated static func token(in info: [AnyHashable: Any]) -> String? { info[tokenKey] as? String }
@@ -190,12 +321,13 @@ final class PhoneConfirmation: ObservableObject {
     /// How long a question waits, as the in-app question says it.
     static var waitNote: String { String(localized: "2 分钟内没有回答，这一步就不执行。") }
 
-    /// True when 关键步骤先问我 is chosen but iOS will not show the banner that asks: the same test `ask` makes,
-    /// so quiet (provisional) delivery and a never-answered prompt count too, and the person hears it before a task, not in the middle.
+    /// True when iOS will not show the banner a key step asks with: the same test `ask` makes, so quiet
+    /// (provisional) delivery and a never-answered prompt count too, and the person hears it before a task, not in the middle.
     static func cannotAsk() async -> Bool {
-        guard asks else { return false }
         let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
-        return status != .authorized && status != .ephemeral
+        if status != .authorized && status != .ephemeral { return true }
+        if mode == .faceID && !ActivityAuthorizationInfo().areActivitiesEnabled { return true }
+        return false
     }
 
     // MARK: - App names
@@ -244,22 +376,5 @@ final class PhoneConfirmation: ObservableObject {
     nonisolated static func appName(_ app: String) -> String? {
         guard app.contains(".") else { return app }
         return knownApp(app.lowercased())
-    }
-}
-
-/// Shows a key-step question while Pallas Agent is in front.
-struct PhoneConfirmationPrompt: ViewModifier {
-    @ObservedObject private var confirmation = PhoneConfirmation.shared
-
-    func body(content: Content) -> some View {
-        // Only the buttons answer; the question clears itself when answered or timed out.
-        content.alert("要继续这一步吗？", isPresented: Binding(get: { confirmation.question != nil }, set: { _ in }),
-                      presenting: confirmation.question) { question in
-            Button("允许") { confirmation.allow(question) }
-            if question.all { Button("这一轮都允许") { confirmation.answer(question.id, allowed: true, all: true) } }
-            Button("不允许", role: .cancel) { confirmation.answer(question.id, allowed: false) }
-        } message: { question in
-            Text(verbatim: question.step + "\n" + PhoneConfirmation.waitNote)
-        }
     }
 }

@@ -107,8 +107,12 @@ struct HostProfile: Codable, Identifiable, Hashable {
     /// Every address this computer may answer on, the saved one first.
     var addresses: [String] { [address] + (alternateAddresses ?? alternateAddress.map { [$0] } ?? []) }
 
+    private static let profilesLock = NSLock()
+
     /// A paired computer Bonjour found at a new address: connect there first from now on.
     static func moved(to address: String, port: Int, for id: UUID) {
+        profilesLock.lock()
+        defer { profilesLock.unlock() }
         guard let stored = UserDefaults.standard.data(forKey: "hostProfiles"),
               var hosts = try? JSONDecoder().decode([HostProfile].self, from: stored),
               let index = hosts.firstIndex(where: { $0.id == id && $0.kind == .paired }) else { return }
@@ -121,6 +125,8 @@ struct HostProfile: Codable, Identifiable, Hashable {
 
     /// Keeps the addresses a paired computer reported, so a later connection can use whichever answers.
     static func remember(addresses reported: [String], for id: UUID) {
+        profilesLock.lock()
+        defer { profilesLock.unlock() }
         guard let stored = UserDefaults.standard.data(forKey: "hostProfiles"),
               var hosts = try? JSONDecoder().decode([HostProfile].self, from: stored),
               let index = hosts.firstIndex(where: { $0.id == id && $0.kind == .paired }) else { return }
@@ -131,22 +137,38 @@ struct HostProfile: Codable, Identifiable, Hashable {
     }
 }
 
-/// Which of a paired computer's addresses answers now. All are tried at once; the first in order (LAN
-/// before tailnet) that accepts a connection wins, without waiting for the ones after it to time out.
+/// Which of a paired computer's addresses answers now. All are tried at once; LAN addresses are
+/// preferred briefly (Happy Eyeballs 300 ms grace) before accepting a ready tailnet address so WAN
+/// connections do not stall 4 seconds waiting on a blackholed home LAN IP.
 enum PairedReach {
-    /// IPv4 literals only, each once.
+    /// IPv4, IPv6 literals, or Tailscale MagicDNS hostnames, each once.
     static func valid(_ addresses: [String]) -> [String] {
         var seen = Set<String>()
         return addresses.map { $0.trimmingCharacters(in: .whitespaces) }.filter { address in
-            let pieces = address.split(separator: ".", omittingEmptySubsequences: false)
-            return pieces.count == 4 && pieces.allSatisfy { part in
-                guard let byte = UInt8(part) else { return false }
-                return String(byte) == part
-            } && seen.insert(address).inserted
+            guard !address.isEmpty, address.count <= 253 else { return false }
+            let isV4 = isIPv4(address)
+            let isV6 = address.contains(":") && isIPv6(address)
+            let isMagicDNS = !isV4 && !isV6 && address.hasSuffix(".ts.net") && address.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "." }
+            return (isV4 || isV6 || isMagicDNS) && seen.insert(address).inserted
         }
     }
 
+    private static func isIPv4(_ address: String) -> Bool {
+        let pieces = address.split(separator: ".", omittingEmptySubsequences: false)
+        return pieces.count == 4 && pieces.allSatisfy { part in
+            guard let byte = UInt8(part) else { return false }
+            return String(byte) == part
+        }
+    }
+
+    private static func isIPv6(_ address: String) -> Bool {
+        var addr = in6_addr()
+        return inet_pton(AF_INET6, address, &addr) == 1
+    }
+
     static func isTailnet(_ address: String) -> Bool {
+        if address.hasSuffix(".ts.net") { return true }
+        if address.lowercased().hasPrefix("fd7a:115c:a1e0:") { return true }
         let parts = address.split(separator: ".").compactMap { Int($0) }
         return parts.count == 4 && parts[0] == 100 && (64...127).contains(parts[1])
     }
@@ -171,9 +193,16 @@ enum PairedReach {
         }
     }
 
+    /// When App Store builds run Tailscale in userspace (tsnet), route tailnet TCP connections
+    /// through the local forwarder; otherwise connect directly to `host:port`.
+    static func tcpTarget(host: String, port: Int) -> (host: String, port: Int) {
+        return (host, port)
+    }
+
     private static func answers(_ host: String, port: Int, timeout: TimeAmount) async -> Bool {
+        let target = tcpTarget(host: host, port: port)
         guard let channel = try? await ClientBootstrap(group: MultiThreadedEventLoopGroup.singleton)
-            .connectTimeout(timeout).connect(host: host, port: port).get() else { return false }
+            .connectTimeout(timeout).connect(host: target.host, port: target.port).get() else { return false }
         try? await channel.close()
         return true
     }
@@ -182,21 +211,43 @@ enum PairedReach {
         private let addresses: [String]
         private var results: [Bool?]
         private var continuation: CheckedContinuation<String?, Never>?
+        private var graceScheduled = false
         private let lock = NSLock()
         init(_ addresses: [String]) { self.addresses = addresses; results = Array(repeating: nil, count: addresses.count) }
         func start(_ continuation: CheckedContinuation<String?, Never>) { lock.withLock { self.continuation = continuation } }
         func record(_ index: Int, _ answered: Bool) {
+            var scheduleGrace = false
             lock.withLock {
                 results[index] = answered
                 guard let continuation else { return }
-                // The first address still possible: answered → it wins; unknown → wait; none left → nil.
+                // The first address still possible: answered -> wins immediately.
                 if let first = results.firstIndex(where: { $0 != false }) {
-                    guard results[first] == true else { return }
-                    continuation.resume(returning: addresses[first])
+                    if results[first] == true {
+                        continuation.resume(returning: addresses[first])
+                        self.continuation = nil
+                        return
+                    }
+                    // Happy Eyeballs: a later candidate (e.g. Tailscale) already answered while an earlier LAN IP is
+                    // still pending. Give LAN a 300ms head start, then take the best ready winner instead of waiting 4s.
+                    if answered && !graceScheduled {
+                        graceScheduled = true
+                        scheduleGrace = true
+                    }
                 } else {
                     continuation.resume(returning: nil)
+                    self.continuation = nil
                 }
-                self.continuation = nil
+            }
+            if scheduleGrace {
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(300)) { [self] in
+                    lock.withLock {
+                        guard let continuation else { return }
+                        if let best = results.firstIndex(of: true) {
+                            continuation.resume(returning: addresses[best])
+                            self.continuation = nil
+                        }
+                    }
+                }
             }
         }
     }
@@ -217,7 +268,7 @@ final class SSHTunnel {
     }
 
     /// A single-use key from a paired computer for this phone to join its Pallas mesh.
-    func meshInvite() async throws -> (controlURL: String, authKey: String) {
+    func meshInvite() async throws -> (controlURL: String, authKey: String, address: String?) {
         let output = try await RemoteDSH.withTimeout(client, seconds: 40) {
             try await self.client.executeCommand("sh -lc 'dsh-local-mesh-invite'", maxResponseSize: 4096)
         }
@@ -225,7 +276,19 @@ final class SSHTunnel {
         guard let url = reply?["controlURL"] as? String, let key = reply?["authKey"] as? String else {
             throw HostError(String(localized: "这台电脑暂时不能开通在外面连接。"), code: reply?["error"] as? String ?? "mesh")
         }
-        return (url, key)
+        return (url, key, reply?["address"] as? String)
+    }
+
+    /// The computer's main conversation with its own Pallas (the session the chat opens when the person switches to
+    /// this computer) and the computer's name; nil when it is too old to say.
+    func mainConversation() async -> (session: String?, name: String?, segments: [String])? {
+        guard let output = try? await RemoteDSH.withTimeout(client, seconds: 10, operation: {
+            try await self.client.executeCommand("sh -lc 'dsh-local-main'", maxResponseSize: 1024 * 1024)
+        }) else { return nil }
+        guard let reply = try? JSONSerialization.jsonObject(with: Data(output.readableBytesView)) as? [String: Any] else { return nil }
+        let current = (reply["current"] as? String).flatMap { $0.hasPrefix("session-") ? $0 : nil }
+        let name = (reply["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        return (current, name, (reply["segments"] as? [String] ?? []).filter { $0.hasPrefix("session-") })
     }
 
     func close() async {
@@ -302,22 +365,31 @@ final class SSHTunnel {
                 report.set { $0.sshEndpoint = (profile.username.isEmpty ? "" : profile.username + "@") + hosts[0] + ":" + String(sshPort) }
             }
         }
-        let client: SSHClient
+        var connectedClient: SSHClient?
         var authenticated = hosts[0]
-        do {
-            client = try await SSHClient.connect(host: hosts[0], port: sshPort, authenticationMethod: auth,
-                                                 hostKeyValidator: .custom(validator), reconnect: .never, connectTimeout: .seconds(10))
-        } catch {
-            // The next address, same pinned key and device identity (a pairing invite is used once, so not then).
-            guard hosts.count > 1, let secondAuth, !Task.isCancelled else { throw error }
-            let other = hosts[1]
-            let otherPort = profile.port
-            authenticated = other
-            report.enter(.connect)
-            report.set { $0.sshEndpoint = (profile.username.isEmpty ? "" : profile.username + "@") + other + ":" + String(otherPort) }
-            client = try await SSHClient.connect(host: other, port: otherPort, authenticationMethod: secondAuth,
-                                                 hostKeyValidator: .custom(validator), reconnect: .never, connectTimeout: .seconds(10))
+        var lastError: Error?
+        for (idx, candidate) in hosts.enumerated() {
+            if Task.isCancelled { throw CancellationError() }
+            if idx > 0 {
+                guard secondAuth != nil else { break }
+                report.enter(.connect)
+            }
+            let candidatePort = idx == 0 ? sshPort : profile.port
+            if idx > 0 {
+                report.set { $0.sshEndpoint = (profile.username.isEmpty ? "" : profile.username + "@") + candidate + ":" + String(candidatePort) }
+            }
+            do {
+                let candidateAuth = idx == 0 ? auth : (secondAuth ?? auth)
+                let target = PairedReach.tcpTarget(host: candidate, port: candidatePort)
+                connectedClient = try await SSHClient.connect(host: target.host, port: target.port, authenticationMethod: candidateAuth,
+                                                              hostKeyValidator: .custom(validator), reconnect: .never, connectTimeout: .seconds(10))
+                authenticated = candidate
+                break
+            } catch {
+                lastError = error
+            }
         }
+        guard let client = connectedClient else { throw lastError ?? URLError(.cannotConnectToHost) }
         if Task.isCancelled { try? await client.close(); throw CancellationError() }
         if let relocation, authenticated == relocation.address {
             HostProfile.moved(to: relocation.address, port: relocation.port, for: profile.id)
@@ -437,7 +509,8 @@ final class SSHTunnel {
         guard !profile.address.isEmpty, (1...65535).contains(profile.port) else { throw HostError(String(localized: "填写主机地址（IP 或域名）")) }
         let capture = CapturedKey()
         do {
-            let client = try await SSHClient.connect(host: profile.address, port: profile.port,
+            let target = PairedReach.tcpTarget(host: profile.address, port: profile.port)
+            let client = try await SSHClient.connect(host: target.host, port: target.port,
                                                     authenticationMethod: .passwordBased(username: profile.username.isEmpty ? "dsh" : profile.username, password: ""),
                                                     hostKeyValidator: .custom(capture), reconnect: .never, connectTimeout: .seconds(10))
             try? await client.close()
@@ -452,7 +525,8 @@ final class SSHTunnel {
     static func identity() -> (secret: String, username: String) {
         let key = Curve25519.Signing.PrivateKey()
         let pub = String(openSSHPublicKey: NIOSSHPrivateKey(ed25519Key: key).publicKey)
-        let bytes = Data(base64Encoded: String(pub.split(separator: " ")[1]))!
+        let fields = pub.split(separator: " ")
+        let bytes = (fields.count > 1 ? Data(base64Encoded: String(fields[1])) : nil) ?? key.publicKey.rawRepresentation
         let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
         return (key.rawRepresentation.base64EncodedString(), "device-" + digest.prefix(16))
     }

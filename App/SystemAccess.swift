@@ -73,7 +73,7 @@ enum SystemFeature: String, CaseIterable, Identifiable {
         switch self {
         case .scan: String(localized: "扫码连接电脑")
         case .voice: String(localized: "语音输入")
-        case .savePhoto: String(localized: "保存对话图片")
+        case .savePhoto: String(localized: "保存图片和视频")
         case .lanHost: String(localized: "找到并连接附近的电脑")
         case .notify: String(localized: "回复通知")
         case .schedule: String(localized: "日程和提醒")

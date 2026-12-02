@@ -83,7 +83,7 @@ struct HostSettings: View {
                     Section("运行") {
                         ForEach(rows) { row in
                             if let section = settings.section(row.ns) {
-                                NavigationLink { NamespaceEditor(host: host, section: section, writable: settings.writable, title: row.title) } label: {
+                                NavigationLink { NamespaceEditor(host: host, section: section, writable: settings.writable, title: row.title, saved: replaceSection) } label: {
                                     SettingsRowLabel(symbol: row.symbol, title: row.title, value: row.value, chevron: false, tinted: false)
                                 }
                             }
@@ -97,7 +97,7 @@ struct HostSettings: View {
                     ForEach(settings.sections.indices, id: \.self) { index in
                         let section = settings.sections[index]
                         if let ns = section["ns"] as? String, !Self.elsewhere.contains(ns) {
-                            NavigationLink { NamespaceEditor(host: host, section: section, writable: settings.writable) } label: {
+                            NavigationLink { NamespaceEditor(host: host, section: section, writable: settings.writable, saved: replaceSection) } label: {
                                 SettingsRowLabel(symbol: "puzzlepiece.extension", title: ns, chevron: false, tinted: false)
                             }
                         }
@@ -115,13 +115,27 @@ struct HostSettings: View {
         .refreshable { await load() }
     }
 
+    private func replaceSection(_ updated: Object) {
+        guard let ns = updated["ns"] as? String, let index = settings?.sections.firstIndex(where: { $0["ns"] as? String == ns }) else { return }
+        settings?.sections[index] = updated
+    }
+
     private func load() async {
         do { settings = try await DescribedSettings.read(host); issue = nil }
         catch { if !Task.isCancelled { issue = HostError.explain(error) } }
     }
 }
 
-/// One settings value: JSON for plain values, a protected field for credentials.
+private func settingSummary(_ value: Any?) -> String? {
+    if let text = value as? String { return text }
+    guard let number = value as? NSNumber else { return nil }
+    if CFGetTypeID(number) == CFBooleanGetTypeID() {
+        return number.boolValue ? String(localized: "已开启") : String(localized: "已关闭")
+    }
+    return number.stringValue
+}
+
+/// Simple scalar settings have native controls. Structured values keep their JSON representation.
 private struct SettingsValueEditor: View {
     let host: Harness
     let ns: String
@@ -131,6 +145,11 @@ private struct SettingsValueEditor: View {
     let writable: Bool
     var title: String? = nil
     let initial: Any?
+    private var isBoolean: Bool {
+        guard let number = initial as? NSNumber else { return false }
+        return CFGetTypeID(number) == CFBooleanGetTypeID()
+    }
+    @State private var switchValue = false
     let saved: (Object) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var draft = ""
@@ -140,12 +159,21 @@ private struct SettingsValueEditor: View {
     var body: some View {
         NavigationStack {
             Form {
-                if secret { SecureField("新凭据", text: $draft) }
-                else { TextEditor(text: $draft).font(.body.monospaced()).frame(minHeight: 120) }
                 if let issue { Text(issue).foregroundStyle(.red) }
+                Group {
+                    if secret {
+                        SecureField("新凭据", text: $draft)
+                    } else if isBoolean {
+                        Toggle(title ?? path.last ?? ns, isOn: $switchValue)
+                    } else if initial is String || initial is NSNumber {
+                        TextField(title ?? path.last ?? ns, text: $draft, axis: .vertical)
+                    } else {
+                        TextEditor(text: $draft).font(.body.monospaced()).frame(minHeight: 120)
+                    }
+                }.disabled(!writable)
                 if writable {
                     Button("保存") { save(unset: false) }
-                    Button("恢复默认值", role: .destructive) { save(unset: true) }
+                    Button("恢复默认值", role: .destructive) { confirmReset = true }
                 }
             }.autocorrectionDisabled().noAutomaticCapitalization().disabled(busy)
             .navigationTitle(title ?? path.joined(separator: "."))
@@ -153,12 +181,20 @@ private struct SettingsValueEditor: View {
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
         }.desktopSheet(width: 500, height: 330)
         .onAppear {
-            if !secret, let initial, let bytes = try? JSONSerialization.data(withJSONObject: initial, options: [.fragmentsAllowed, .prettyPrinted, .sortedKeys]) {
+            if secret { return }
+            if isBoolean { switchValue = (initial as? NSNumber)?.boolValue ?? false }
+            else if let plain = settingSummary(initial) { draft = plain }
+            else if let initial, let bytes = try? JSONSerialization.data(withJSONObject: initial, options: [.fragmentsAllowed, .prettyPrinted, .sortedKeys]) {
                 draft = String(decoding: bytes, as: UTF8.self)
             }
         }
+        .confirmationDialog("恢复默认值", isPresented: $confirmReset, titleVisibility: .visible) {
+            Button("恢复默认值", role: .destructive) { save(unset: true) }
+        }
         .onDisappear { draft = "" }
     }
+
+    @State private var confirmReset = false
 
     private func save(unset: Bool) {
         guard let revision else { return }
@@ -168,8 +204,17 @@ private struct SettingsValueEditor: View {
             do {
                 var op: Object = ["op": unset ? "unset" : "set", "path": path]
                 if !unset {
-                    if secret { op["value"] = draft }
-                    else { op["value"] = try JSONSerialization.jsonObject(with: Data(draft.utf8), options: [.fragmentsAllowed]) }
+                    if secret || initial is String { op["value"] = draft }
+                    else if isBoolean { op["value"] = switchValue }
+                    else {
+                        let value = try JSONSerialization.jsonObject(with: Data(draft.utf8), options: [.fragmentsAllowed])
+                        if initial is NSNumber {
+                            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
+                                throw HostError(String(localized: "数值无效"))
+                            }
+                        }
+                        op["value"] = value
+                    }
                 }
                 let section = try await host.rpc("settings/mutate", args: ["ns": ns, "ops": [op], "expectedRevision": revision])
                 issue = nil
@@ -192,6 +237,7 @@ private struct NamespaceEditor: View {
     @State var section: Object
     let writable: Bool
     var title: String? = nil
+    var saved: (Object) -> Void
     @State private var editing: ValueEdit?
     private var ns: String { section["ns"] as? String ?? "" }
     private var values: Object { section["value"] as? Object ?? [:] }
@@ -202,7 +248,11 @@ private struct NamespaceEditor: View {
             ForEach(values.keys.sorted(), id: \.self) { key in
                 // Nested credential slots have individual protected editors.
                 if !secrets.contains(where: { $0.first == key }) {
-                    Button(key) { editing = ValueEdit(path: [key], secret: false, title: nil) }
+                    Button { editing = ValueEdit(path: [key], secret: false, title: nil) } label: {
+                        LabeledContent(key) {
+                            if let preview = settingSummary(values[key]) { Text(verbatim: preview).lineLimit(2) }
+                        }
+                    }
                 }
             }
             ForEach(secrets, id: \.self) { key in
@@ -211,7 +261,7 @@ private struct NamespaceEditor: View {
         }.navigationTitle(title ?? ns)
         .sheet(item: $editing) { edit in
             SettingsValueEditor(host: host, ns: ns, revision: section["revision"] as? Int, path: edit.path, secret: edit.secret,
-                                writable: writable, title: edit.title, initial: edit.secret ? nil : values[edit.path[0]]) { section = $0 }
+                                writable: writable, title: edit.title, initial: edit.secret ? nil : values[edit.path[0]]) { section = $0; saved($0) }
         }
     }
 }
@@ -251,29 +301,9 @@ struct PluginInventoryPage: View {
     }
 }
 
-/// 导入 › 电脑上的插件文件夹: stages a folder the person picked for the in-process Harness, then
-/// lets its plugin manager validate, register and activate the bundle. Attach it to the page
-/// that owns the 导入 menu; `picking` opens the folder picker and `report` gets the outcome.
-struct LocalPluginImport: ViewModifier {
-    @ObservedObject var store: HostPluginStore
-    @Binding var picking: Bool
-    @State private var selected: URL?
-    @State private var confirming = false
-
-    func body(content: Content) -> some View {
-        content
-            .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
-                do { selected = try result.get(); confirming = true }
-                catch { if (error as NSError).code != NSUserCancelledError { store.notice = String(localized: "没能读取这个文件夹。") } }
-            }
-            .confirmationDialog("导入并启用这个插件？", isPresented: $confirming, titleVisibility: .visible) {
-                Button("导入并启用") { if let selected { install(selected) } }
-                Button("取消", role: .cancel) { selected = nil }
-            } message: {
-                Text(String(localized: "文件夹：") + (selected?.lastPathComponent ?? "") + String(localized: "。插件会在本机运行，并拥有 Pallas Agent 的权限。"))
-            }
-    }
-
+/// 添加插件 › a picked plugin folder, copied to where the in-process Harness's plugin manager
+/// installs from (it validates, registers and activates the bundle from there).
+enum LocalPluginImport {
     nonisolated static func stage(_ directory: URL) throws -> URL {
         let fm = FileManager.default
         let inbox = fm.temporaryDirectory.appendingPathComponent("DSHPluginImport", isDirectory: true)
@@ -292,24 +322,17 @@ struct LocalPluginImport: ViewModifier {
         }
         return dest
     }
-
-    private func install(_ directory: URL) {
-        Task {
-            defer { selected = nil }
-            do {
-                let staged = try await Task.detached { try Self.stage(directory) }.value
-                defer { try? FileManager.default.removeItem(at: staged) }
-                let package = try PluginArchiveImportSheet.describe(staged, file: directory.lastPathComponent)
-                await store.install(name: package.name, title: package.title ?? package.name, spec: staged.path, registry: nil)
-                if let failure = store.failures[package.name] { store.notice = failure }
-            } catch { store.notice = String(localized: "没能导入这个文件夹。请确认它是插件文件夹后重试。") }
-        }
-    }
 }
 
 /// Path and manifest reads shared by package export and local desktop imports.
 enum LocalPluginFiles {
-    static func profile(in home: URL) -> URL { home.appending(path: "profiles/web", directoryHint: .isDirectory) }
+    static func profile(in home: URL) -> URL {
+        #if APP_STORE
+        home.appending(path: "profiles/app-store", directoryHint: .isDirectory)
+        #else
+        home.appending(path: "profiles/web", directoryHint: .isDirectory)
+        #endif
+    }
 
     static func dependencies(at profile: URL) throws -> [String: String] {
         let value = try JSONSerialization.jsonObject(with: Data(contentsOf: profile.appending(path: "package.json")))
@@ -393,7 +416,7 @@ struct LocalPluginShare: View {
                 } catch { failure = error.localizedDescription }
             }
         } label: {
-            Label(preparing ? "正在打包…" : "分享插件包", systemImage: "square.and.arrow.up")
+            if preparing { ProgressView() } else { Label("分享", systemImage: "square.and.arrow.up") }
         }
         .buttonStyle(.borderless)
         .disabled(preparing)

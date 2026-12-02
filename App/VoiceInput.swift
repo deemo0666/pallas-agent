@@ -34,7 +34,7 @@ final class VoiceLive: ObservableObject {
 /// One push-to-talk recording.
 @MainActor
 final class VoiceRecorder: ObservableObject {
-    enum Start { case recording, askedPermission, denied, unavailable, downloading, released }
+    enum Start { case recording, askedPermission, denied, unavailable, downloading, released, microphoneBusy }
 
     /// Audio on and the finger down: the composer shows the talking row.
     @Published private(set) var recording = false
@@ -78,6 +78,7 @@ final class VoiceRecorder: ObservableObject {
     /// The recognizer said its last word (or gave up).
     private var settled = false
     private var interruption: NSObjectProtocol?
+    private var callBeginning: NSObjectProtocol?
     /// UI tests: a recording played in place of the microphone (Debug builds only).
     private var testFeed: TestFeed?
     #if DEBUG
@@ -92,8 +93,12 @@ final class VoiceRecorder: ObservableObject {
     private var limitTimer: Timer?
     /// Called when recording stops on its own (a call came in, the time limit).
     var stoppedOnItsOwn: (() -> Void)?
+    var recognitionFailed: (() -> Void)?
     /// A speech model download is under way (first use of a language on this phone).
     private static var installing = false
+    /// Something else holds the audio session for a call (an AI phone call): dictation would switch the
+    /// session away from it and silence the call both ways.
+    static var microphoneBusy: () -> Bool = { false }
     static var supported: Bool {
         if #available(iOS 26, macOS 26, *) { return true }
         return false
@@ -105,6 +110,7 @@ final class VoiceRecorder: ObservableObject {
         guard held, !Task.isCancelled else { return .released }
         guard !active else { return ending ? .released : .recording }
         guard #available(iOS 26, macOS 26, *) else { return .unavailable }
+        guard !Self.microphoneBusy() else { return .microphoneBusy }
         generation += 1
         let mine = generation
         let file: URL?
@@ -133,13 +139,16 @@ final class VoiceRecorder: ObservableObject {
             UITrace.note("voice model missing \(locale.identifier)")
             Self.install(transcriber)
             return .downloading
+        @unknown default:
+            return .unavailable
         }
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
             UITrace.note("voice no audio format")
             return .unavailable
         }
-        // The checks above awaited: the finger may be up already.
+        // The checks above awaited: the finger may be up already, or an AI call may have started.
         guard wantsRecording(mine) else { return .released }
+        guard !Self.microphoneBusy() else { return .microphoneBusy }
         guard !active else { return .recording }
 
         live.transcript = ""
@@ -170,6 +179,11 @@ final class VoiceRecorder: ObservableObject {
                 }
             } catch {
                 UITrace.note("voice results ended \(Log.reason(error))")
+                if let self, mine == self.generation, !self.ending {
+                    self.cancel()
+                    self.recognitionFailed?()
+                    return
+                }
             }
             guard let self, mine == self.generation else { return }
             self.settled = true
@@ -183,7 +197,8 @@ final class VoiceRecorder: ObservableObject {
             } catch {
                 UITrace.note("voice analyzer start failed \(Log.reason(error))")
                 guard let self, mine == self.generation else { return }
-                self.settled = true
+                if self.ending { self.settled = true }
+                else { self.cancel(); self.recognitionFailed?() }
             }
         }
 
@@ -369,11 +384,14 @@ final class VoiceRecorder: ObservableObject {
     private func stopAudio() {
         limitTimer?.invalidate(); limitTimer = nil
         if let testFeed { testFeed.stop(); self.testFeed = nil; return }
+        let keepSessionActive = Self.microphoneBusy()
         queue.async { [audio] in
             audio.inputNode.removeTap(onBus: 0)
             if audio.isRunning { audio.stop() }
             #if os(iOS)
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            if !keepSessionActive {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
             #endif
         }
     }
@@ -408,7 +426,9 @@ final class VoiceRecorder: ObservableObject {
 
     private func tearDown() {
         if let interruption { NotificationCenter.default.removeObserver(interruption) }
+        if let callBeginning { NotificationCenter.default.removeObserver(callBeginning) }
         interruption = nil
+        callBeginning = nil
         generation += 1
         reading = nil
         analyzerObject = nil
@@ -435,6 +455,7 @@ final class VoiceRecorder: ObservableObject {
     /// right), the ✏️, or anywhere else. Generous up and down: the thumb drifts while it slides.
     func zone(at point: CGPoint) -> TalkZone {
         if let origin, hypot(point.x - origin.x, point.y - origin.y) < 24 { return .send }
+        if let origin, origin.y - point.y >= 90 { return .cancel }
         func near(_ frame: CGRect) -> Bool { !frame.isNull && point.x >= frame.minX - 6 && abs(point.y - frame.midY) < 90 }
         if near(cancelFrame) { return .cancel }
         if near(editFrame) { return .edit }
@@ -513,11 +534,7 @@ final class VoiceRecorder: ObservableObject {
     /// The phone's languages in order, Chinese first when it is one of them, else Chinese.
     @available(iOS 26, macOS 26, *)
     static func locale() async -> Locale? {
-        var candidates = Locale.preferredLanguages.map { Locale(identifier: $0) }
-        if let chinese = candidates.firstIndex(where: { $0.language.languageCode == .chinese }), chinese > 0 {
-            candidates.insert(candidates.remove(at: chinese), at: 0)
-        }
-        candidates.append(Locale(identifier: "zh-CN"))
+        let candidates = Locale.preferredLanguages.map { Locale(identifier: $0) } + [Locale.current]
         for candidate in candidates {
             if let locale = await DictationTranscriber.supportedLocale(equivalentTo: candidate) { return locale }
         }
@@ -575,6 +592,14 @@ struct HoldToTalkBar: View {
                 }
                 .onEnded { _ in release() }
         )
+        .onChange(of: recorder.recording) { _, recording in
+            if !recording {
+                pressed = false
+                #if os(iOS)
+                SidePanelSwipe.paused = false
+                #endif
+            }
+        }
         .onChange(of: touching) { _, now in if !now && pressed { release() } }
         .accessibilityElement()
         .accessibilityLabel(live ? String(localized: "结束并发送") : String(localized: "按住 说话"))
@@ -610,10 +635,10 @@ struct DictationKey: View {
                 if live { DictationPulse(live: recorder.live) }
                 Image(systemName: live ? "mic.fill" : "mic")
                     .font(.system(size: 16, weight: .medium)).frame(width: 30, height: 30)
-                    .foregroundStyle(live ? Color.white : ChatColors.muted)
+                    .foregroundStyle(live ? ChatColors.onAccent : ChatColors.muted)
                     .background(live ? Color.accentColor : Color.clear, in: Circle())
             }
-            .frame(width: 30, height: 30)
+            .composerControlFrame()
         }
         .buttonStyle(.plain)
         .animation(Motion.thumbSpring, value: live)
@@ -646,10 +671,11 @@ struct TalkTarget: View {
         Button(action: tap) {
             Image(systemName: kind == .cancel ? "xmark" : "pencil")
                 .font(.system(size: 17, weight: .semibold)).frame(width: 36, height: 36)
-                .foregroundStyle(on ? Color.white : ChatColors.ink)
+                .foregroundStyle(on ? (kind == .cancel ? Color.white : ChatColors.onAccent) : ChatColors.ink)
                 .background(on ? tint : ChatColors.muted.opacity(0.12), in: Circle())
                 .scaleEffect(on ? 1.12 : 1)
                 .animation(Motion.thumbSpring, value: on)
+                .composerControlFrame()
         }
         .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { frame in
             if kind == .cancel { recorder.cancelFrame = frame } else { recorder.editFrame = frame }

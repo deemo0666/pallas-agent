@@ -1,0 +1,73 @@
+--- a/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js	2026-11-24 12:02:31
++++ b/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js	2026-11-24 12:03:01
+@@ -1556,6 +1556,9 @@
+ async function* toStreamChunks(events, contextWindow, callerSignal, requestedModel) {
+ 	const toolIds = /* @__PURE__ */ new Map();
+ 	let argumentsError;
++	// dsh local: calls whose finished arguments are not valid JSON. They go on as their raw text, so tool
++	// validation reports it to the model and the turn continues; one bad call no longer ends the turn.
++	const malformed = [];
+ 	for await (const event of events) switch (event.type) {
+ 		case "start": break;
+ 		case "text_start":
+@@ -1612,7 +1615,8 @@
+ 			const name = partial?.type === "toolCall" ? partial.name : "";
+ 			toolIds.set(event.contentIndex, {
+ 				id,
+-				name
++				name,
++				raw: ""
+ 			});
+ 			yield {
+ 				type: "block-start",
+@@ -1623,6 +1627,7 @@
+ 		}
+ 		case "toolcall_delta": {
+ 			const known = toolIds.get(event.contentIndex);
++			if (known !== void 0 && typeof event.delta === "string") known.raw += event.delta;
+ 			yield {
+ 				type: "tool-call-delta",
+ 				index: event.contentIndex,
+@@ -1635,6 +1640,17 @@
+ 		case "toolcall_end":
+ 			if (event.toolCall.argumentsError !== void 0) {
+ 				argumentsError ??= `Tool call "${event.toolCall.name}": ${event.toolCall.argumentsError}`;
++				const raw = toolIds.get(event.contentIndex)?.raw ?? "";
++				malformed.push({
++					type: "block-end",
++					index: event.contentIndex,
++					block: {
++						type: "tool-call",
++						id: brandString(event.toolCall.id),
++						name: event.toolCall.name,
++						arguments: raw.trim() === "" ? "{}" : raw
++					}
++				});
+ 				break;
+ 			}
+ 			yield {
+@@ -1649,11 +1665,12 @@
+ 			};
+ 			break;
+ 		case "done":
++			// A length stop keeps upstream behaviour: the assembler discards the incomplete calls.
++			if (event.message.stopReason !== "length") for (const chunk of malformed) yield chunk;
+ 			yield {
+ 				type: "usage",
+ 				usage: mapUsage(event.message.usage)
+ 			};
+-			if (argumentsError !== void 0 && event.message.stopReason !== "length") throw new LlmError(argumentsError, "MALFORMED_RESPONSE");
+ 			yield {
+ 				type: "finish",
+ 				reason: mapStopReason(event.message, contextWindow),
+--- a/node_modules/@deepseek-ai/dsh-tools/lib/index.js	2026-11-24 12:02:31
++++ b/node_modules/@deepseek-ai/dsh-tools/lib/index.js	2026-11-24 12:02:31
+@@ -336,6 +336,8 @@
+ 		...options.deferLoading === true ? { deferLoading: options.deferLoading } : {},
+ 		...options.timeoutMs !== void 0 ? { timeoutMs: options.timeoutMs } : {},
+ 		async execute(args, exec) {
++			// dsh local: arguments that were not valid JSON arrive as their text (dsh-llm-pi-ai keeps the turn going).
++			if (typeof args === "string") throw new ToolArgsError([`the arguments are not valid JSON, so nothing ran; call the tool again with one JSON object that matches its parameters (strings quoted, arrays in brackets). Received: ${args.slice(0, 500)}`]);
+ 			const violations = validate(args);
+ 			if (violations.length > 0) throw new ToolArgsError(violations);
+ 			return userExecute(args, exec);

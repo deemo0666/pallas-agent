@@ -5,43 +5,6 @@ import AppKit
 import UIKit
 #endif
 
-// MARK: - Feature tiles
-
-enum FeatureIconStyle: String, CaseIterable {
-    case flat = "扁平双色", geometric = "极简几何", glass = "玻璃渐变"
-}
-
-/// A feature's graphic in the chosen style, every tone from the accent.
-struct FeatureGlyph: View {
-    let symbol: String
-    let style: FeatureIconStyle
-    let color: Color
-    var size: CGFloat = 45
-
-    var body: some View {
-        let k = size / 45
-        let shape = RoundedRectangle(cornerRadius: (style == .geometric ? 9 : 12.5) * k, style: .continuous)
-        ZStack {
-            switch style {
-            case .flat:
-                ZStack {
-                    shape.fill(color.opacity(0.13))
-                    Circle().fill(color.opacity(0.2)).frame(width: size * 0.66, height: size * 0.66).offset(x: size * 0.24, y: size * 0.26)
-                }.clipShape(shape)
-                Image(systemName: symbol).symbolRenderingMode(.hierarchical).foregroundStyle(color)
-            case .geometric:
-                shape.strokeBorder(color.opacity(0.55), lineWidth: max(0.75, k))
-                Image(systemName: symbol).fontWeight(.light).foregroundStyle(color)
-            case .glass:
-                shape.fill(LinearGradient(colors: [color.opacity(0.62), color], startPoint: .topLeading, endPoint: .bottomTrailing))
-                shape.fill(LinearGradient(colors: [.white.opacity(0.38), .clear], startPoint: .top, endPoint: .center))
-                shape.strokeBorder(.white.opacity(0.45), lineWidth: max(0.5, k * 0.8))
-                Image(systemName: symbol).foregroundStyle(.white).shadow(color: .black.opacity(0.12), radius: 1, y: 0.5)
-            }
-        }.frame(width: size, height: size).font(.system(size: 21 * k, weight: .medium)).accessibilityHidden(true)
-    }
-}
-
 // MARK: - Page parts shared by the 主题 pages
 
 /// A card on a settings page: rows sit flush, 16 in from its edges.
@@ -147,16 +110,8 @@ struct ThemePhone<Screen: View>: View {
 enum ThemePhoneMetrics {
     #if os(macOS)
     static let aspect: CGFloat = 16 / 10
-    static let width: CGFloat = 160
     #else
-    /// A phone's width / height: the screen's own shape, kept within a sensible range.
-    static var aspect: CGFloat {
-        let screen = UIScreen.main.bounds.size
-        return screen.height <= 0 ? 0.5 : min(max(screen.width / screen.height, 0.45), 0.62)
-    }
-
-    /// Each phone is a third of the card's inner width; the pair is centred 12 apart.
-    static var width: CGFloat { max(60, (UIScreen.main.bounds.width - 32 - 56) / 3) }
+    static let aspect: CGFloat = 0.5
     #endif
 }
 
@@ -191,13 +146,13 @@ struct ThemeNoticeView: View {
 
 #if os(iOS)
 /// 设置 › 外观: a chat preview over 跟随系统 | 浅色 | 深色, the palette row, then 对话字号, 完成后收起过程
-/// and the pages for 功能图标, 桌面图标, 聊天壁纸 and 启动画面. Everything applies at once.
+/// and the pages for 桌面图标, 聊天壁纸 and 启动画面. Everything applies at once.
 struct ThemeSettings: View {
+    var embedded = false
     @AppStorage("appearance") private var appearance = 0
     @AppStorage("accentPalette") private var palette = AccentPalette.graphite
     @AppStorage("accentHue") private var hue = 0.58
     @AppStorage("accentChroma") private var chroma = AccentPalette.trackChroma
-    @AppStorage("featureIconStyle") private var iconStyle = FeatureIconStyle.flat
     @AppStorage("chatTypeSize") private var typeSize = ChatTypeSize.standard
     @AppStorage("collapseChatSteps") private var collapseSteps = true
     @AppStorage("wallpaperEnabled") private var wallpaperOn = false
@@ -208,9 +163,13 @@ struct ThemeSettings: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                if embedded {
+                    Text("外观").font(.title.weight(.bold)).padding(.horizontal, 4)
+                        .accessibilityAddTraits(.isHeader)
+                }
                 ThemeCard {
                     VStack(spacing: 12) {
-                        ThemeChatPreview(palette: palette, hue: hue, chroma: chroma)
+                        ThemeChatPreview(font: typeSize.font)
                         SettingsSegmented(options: [(0, String(localized: "跟随系统")), (1, String(localized: "浅色")), (2, String(localized: "深色"))],
                                           selection: $appearance, expand: true)
                             .accessibilityElement(children: .contain).accessibilityIdentifier("themeMode")
@@ -230,12 +189,6 @@ struct ThemeSettings: View {
                         .accessibilityElement(children: .contain).accessibilityIdentifier("chatFontSize")
                     SettingsDivider()
                     SettingsToggleRow(symbol: "fold", title: String(localized: "完成后收起过程"), isOn: $collapseSteps).padding(.horizontal, 16)
-                    SettingsDivider()
-                    NavigationLink { ThemeDetailPage(title: String(localized: "功能图标")) { _ in
-                        ThemeCard { ThemeTileStylePicker(style: $iconStyle, accent: palette.color(hue: hue)) }
-                    } } label: {
-                        SettingsRowLabel(symbol: "grid", title: String(localized: "功能图标"), value: iconStyle.rawValue.localized).padding(.horizontal, 16)
-                    }.buttonStyle(SettingsRowStyle()).accessibilityIdentifier("themeFeatureIcon")
                     if UIApplication.shared.supportsAlternateIcons {
                         SettingsDivider()
                         NavigationLink { ThemeDetailPage(title: String(localized: "桌面图标")) { notify in
@@ -258,11 +211,21 @@ struct ThemeSettings: View {
                 }
             }.padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 32)
         }
-        .tint(palette.color(hue: hue))
-        .settingsPage(String(localized: "外观"))
-        .navigationBarTitleDisplayMode(.large)
+        .tint(palette.color(hue: hue, chroma: chroma))
+        .modifier(ThemeSettingsChrome(embedded: embedded))
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { currentIcon = UIApplication.shared.alternateIconName ?? "AppIcon" }
+        }
+    }
+}
+
+private struct ThemeSettingsChrome: ViewModifier {
+    let embedded: Bool
+    func body(content: Content) -> some View {
+        if embedded {
+            content.foregroundStyle(ChatColors.ink).background(ChatColors.canvas.ignoresSafeArea())
+        } else {
+            content.settingsPage(String(localized: "外观")).navigationBarTitleDisplayMode(.large)
         }
     }
 }
@@ -291,20 +254,16 @@ struct ThemeDetailPage<Content: View>: View {
 
 /// The chat in miniature: the page's gradient, the person's bubble in the accent, a reply.
 struct ThemeChatPreview: View {
-    let palette: AccentPalette
-    let hue: Double
-    let chroma: Double
-    @Environment(\.colorScheme) private var scheme
+    let font: Font
 
     var body: some View {
-        let tones = palette.tones(dark: scheme == .dark, hue: hue, chroma: chroma)
         VStack(alignment: .leading, spacing: 8) {
             Text("下午三点取快递").padding(.horizontal, 11).padding(.vertical, 6)
-                .background(tones.bubble.color, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                .background(ChatColors.user.opacity(0.9), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
                 .frame(maxWidth: .infinity, alignment: .trailing)
             Text("好的，已经加到周五清单。")
         }
-        .font(.subheadline).foregroundStyle(ChatColors.ink)
+        .font(font).foregroundStyle(ChatColors.ink)
         .padding(12).frame(maxWidth: .infinity, minHeight: 104)
         .background(ChatColors.canvas, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay { RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(ChatColors.line, lineWidth: 0.5) }
@@ -393,7 +352,7 @@ struct ThemePalettePicker: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        HStack(alignment: .top, spacing: 0) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 53), spacing: 4)], alignment: .center, spacing: 10) {
             ForEach(AccentPalette.allCases, id: \.self) { value in
                 swatch(value)
             }
@@ -507,58 +466,5 @@ struct ThemeCustomAccent: View {
                 Circle().strokeBorder(ChatColors.ink.opacity(0.08), lineWidth: 0.5).frame(width: 22, height: 22)
             }.frame(width: 36, height: 36).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel(name).accessibilityAddTraits(selected ? .isSelected : [])
-    }
-}
-
-// MARK: 功能图标
-
-/// Three square previews, one per style, each a 2 × 2 grid of feature tiles (终端, 自动化, 模型,
-/// 社区); the chosen one ringed in the accent.
-private struct ThemeTileStylePicker: View {
-    @Binding var style: FeatureIconStyle
-    let accent: Color
-    @Environment(\.colorScheme) private var scheme
-
-    private static let sample = ["apple.terminal", "gearshape.2", "cpu", "person.2"]
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            ForEach(FeatureIconStyle.allCases, id: \.self) { value in
-                option(value)
-            }
-        }.padding(16)
-    }
-
-    private func option(_ value: FeatureIconStyle) -> some View {
-        let selected = style == value
-        return Button { style = value } label: {
-            VStack(spacing: 8) {
-                Color.clear.aspectRatio(1, contentMode: .fit)
-                    .overlay {
-                        GeometryReader { proxy in
-                            let side = proxy.size.width
-                            let tile = side * 0.28, gap = side * 0.1
-                            VStack(spacing: gap) {
-                                HStack(spacing: gap) {
-                                    FeatureGlyph(symbol: Self.sample[0], style: value, color: accent, size: tile)
-                                    FeatureGlyph(symbol: Self.sample[1], style: value, color: accent, size: tile)
-                                }
-                                HStack(spacing: gap) {
-                                    FeatureGlyph(symbol: Self.sample[2], style: value, color: accent, size: tile)
-                                    FeatureGlyph(symbol: Self.sample[3], style: value, color: accent, size: tile)
-                                }
-                            }.frame(width: side, height: proxy.size.height)
-                        }
-                    }
-                    .background((scheme == .dark ? Color.white.opacity(0.05) : ChatColors.ink.opacity(0.04)),
-                                in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(selected ? AnyShapeStyle(.tint) : AnyShapeStyle(ChatColors.line), lineWidth: selected ? 2 : 1)
-                    }
-                ThemeCaption(value.rawValue.localized, selected: selected)
-            }.frame(maxWidth: .infinity).contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel(value.rawValue.localized).accessibilityAddTraits(selected ? .isSelected : [])
-        .animation(.easeOut(duration: 0.18), value: selected)
     }
 }

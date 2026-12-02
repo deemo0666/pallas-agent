@@ -20,6 +20,10 @@ struct PaletteQuery: Equatable {
     /// The `/` is the first thing in the message: host commands can run (they take the whole line).
     var lineCommand = false
 
+    private static let quotedMention = try! NSRegularExpression(pattern: #"(?:^|[^A-Za-z0-9_.+\-])(@"([^"\n]*))$"#)
+    private static let bareMention = try! NSRegularExpression(pattern: #"(?:^|[^A-Za-z0-9_.+\-])(@([^\s"\[]*))$"#)
+    private static let slash = try! NSRegularExpression(pattern: #"(?:^|\s)(/([^\s/]*))$"#)
+
     /// A `/` after whitespace or at the start (DSH's skill gesture), or an `@` that does not continue a
     /// word in Latin letters (so `name@example.com` stays text, while `看看@main` asks).
     static func at(_ text: String, caret: Int) -> PaletteQuery? {
@@ -29,16 +33,16 @@ struct PaletteQuery: Equatable {
         let start = lineStart == NSNotFound ? 0 : lineStart + 1
         let before = ns.substring(with: NSRange(location: start, length: caret - start))
         let line = before as NSString
-        func match(_ pattern: String) -> NSTextCheckingResult? {
-            (try? NSRegularExpression(pattern: pattern))?.firstMatch(in: before, range: NSRange(location: 0, length: line.length))
+        func match(_ expression: NSRegularExpression) -> NSTextCheckingResult? {
+            expression.firstMatch(in: before, range: NSRange(location: 0, length: line.length))
         }
-        if let found = match(#"(?:^|[^A-Za-z0-9_.+\-])(@"([^"\n]*))$"#) ?? match(#"(?:^|[^A-Za-z0-9_.+\-])(@([^\s"\[]*))$"#) {
+        if let found = match(quotedMention) ?? match(bareMention) {
             let token = found.range(at: 1)
             let quoted = line.substring(with: token).hasPrefix("@\"")
             return PaletteQuery(kind: .mention, range: NSRange(location: start + token.location, length: token.length),
                                 query: line.substring(with: found.range(at: 2)), quoted: quoted)
         }
-        if let found = match(#"(?:^|\s)(/([^\s/]*))$"#) {
+        if let found = match(slash) {
             let token = found.range(at: 1)
             let leading = ns.substring(to: start + token.location)
             return PaletteQuery(kind: .command, range: NSRange(location: start + token.location, length: token.length),
@@ -404,8 +408,8 @@ final class ComposerPalette: ObservableObject {
                   let mention = candidate["mention"] as? String, !mention.isEmpty else { continue }
             let row = byID[session]
             let child = row?.subagent == true && row?.parent == id
-            // Other conversations' subagents stay out.
-            if row?.subagent == true && !child { continue }
+            // Other conversations' subagents stay out, and conversations kept out of the list.
+            if row?.subagent == true && !child || row?.unlisted == true { continue }
             let title = candidate["displayTitle"] as? String ?? candidate["label"] as? String ?? row?.title ?? session
             let when = row?.updatedDate ?? (candidate["createdAt"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) } ?? .distantPast
             let cwd = candidate["cwd"] as? String

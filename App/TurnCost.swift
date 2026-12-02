@@ -1,4 +1,5 @@
 import SwiftUI
+import os
 
 // MARK: - Time to first token
 
@@ -66,11 +67,16 @@ struct TokenPricing: Codable, Equatable {
 
 enum ModelPricing {
     static let storageKey = "modelPricing"
+    private static let decodedCache = OSAllocatedUnfairLock(initialState: (data: Data(), map: [String: TokenPricing]()))
 
     static func key(provider: String, model: String) -> String { provider + "/" + model }
 
     static func decode(_ data: Data) -> [String: TokenPricing] {
-        (try? JSONDecoder().decode([String: TokenPricing].self, from: data)) ?? [:]
+        guard !data.isEmpty else { return [:] }
+        if let hit = decodedCache.withLock({ $0.data == data ? $0.map : nil }) { return hit }
+        let map = (try? JSONDecoder().decode([String: TokenPricing].self, from: data)) ?? [:]
+        decodedCache.withLock { $0 = (data, map) }
+        return map
     }
 
     static func load() -> [String: TokenPricing] { decode(UserDefaults.standard.data(forKey: storageKey) ?? Data()) }

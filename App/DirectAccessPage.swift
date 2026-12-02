@@ -120,6 +120,8 @@ struct DirectAccessPage: View {
     @State private var windowText = ""
     @State private var contextError: String?
     @State private var loaded = false
+    @State private var confirmingRemoval = false
+    @State private var reuseKey = false
     @State private var hasKey = false
     @State private var fetching = false
     @State private var choices: ModelChoices?
@@ -181,6 +183,12 @@ struct DirectAccessPage: View {
         let raw = address.trimmingCharacters(in: .whitespacesAndNewlines)
         return raw.isEmpty ? Self.defaultBase : raw
     }
+    private var savedBase: String? { ThirdPartyProviders.load().first { $0.id == providerID }?.base }
+    private func savedKey(for service: String) throws -> String {
+        let current = try Vault.read(service) ?? ""
+        if current.isEmpty, reuseKey, let savedBase { return try Vault.read(savedBase) ?? "" }
+        return current
+    }
     private var service: String { (try? ModelService.endpoint(addressOrDefault))?.absoluteString ?? addressOrDefault }
 
     /// The listed service the address belongs to; nil for an address typed by hand.
@@ -206,6 +214,9 @@ struct DirectAccessPage: View {
                         SecureField(hasKey ? "输入新的 API Key 以替换" : "sk-…", text: $key)
                             .noAutomaticCapitalization().autocorrectionDisabled().chatInput()
                             .accessibilityLabel("API Key").accessibilityIdentifier("directApiKey")
+                    }
+                    if let savedBase, savedBase != service, !hasKey, key.isEmpty {
+                        Toggle("沿用已保存的密钥", isOn: $reuseKey).padding(.horizontal, 16)
                     }
                     field(String(localized: "服务商")) {
                         Menu {
@@ -278,7 +289,7 @@ struct DirectAccessPage: View {
                 }
                 if providerID != nil {
                     SettingsCard {
-                        Button(action: remove) {
+                        Button { confirmingRemoval = true } label: {
                             SettingsRowLabel(symbol: "trash", title: String(localized: "删除这个 API Key"), danger: true, chevron: false).padding(.horizontal, 16)
                         }.buttonStyle(.plain).accessibilityIdentifier("directRemove")
                     }
@@ -297,8 +308,11 @@ struct DirectAccessPage: View {
         .foregroundStyle(ChatColors.ink)
         .background(ChatColors.canvas.ignoresSafeArea())
         .navigationTitle(providerID == nil ? "添加 API Key" : "编辑 API Key").settingsNavigationTitle()
+        .confirmationDialog("删除这个 API Key", isPresented: $confirmingRemoval, titleVisibility: .visible) {
+            Button("删除", role: .destructive, action: remove)
+        } message: { Text(verbatim: savedBase ?? "") }
         .onAppear(perform: load)
-        .onChange(of: address) { _, _ in refreshKeyState() }
+        .onChange(of: address) { _, _ in reuseKey = false; refreshKeyState() }
         .sheet(item: $choices, onDismiss: {
             guard saveAfterPick else { return }
             saveAfterPick = false
@@ -357,7 +371,7 @@ struct DirectAccessPage: View {
         var models: [String] = []
         var problem: String?
         let typed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        let token = typed.isEmpty ? ((try? Vault.read(url.absoluteString)) ?? "") : typed
+        let token = typed.isEmpty ? ((try? savedKey(for: url.absoluteString)) ?? "") : typed
         if token.isEmpty { problem = Self.keyRequired }
         else {
             do {
@@ -389,21 +403,17 @@ struct DirectAccessPage: View {
         let old = list.first { $0.id == providerID }
         guard !list.contains(where: { $0.base == service && $0.id != providerID }) else { issue = Self.duplicate; return }
         let typed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !typed.isEmpty || ((try? Vault.read(service)) ?? "").isEmpty == false else { issue = Self.keyRequired; return }
+        let effective = typed.isEmpty ? ((try? savedKey(for: service)) ?? "") : typed
+        guard !effective.isEmpty else { issue = Self.keyRequired; return }
         let rawWindow = windowText.trimmingCharacters(in: .whitespacesAndNewlines)
         let window = rawWindow.isEmpty ? nil : Self.parseTokens(rawWindow)
         if !rawWindow.isEmpty, window == nil { contextError = Self.tokenInvalid; return }
         let chosen = selection.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !chosen.isEmpty else { Task { await pickModel(thenSave: true) }; return }
-        do { if !typed.isEmpty { try Vault.save(typed, account: service) } }
-        catch { issue = error.localizedDescription; return }
-        // A moved endpoint takes its key along when no new one was typed.
-        if let old, old.base != service {
-            if typed.isEmpty, ((try? Vault.read(service)) ?? "").isEmpty, let carried = try? Vault.read(old.base), !carried.isEmpty {
-                try? Vault.save(carried, account: service)
-            }
-            try? Vault.save("", account: old.base)
-        }
+        do {
+            if !typed.isEmpty || old?.base != service { try Vault.save(effective, account: service) }
+            if let old, old.base != service { try Vault.save("", account: old.base) }
+        } catch { issue = error.localizedDescription; return }
         UserDefaults.standard.set(window, forKey: ModelBudget.key(service: service, model: chosen) + ".custom")
         let entry = ThirdPartyProvider(id: old?.id ?? ThirdPartyProviders.newID(in: list), base: service, model: chosen)
         if let index = list.firstIndex(where: { $0.id == entry.id }) { list[index] = entry } else { list.append(entry) }

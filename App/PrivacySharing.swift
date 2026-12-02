@@ -9,6 +9,12 @@ struct PrivacySettingsPage: View {
 
     var body: some View {
         SettingsList {
+            #if APP_STORE
+            Section {
+                Link("隐私政策", destination: StoreDataConsent.policyURL)
+                Button("撤销 AI 数据共享授权") { UserDefaults.standard.removeObject(forKey: StoreDataConsent.grantsKey) }
+            }
+            #endif
             Section("分享") {
                 NavigationLink { SharedLinksView() } label: {
                     SettingsRowLabel(title: String(localized: "我的分享链接"),
@@ -295,7 +301,7 @@ struct ProfileImportPage: View {
                 #endif
             } footer: {
                 #if os(iOS)
-                Text(host == nil ? String(localized: "连接设备后才能导入。") : String(localized: "导入到：") + (hostLabel ?? String(localized: "当前设备")))
+                if host == nil { Text("连接设备后才能导入。") }
                 #endif
             }.listRowBackground(ChatColors.chip)
             if let preview, preview.input == text, host.map(ObjectIdentifier.init) == preview.host {
@@ -488,3 +494,41 @@ struct ProfileRestorePointsPage: View {
         }
     }
 }
+
+#if APP_STORE
+@MainActor
+enum StoreDataConsent {
+    static let grantsKey = "storeModelSharingOrigins.v1"
+    static let policyURL = URL(string: "https://pallas-agent.pages.dev/privacy")!
+    private static var pending: [String: Task<Bool, Never>] = [:]
+
+    static func model(_ recipient: String) async -> Bool {
+        let defaults = UserDefaults.standard
+        if defaults.stringArray(forKey: grantsKey)?.contains(recipient) == true { return true }
+        if let task = pending[recipient] { return await task.value }
+        let task = Task { @MainActor in
+            let allowed = await ask(title: recipient, message: String(localized: "允许向此服务发送对话、附件、图片和工具结果以生成回复？"))
+            if allowed {
+                var grants = defaults.stringArray(forKey: grantsKey) ?? []
+                grants.append(recipient)
+                defaults.set(grants, forKey: grantsKey)
+            }
+            return allowed
+        }
+        pending[recipient] = task
+        defer { pending[recipient] = nil }
+        return await task.value
+    }
+
+    static func ask(title: String, message: String) async -> Bool {
+        guard !Task.isCancelled, let presenter = await AppleData.settledPresenter(),
+              !(presenter is UIAlertController), presenter.viewIfLoaded?.window != nil else { return false }
+        return await withCheckedContinuation { answer in
+            let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: String(localized: "取消"), style: .cancel) { _ in answer.resume(returning: false) })
+            alert.addAction(UIAlertAction(title: String(localized: "允许"), style: .default) { _ in answer.resume(returning: true) })
+            presenter.present(alert, animated: true)
+        }
+    }
+}
+#endif

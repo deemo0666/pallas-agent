@@ -22,8 +22,9 @@ enum SkillInstall {
     }
 
     /// A download unpacked into a scratch folder; remove it with `discard` when done.
-    struct Staged: Equatable {
+    struct Staged: Equatable, Identifiable {
         let scratch: URL
+        var id: URL { scratch }
         let found: [Found]
         let source: String
 
@@ -76,11 +77,21 @@ enum SkillInstall {
         guard let url = URL(string: "https://codeload.github.com/\(source.owner)/\(source.repo)/tar.gz/\(ref)") else {
             throw Failure(message: String(localized: "无法识别这个 GitHub 链接。"))
         }
-        let (file, response) = try await URLSession.shared.download(for: URLRequest(url: url, timeoutInterval: 60))
-        defer { try? FileManager.default.removeItem(at: file) }
+        let data: Data, response: URLResponse
+        do {
+            (data, response) = try await BoundedHTTP.data(for: URLRequest(url: url, timeoutInterval: 60),
+                                                          limit: PluginArchive.maxArchive, followHTTPSRedirects: true)
+        } catch BoundedTransferError.tooLarge {
+            throw Failure(message: String(localized: "压缩包超过 64 MB。"))
+        } catch {
+            throw Failure(message: String(localized: "暂时连不上 GitHub，请稍后重试。"))
+        }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 404 { throw Failure(message: String(localized: "GitHub 上找不到这个地址。检查链接后再试。")) }
         guard status == 200 else { throw Failure(message: String(localized: "暂时连不上 GitHub，请稍后重试。")) }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".tgz")
+        try data.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
         let name = source.owner + "/" + source.repo + (source.path.isEmpty ? "" : "/" + source.path)
         return try await Task.detached(priority: .userInitiated) {
             try stage(archive: file, subpath: source.path, source: name, root: root)
@@ -213,6 +224,8 @@ enum SkillInstall {
 /// 「安装技能」：GitHub 链接或压缩包 → 勾选 → 装进本机。
 struct SkillInstallSheet: View {
     let root: URL
+    /// Skills 添加插件 already found in a link or file: the sheet opens on picking them.
+    var initial: SkillInstall.Staged? = nil
     let installed: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var link = ""
@@ -281,6 +294,7 @@ struct SkillInstallSheet: View {
         .desktopSheet(width: 520, height: 400)
         .interactiveDismissDisabled(working)
         .onDisappear { staged?.discard() }
+        .onAppear { if let initial, staged == nil { show(initial) } }
     }
 
     private func toggle(_ name: String) {

@@ -40,10 +40,12 @@ enum ChatColors {
     /// 主操作（新对话、发送、选中的筛选、完成）：始终是墨色，不随主题配色变。
     static let primary = adaptive(0x202633, 0xe1e5ec)
     static let onPrimary = adaptive(0xffffff, 0x1c2029)
-    /// 设置、侧栏、全部功能的纯色页面底（聊天页仍用 `canvas`）。
+    /// 设置、侧栏、Library 的纯色页面底（聊天页仍用 `canvas`）。
     static let page = adaptive(0xf2f3f7, 0x1b1f27)
     /// 行内图标的底。
     static let tile = adaptive(0xeceef3, 0x353c49)
+    /// 无痕旁聊's page: a muted violet, so it is plain at a glance that this one is not kept.
+    static let incognito = adaptive(0xe6e2ee, 0x221d29)
     /// 选中行的底：正文色 8%（深色 10%）。
     static let selected = adaptive(0x202633, 0xe1e5ec, lightAlpha: 0.08, darkAlpha: 0.1)
     /// 分段控件的灰底和选中段。

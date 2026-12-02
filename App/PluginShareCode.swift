@@ -5,6 +5,7 @@
 // 分享码出现在 `dshlocal://share/plugin?p=`、二维码和 `.dshlocal` 文件
 // （`{"dshlocal":1,"kind":"plugin","name":…,"code":…}`）里，只在本机解码。
 
+import Compression
 import CryptoKit
 import Foundation
 
@@ -70,14 +71,14 @@ enum PluginShareCode {
 
     static let maxBody = 1024 * 1024
     static let maxFile = 8 * 1024 * 1024
-    private static let namePattern = #"\A(?:@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*\z"#
+    static let namePattern = #"\A(?:@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*\z"#
     private static let semver = #"\A(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\z"#
     private static let integrityPattern = #"\Asha(?:256|384|512)-[A-Za-z0-9+/]+=*\z"#
     private static let githubShort = #"\Agithub:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[^\s&#]+(?:&path:/[^\s&#]+)?\z"#
     private static let githubURL = #"\Agit\+https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?#[^\s&#]+(?:&path:/[^\s&#]+)?\z"#
     private static let gitURL = #"\Agit\+https://[A-Za-z0-9.-]+(?::\d+)?/[^\s#?]+#[^\s&#]+(?:&path:/[^\s&#]+)?\z"#
 
-    private static func matches(_ value: String, _ pattern: String) -> Bool {
+    static func matches(_ value: String, _ pattern: String) -> Bool {
         value.range(of: pattern, options: .regularExpression) != nil
     }
 
@@ -97,6 +98,39 @@ enum PluginShareCode {
         return try plugin(from: root)
     }
 
+    /// Streaming raw DEFLATE decoder that stops immediately past `limit` bytes (zip-bomb guard).
+    static func inflateRaw(_ data: Data, limit: Int) -> Data? {
+        guard !data.isEmpty else { return Data() }
+        let stream = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+        defer { stream.deallocate() }
+        guard compression_stream_init(stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else { return nil }
+        defer { compression_stream_destroy(stream) }
+        let chunkSize = 64 * 1024
+        let scratch = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        defer { scratch.deallocate() }
+        var output = Data()
+        return data.withUnsafeBytes { raw -> Data? in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            stream.pointee.src_ptr = base
+            stream.pointee.src_size = data.count
+            while true {
+                stream.pointee.dst_ptr = scratch
+                stream.pointee.dst_size = chunkSize
+                let status = compression_stream_process(stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                let produced = chunkSize - stream.pointee.dst_size
+                if produced > 0 {
+                    if output.count + produced > limit { return nil }
+                    output.append(scratch, count: produced)
+                }
+                switch status {
+                case COMPRESSION_STATUS_END: return output
+                case COMPRESSION_STATUS_OK: continue
+                default: return nil
+                }
+            }
+        }
+    }
+
     /// The inflated JSON bytes of a code, checksum verified.
     static func inflate(_ code: String) throws -> Data {
         let parts = code.split(separator: ".", omittingEmptySubsequences: false)
@@ -105,7 +139,7 @@ enum PluginShareCode {
               let packed = base64URL(String(parts[0])), let check = base64URL(String(parts[1])), check.count == 6 else {
             throw Failure(kind: .damaged)
         }
-        guard packed.count <= maxBody, let body = try? (packed as NSData).decompressed(using: .zlib) as Data,
+        guard packed.count <= maxBody, let body = inflateRaw(packed, limit: maxBody),
               body.count <= maxBody else { throw Failure(kind: .damaged) }
         guard Data(SHA256.hash(data: body).prefix(6)) == check else { throw Failure(kind: .damaged) }
         return body
@@ -151,20 +185,58 @@ enum PluginShareCode {
     /// What a pasted text, scanned code, or opened link holds.
     enum Found: Equatable {
         case code(String)
-        /// A market page link: look the package up in the plugin market.
+        /// A package name: the plugin market's entry, else npm's latest version.
         case market(String)
+        /// A plugin market page, `dshfind.com/<lang>/plugins/<owner>/<repo>`.
+        case page(owner: String, repo: String)
+        /// A GitHub repository or folder: the skills in it, or the market plugin it publishes.
+        case gitHub(SkillInstall.GitHubSource)
     }
 
-    /// Finds a plugin share in `text`: a `dshlocal://` link, `.dshlocal` JSON, or a bare code.
+    /// Finds a plugin in `text`: a `dshlocal://`, plugin market, npm or GitHub link, `.dshlocal`
+    /// JSON, a share code, or a bare package name.
     static func find(_ text: String) -> Found? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8), let code = try? fileCode(data) { return .code(code) }
-        for token in trimmed.split(whereSeparator: { $0.isWhitespace || $0.isNewline }) {
-            if let url = URL(string: String(token)), let found = link(url) { return found }
+        let tokens = trimmed.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).map(String.init)
+        for token in tokens {
+            if let url = URL(string: token), let found = link(url) ?? web(url) { return found }
+        }
+        for token in tokens where token.lowercased().hasPrefix("dshfind.com/") || token.lowercased().hasPrefix("www.npmjs.com/") || token.lowercased().hasPrefix("npmjs.com/") || token.lowercased().hasPrefix("github.com/") {
+            if let url = URL(string: "https://" + token), let found = web(url) { return found }
         }
         // Shaped like a share code (two base64url parts): `decode` then says whether it is damaged.
         if trimmed.wholeMatch(of: /[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}/) != nil { return .code(trimmed) }
-        return nil
+        guard tokens.count == 1 else { return nil }
+        if matches(trimmed, namePattern) { return .market(trimmed) }
+        return SkillInstall.gitHub(trimmed).map { .gitHub($0) }
+    }
+
+    /// Plugin market pages, npm package pages and GitHub links.
+    static func web(_ url: URL) -> Found? {
+        guard url.scheme?.lowercased() == "https", var host = url.host?.lowercased() else { return nil }
+        if host.hasPrefix("www.") { host = String(host.dropFirst(4)) }
+        let path = url.pathComponents.filter { $0 != "/" }
+        switch host {
+        case "dshfind.com":
+            guard let at = path.firstIndex(of: "plugins"), path.count > at + 2 else { return nil }
+            return .page(owner: path[at + 1], repo: path[at + 2])
+        case "npmjs.com":
+            guard path.first == "package", path.count >= 2 else { return nil }
+            let name = path[1].hasPrefix("@") && path.count >= 3 ? path[1] + "/" + path[2] : path[1]
+            return matches(name, namePattern) ? .market(name) : nil
+        case "github.com":
+            return SkillInstall.gitHub(url.absoluteString).map { .gitHub($0) }
+        default:
+            return nil
+        }
+    }
+
+    /// The link a person shares for a market plugin: its plugin market page, which opens anywhere.
+    static func shareURL(_ plugin: HostMarketPlugin) -> URL {
+        if let page = plugin.homepage.flatMap(URL.init(string:)), case .page? = web(page) { return page }
+        let name = plugin.name.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? plugin.name
+        return URL(string: "dshlocal://market/" + name) ?? URL(string: "dshlocal://market")!
     }
 
     /// `dshlocal://share/plugin?p=<code>` and `dshlocal://market/<name>`.
@@ -244,8 +316,8 @@ struct NpmVersionFacts: Equatable {
         }
         var request = URLRequest(url: url, timeoutInterval: 8)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200, data.count < 4 * 1024 * 1024,
+        guard let (data, response) = try? await BoundedHTTP.data(for: request, limit: 4 * 1024 * 1024, followHTTPSRedirects: true),
+              (response as? HTTPURLResponse)?.statusCode == 200,
               let root = try? JSONSerialization.jsonObject(with: data) as? Object, let dist = root["dist"] as? Object,
               let actual = dist["integrity"] as? String else { return Self(check: .unverifiable, unpackedSize: nil, publisher: nil) }
         return Self(check: actual == expected ? .verified : .mismatch, unpackedSize: dist["unpackedSize"] as? Int,
@@ -388,7 +460,7 @@ enum PluginArchive {
             let name = String(decoding: data[(data.startIndex + at + 46)..<(data.startIndex + at + 46 + nameLength)], as: UTF8.self)
             at += 46 + nameLength + extra + comment
             guard flags & 1 == 0 else { throw Failure(message: String(localized: "不支持加密的 ZIP。")) }
-            if made == 3, mode & 0o170000 == 0o120000 {
+            if (made == 3 || made == 19), mode & 0o170000 == 0o120000 {
                 if writer.skipLinks { continue }
                 throw Failure(message: String(localized: "插件包内含符号链接，无法导入。"))
             }
@@ -401,8 +473,15 @@ enum PluginArchive {
             switch method {
             case 0: contents = raw
             case 8:
-                guard size <= maxUnpacked else { throw Failure(message: String(localized: "解压后超过 160 MB。")) }
-                contents = size == 0 ? Data() : (try? (raw as NSData).decompressed(using: .zlib) as Data) ?? Data()
+                let remaining = max(0, maxUnpacked - writer.bytes)
+                guard size <= remaining else { throw Failure(message: String(localized: "解压后超过 160 MB。")) }
+                if size == 0 {
+                    contents = Data()
+                } else if let inflated = PluginShareCode.inflateRaw(raw, limit: remaining) {
+                    contents = inflated
+                } else {
+                    throw Failure(message: String(localized: "解压后超过 160 MB。"))
+                }
             default: throw Failure(message: String(localized: "ZIP 使用了不支持的压缩方式。"))
             }
             guard contents.count == size, CRC32.checksum(contents) == crc else { throw broken }
@@ -429,9 +508,13 @@ enum PluginArchive {
         let trailer = bytes.count - 8
         let crc = UInt32(bytes[trailer]) | UInt32(bytes[trailer + 1]) << 8 | UInt32(bytes[trailer + 2]) << 16 | UInt32(bytes[trailer + 3]) << 24
         let size = Int(bytes[trailer + 4]) | Int(bytes[trailer + 5]) << 8 | Int(bytes[trailer + 6]) << 16 | Int(bytes[trailer + 7]) << 24
-        guard size <= maxUnpacked + 64 * 1024 * 1024 else { throw Failure(message: String(localized: "解压后超过 160 MB。")) }
-        guard let body = try? (data.subdata(in: (data.startIndex + at)..<(data.startIndex + trailer)) as NSData).decompressed(using: .zlib) as Data,
-              body.count & 0xFFFFFFFF == size, CRC32.checksum(body) == crc else { throw broken }
+        let gunzipLimit = maxUnpacked + 64 * 1024 * 1024
+        guard size <= gunzipLimit else { throw Failure(message: String(localized: "解压后超过 160 MB。")) }
+        let compressed = data.subdata(in: (data.startIndex + at)..<(data.startIndex + trailer))
+        guard let body = PluginShareCode.inflateRaw(compressed, limit: gunzipLimit) else {
+            throw Failure(message: String(localized: "解压后超过 160 MB。"))
+        }
+        guard body.count & 0xFFFFFFFF == size, CRC32.checksum(body) == crc else { throw broken }
         return body
     }
 
@@ -459,9 +542,14 @@ enum PluginArchive {
                 if !prefix.isEmpty { name = prefix + "/" + name }
             }
             let start = at + 512
-            guard start + size <= data.count else { throw broken }
-            let body = data.subdata(in: (data.startIndex + start)..<(data.startIndex + start + size))
-            at = start + (size + 511) / 512 * 512
+            let (end, endOverflow) = start.addingReportingOverflow(size)
+            guard !endOverflow, size <= maxUnpacked, end <= data.count else { throw broken }
+            let body = data.subdata(in: (data.startIndex + start)..<(data.startIndex + end))
+            let (padded, padOverflow) = size.addingReportingOverflow(511)
+            guard !padOverflow else { throw broken }
+            let (nextAt, nextOverflow) = start.addingReportingOverflow((padded / 512) * 512)
+            guard !nextOverflow else { throw broken }
+            at = nextAt
             if let pending = longName { name = pending; longName = nil }
             switch type {
             case UInt8(ascii: "0"), 0, UInt8(ascii: "7"): try writer.file(name, body)
@@ -498,5 +586,28 @@ enum CRC32 {
             for byte in buffer { crc = table[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8) }
         }
         return crc ^ 0xFFFFFFFF
+    }
+}
+
+extension SharedPlugin {
+    /// npm's latest version of `name`, pinned with its integrity the way a share pins it.
+    static func npmLatest(_ name: String) async throws -> SharedPlugin {
+        guard let escaped = name.replacingOccurrences(of: "/", with: "%2F").addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "https://registry.npmjs.org/" + escaped + "/latest") else { throw HostError(String(localized: "没有找到「\(name)」。")) }
+        var request = URLRequest(url: url, timeoutInterval: 20)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let data: Data, response: URLResponse
+        do { (data, response) = try await BoundedHTTP.data(for: request, limit: 4 * 1024 * 1024, followHTTPSRedirects: true) }
+        catch { throw HostError(String(localized: "连不上 npm，请检查网络后重试。")) }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 404 { throw HostError(String(localized: "没有找到「\(name)」。")) }
+        guard status == 200, let root = try? JSONSerialization.jsonObject(with: data) as? Object,
+              let version = root["version"] as? String, let integrity = (root["dist"] as? Object)?["integrity"] as? String else {
+            throw HostError(String(localized: "npm 暂时不可用，请稍后重试。"))
+        }
+        let author = ((root["_npmUser"] as? Object)?["name"] as? String) ?? ((root["author"] as? Object)?["name"] as? String) ?? root["author"] as? String
+        return SharedPlugin(name: name, source: .npm, spec: name + "@" + version, version: version,
+                            integrity: integrity.split(separator: " ").first.map(String.init), title: HostPanelFormat.localized((root["dsh"] as? Object)?["title"]),
+                            author: author, summary: root["description"] as? String)
     }
 }

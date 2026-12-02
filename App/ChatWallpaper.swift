@@ -10,6 +10,7 @@ import AppKit
 final class WallpaperStore: ObservableObject {
     static let shared = WallpaperStore()
     private let file: URL
+    private var loaded = false
     @Published private(set) var image: PlatformImage?
 
     init(directory: URL? = nil) {
@@ -17,9 +18,20 @@ final class WallpaperStore: ObservableObject {
         #if os(macOS)
         let location = directory ?? support.appending(path: Bundle.main.bundleIdentifier ?? "pallas.mac")
         file = location.appending(path: "chat-wallpaper.jpg")
-        image = NSImage(contentsOf: file)
         #else
         file = (directory ?? support).appending(path: "chat-wallpaper.jpg")
+        #endif
+        if directory != nil || UserDefaults.standard.bool(forKey: "wallpaperEnabled") {
+            ensureLoaded()
+        }
+    }
+
+    func ensureLoaded() {
+        guard !loaded else { return }
+        loaded = true
+        #if os(macOS)
+        image = NSImage(contentsOf: file)
+        #else
         image = UIImage(contentsOfFile: file.path)
         #endif
     }
@@ -49,9 +61,11 @@ final class WallpaperStore: ObservableObject {
                                                 attributes: [.posixPermissions: 0o700])
         #if os(macOS)
         try bytes.write(to: file, options: .atomic)
+        loaded = true
         image = NSImage(data: bytes)
         #else
         try bytes.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        loaded = true
         image = UIImage(data: bytes)
         #endif
     }
@@ -84,7 +98,7 @@ struct WallpaperCanvas: View {
                 .blur(radius: blur, opaque: true)
                 .position(x: size.width / 2 + extra.width * x, y: size.height / 2 + extra.height * y)
                 .frame(width: size.width, height: size.height).clipped()
-                .overlay((scheme == .dark ? Color.black : Color.white).opacity(veiled ? 0.52 + 0.42 * veil : 0))
+                .overlay((scheme == .dark ? Color.black : Color.white).opacity(veiled ? 0.81 + 0.17 * min(1, max(0, veil)) : 0))
         }.accessibilityHidden(true)
     }
 }
@@ -107,6 +121,8 @@ struct ChatWallpaper: View {
                 WallpaperCanvas(image: image, zoom: zoom, x: x, y: y, blur: blur, veil: scheme == .dark ? dark : light)
             }
         }.allowsHitTesting(false)
+            .onAppear { if enabled { store.ensureLoaded() } }
+            .onChange(of: enabled) { _, on in if on { store.ensureLoaded() } }
     }
 }
 
@@ -124,6 +140,7 @@ private struct WallpaperPhoto: Transferable {
 /// launch screen's card, same grid); where the picture sits, how soft and how calm, replace it,
 /// preview it.
 struct WallpaperSettings: View {
+    @State private var previewWidth: CGFloat = 96
     var notify: (String) -> Void = { _ in }
     /// The stored blur is a radius; the slider shows it as a share of this.
     static let maxBlur = 16.0
@@ -149,6 +166,7 @@ struct WallpaperSettings: View {
 
     var body: some View {
         controls
+        .onAppear { store.ensureLoaded() }
         .photosPicker(isPresented: $photos, selection: $photo, matching: .images, preferredItemEncoding: .compatible)
         .onChange(of: photo) { _, item in
             guard let item, !importing else { return }
@@ -246,17 +264,19 @@ struct WallpaperSettings: View {
         let on = enabled && store.image != nil
         return VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 2) {
-                ThemePhone(label: String(localized: "默认"), width: ThemePhoneMetrics.width, aspect: ThemePhoneMetrics.aspect, selected: !on) {
+                ThemePhone(label: String(localized: "默认"), width: previewWidth, aspect: ThemePhoneMetrics.aspect, selected: !on) {
                     enabled = false
                 } screen: {
                     ZStack { ChatColors.canvas; WallpaperSketch() }
                 }.accessibilityIdentifier("defaultWallpaper")
-                ThemePhone(label: String(localized: "自定义"), width: ThemePhoneMetrics.width, aspect: ThemePhoneMetrics.aspect, selected: on) {
+                ThemePhone(label: String(localized: "自定义"), width: previewWidth, aspect: ThemePhoneMetrics.aspect, selected: on) {
                     if store.image == nil { photos = true } else { enabled = true }
                 } screen: {
                     customScreen
                 }.accessibilityIdentifier("customWallpaper")
-            }.frame(maxWidth: .infinity).padding(.horizontal, 11).padding(.top, 11).padding(.bottom, 16)
+            }.frame(maxWidth: .infinity)
+                .onGeometryChange(for: CGFloat.self) { min(160, max(1, ($0.size.width - 24) / 3)) } action: { previewWidth = $0 }
+                .padding(.horizontal, 11).padding(.top, 11).padding(.bottom, 16)
             if on {
                 ThemeRow(String(localized: "调整位置")) { crop = true }
                     .accessibilityValue("\(Int((zoom * 100).rounded()))%")
@@ -272,7 +292,7 @@ struct WallpaperSettings: View {
     @ViewBuilder private var customScreen: some View {
         ZStack {
             if let image = store.image {
-                let scale = ThemePhoneMetrics.width / max(1, UIScreen.main.bounds.width)
+                let scale = previewWidth / 390
                 WallpaperCanvas(image: image, zoom: zoom, x: x, y: y, blur: blur * scale, veil: scheme == .dark ? dark : light)
                 WallpaperSketch()
             } else {
@@ -414,7 +434,7 @@ private struct WallpaperPreview: View {
                 HStack {
                     Text("给 Pallas Agent 发消息…").font(.body).foregroundStyle(ChatColors.muted).lineLimit(1).padding(.leading, 20)
                     Spacer(minLength: 8)
-                    Image(systemName: "arrow.up").font(.system(size: 18, weight: .medium)).foregroundStyle(.white)
+                    Image(systemName: "arrow.up").font(.system(size: 18, weight: .medium)).foregroundStyle(ChatColors.onAccent)
                         .frame(width: 36, height: 36).background(.tint, in: Circle()).padding(.trailing, 8)
                 }.frame(height: 52).chatCapsule().padding(.horizontal, 12).padding(.bottom, 12)
             }
@@ -503,9 +523,9 @@ private struct WallpaperCrop: View {
                     Text("拖动、双指缩放").font(.subheadline.weight(.medium)).foregroundStyle(ChatColors.ink).padding(.leading, 18).padding(.trailing, 10)
                     Rectangle().fill(ChatColors.line).frame(width: 1, height: 16)
                     Button(action: reset) {
-                        Text("复原").font(.subheadline.weight(.medium)).foregroundStyle(.tint).padding(.leading, 12).padding(.trailing, 18).frame(height: 40)
+                        Text("复原").font(.subheadline.weight(.medium)).foregroundStyle(.tint).padding(.leading, 12).padding(.trailing, 18).frame(minHeight: 44)
                     }.buttonStyle(.plain)
-                }.frame(height: 40).chatCapsule().padding(.bottom, 20)
+                }.frame(minHeight: 44).chatCapsule().padding(.horizontal, 12).padding(.bottom, 20)
             }
             #endif
         }

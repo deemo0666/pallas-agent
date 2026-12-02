@@ -1,7 +1,12 @@
 // run_shortcut: the person's own shortcuts in the Shortcuts app. See prompts/index.cjs.
+// Phone control is not in Pallas Core, which keeps this first value.
+let notTheScreen = '';
 module.exports = {
+  timedOut: 'internal_error: The app did not answer in time.',
+  cancelled: 'shortcut_request_cancelled: The shortcut request was cancelled.',
+  tooLong: 'The shortcut name or input is too long.',
   system: `# The person's shortcuts
-run_shortcut runs a shortcut the person made in the Shortcuts app, by its exact name, and returns what the shortcut outputs. Apps that offer Shortcuts actions do their work this way without opening their screens, so when the task is something an app does through a shortcut the person has, run that shortcut instead of operating the phone screen with iphone_screen. Use phone control only when no shortcut fits.
+run_shortcut runs a shortcut the person made in the Shortcuts app, by its exact name, and returns what the shortcut outputs. Apps that offer Shortcuts actions do their work this way without opening their screens, so when the task is something an app does through a shortcut the person has, run that shortcut${notTheScreen}.
 You cannot list the person's shortcuts: use only names the person gave you or that MEMORY records. When the person tells you about one of their shortcuts ("I have a shortcut called Log Expense that …"), save its exact name and what it does to MEMORY with the memory tool (this is an exception to only saving on request); fix the entry if a run reports the shortcut was not found. If no recorded shortcut fits, you may suggest the person make one with the app's action in the Shortcuts app and tell you its name.
 Running a shortcut switches to the Shortcuts app and comes back to Pallas Agent when it finishes. A shortcut can send messages, spend money or change data like any app; ask first the same way you would before doing that yourself.`,
 

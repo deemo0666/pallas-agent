@@ -7,8 +7,12 @@ struct HostError: LocalizedError {
     let detail: String?
     /// `detail` is protocol wording for logs and diagnostics; pages do not show it to the person.
     let internalDetail: Bool
-    init(_ message: String, code: String? = nil, detail: String? = nil, internalDetail: Bool = false) {
+    /// Data a tool's error carries for the model and the person alike, untranslated: the step on the
+    /// screen, a device's name, a file (`ToolErrors`).
+    let subject: String?
+    init(_ message: String, code: String? = nil, detail: String? = nil, internalDetail: Bool = false, subject: String? = nil) {
         self.message = message.hostLocalized; self.code = code; self.detail = detail?.hostLocalized; self.internalDetail = internalDetail
+        self.subject = subject
     }
     var errorDescription: String? { message }
 
@@ -78,14 +82,17 @@ final class Harness {
         guard let url = parts.url else { throw HostError(String(localized: "主机地址无效。")) }
         root = url
         self.managedEngineHome = managedEngineHome
-        let config = URLSessionConfiguration.ephemeral
-        config.urlCache = nil
+        let config = URLSessionConfiguration.forPallasConnection(to: url)
         http = URLSession(configuration: config, delegate: RedirectPolicy(), delegateQueue: nil)
     }
 
     private var closed = false
 
     /// The app owns the runtime and manages its model credentials.
+    /// Another device's conversation opens with only its newest messages; older ones come a page at a time when the
+    /// person asks (「加载更早的」, Conversation.olderPage).
+    static let otherDevicePage = 15
+
     var usesEmbeddedEngine: Bool {
         #if os(iOS)
         EmbeddedEngine.shared.owns(self)
@@ -101,6 +108,15 @@ final class Harness {
         managedEngineHome
         #endif
     }
+
+    /// File tools run on the connected engine. A remote computer can be viewed from a phone.
+    var runsOnHandheld: Bool {
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        usesEmbeddedEngine && !ProcessInfo.processInfo.isiOSAppOnMac
+        #else
+        false
+        #endif
+    }
     private func wire(_ kind: HostError.Wire, _ technical: String, code: String? = nil) -> HostError {
         HostError.wire(kind, technical, local: usesEmbeddedEngine, code: code)
     }
@@ -109,6 +125,17 @@ final class Harness {
 
     private func requireOpen() throws {
         guard !closed else { throw HostError(String(localized: "连接已关闭。"), code: "connection-closed") }
+    }
+
+    /// Whether the host still answers a WebSocket ping within `timeout`. After the app was away, a link
+    /// that iOS or the network dropped without a word can look open until a write fails.
+    func answersPing(within timeout: TimeInterval) async -> Bool {
+        guard !closed, let socket else { return false }
+        return await withCheckedContinuation { done in
+            let answer = PingAnswer(done)
+            socket.sendPing { error in answer.finish(error == nil) }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { answer.finish(false) }
+        }
     }
 
     func close() {
@@ -151,8 +178,9 @@ final class Harness {
             do {
                 while !Task.isCancelled {
                     let message = try await stream.receive()
+                    let packet = try await Self.decodePacket(message, local: self?.usesEmbeddedEngine ?? false)
                     guard let self else { return }
-                    try self.route(message)
+                    self.routePacket(packet)
                 }
             } catch {
                 guard let self else { return }
@@ -183,7 +211,7 @@ final class Harness {
             target = id
         }
         let channel = try await stream("session/follow", args: ["request": [
-            "address": ["kind": "session", "sessionId": target], "assistantStream": true, "maxMessages": 100]])
+            "address": ["kind": "session", "sessionId": target], "assistantStream": true, "maxMessages": usesEmbeddedEngine ? 100 : Self.otherDevicePage]])
         do {
             let snapshot = try await channel.next()
             try Task.checkCancellation()
@@ -258,7 +286,7 @@ final class Harness {
         return result["value"] ?? NSNull()
     }
 
-    func upload(file: URL) async throws -> HostFileReference {
+    func upload(file: URL, sourceBookmark: Data? = nil) async throws -> HostFileReference {
         try requireOpen()
         var path = URLComponents(url: root.appending(path: "api/session/uploadFileBinary"), resolvingAgainstBaseURL: false)!
         path.queryItems = [.init(name: "sessionId", value: sessionID), .init(name: "name", value: file.lastPathComponent)]
@@ -269,6 +297,9 @@ final class Harness {
         guard (response as? HTTPURLResponse)?.statusCode == 200, let result = try JSONSerialization.jsonObject(with: data) as? Object,
               result["ok"] as? Bool == true, let value = result["value"] as? Object, let receipt = value["receiptId"] as? String
         else { throw HostError(String(localized: "文件没有传上去，请重试。")) }
+        if let sourceBookmark, let wire = value["file"] as? Object, let id = wire["attachmentId"] as? String {
+            SentFileSource.remember(sourceBookmark, origin: origin, id: id)
+        }
         return .receipt(receipt)
     }
 
@@ -282,24 +313,27 @@ final class Harness {
         guard receipt["accepted"] as? Bool == true else { throw HostError(String(localized: "没收到确认，消息可能没发出去。")) }
     }
 
-    private func route(_ message: URLSessionWebSocketTask.Message) throws {
+    private nonisolated static func decodePacket(_ message: URLSessionWebSocketTask.Message, local: Bool) async throws -> Object {
         let data: Data
         switch message {
         case .string(let text): data = Data(text.utf8)
         case .data(let bytes): data = bytes
-        @unknown default: throw wire(.garbled, "unknown websocket message type")
+        @unknown default: throw HostError(HostError.Wire.garbled.text(local: local), detail: "unknown websocket message type", internalDetail: true)
         }
         let start = DispatchTime.now().uptimeNanoseconds
         let parsed = try JSONSerialization.jsonObject(with: data) as? Object
         if data.count > 100_000 { ImageTiming.log("ws-decode", start: start, "bytes=\(data.count)") }
-        guard let packet = parsed, packet["streamId"] is String else { throw wire(.garbled, "packet without streamId") }
-        routePacket(packet)
+        guard let packet = parsed, packet["streamId"] is String else {
+            throw HostError(HostError.Wire.garbled.text(local: local), detail: "packet without streamId", internalDetail: true)
+        }
+        return packet
     }
 
     private func routePacket(_ packet: Object) {
         guard let id = packet["streamId"] as? String else { return }
         guard let sink = routes[id] else { return }
-        if packet["type"] as? String == "item", let value = packet["value"] as? Object {
+        // A stream whose items are lists (`mcpManager/watch`) arrives as `["items": list]`.
+        if packet["type"] as? String == "item", let value = packet["value"] as? Object ?? (packet["value"] as? [Any]).map({ ["items": $0] }) {
             let item = id == interactionID ? ["interaction": value] : value
             if case .dropped = sink.yield(item) {
                 sink.finish(throwing: HostError(String(localized: "消息积压太多，请重新连接。"), detail: "stream buffer full", internalDetail: true))
@@ -354,6 +388,14 @@ final class Harness {
         sessionListing = listing
         defer { if sessionListing == listing { sessionListing = nil } }
         return try await listing.value
+    }
+
+    /// The embedded engine's first page of `session/list`: the `limit` conversations most recently
+    /// active (not blank, not a subagent's) plus every open one, answered from its in-memory index in
+    /// milliseconds (Embedded/patches/zz-workspace-scan.diff). Nil for other hosts, which have no such page.
+    func recentSessionList(_ limit: Int) async throws -> Object? {
+        guard usesEmbeddedEngine else { return nil }
+        return try await rpc("session/list", args: ["_request": ["cursor": "recent:\(limit)"] as Object])
     }
 
     private let imageCache: NSCache<NSString, NSData> = {
@@ -438,7 +480,7 @@ final class Harness {
         catch let error as HostError where ["gateway/arguments-invalid", "gateway/input-invalid"].contains(error.code ?? "") {
             reply = try await fetch(["attachmentId": ref.id])
         }
-        let data = try ImageTiming.measure("verify", "bytes=\(ref.bytes)") { try ref.data(from: reply) }
+        let data = try await Task.detached(priority: .userInitiated) { try ref.data(from: reply) }.value
         imageCache.setObject(data as NSData, forKey: key, cost: data.count)
         return data
     }
@@ -453,7 +495,8 @@ final class Harness {
         return object
     }
 
-    func downloadWorkspaceFile(_ path: String) async throws -> URL {
+    /// [scope] is the conversation whose workspace holds the file; nil for the one open now.
+    func downloadWorkspaceFile(_ path: String, scope: String? = nil, progress: ((Int, Int) -> Void)? = nil) async throws -> URL {
         let name = (path as NSString).lastPathComponent
         guard !["", ".", "..", "/"].contains(name), name.rangeOfCharacter(from: .controlCharacters) == nil else {
             throw HostError(String(localized: "文件名有问题，没能下载。"))
@@ -471,7 +514,7 @@ final class Harness {
             let chunk = 64 * 1024
             while true {
                 try Task.checkCancellation()
-                let args: Object = ["workspaceFileScopeId": sessionID, "path": path, "options": ["range": ["offset": offset, "length": chunk]]]
+                let args: Object = ["workspaceFileScopeId": scope ?? sessionID, "path": path, "options": ["range": ["offset": offset, "length": chunk]]]
                 let result = try await rpcValue("workspaceFiles/readBytes", args: args, responseLimit: 2 * chunk + 32 * 1024)
                 guard let page = result as? Object, let size = page["bytes"] as? Int, size >= 0,
                       let stamp = page["version"] as? String, !stamp.isEmpty, page["offset"] as? Int == offset,
@@ -489,6 +532,7 @@ final class Harness {
                 try output.write(contentsOf: contents)
                 if eof { return file }
                 total = size; version = stamp; offset += contents.count
+                progress?(offset, size)
             }
         } catch {
             try? FileManager.default.removeItem(at: folder)
@@ -537,7 +581,9 @@ final class Harness {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let encodeStart = DispatchTime.now().uptimeNanoseconds
-        request.httpBody = try JSONSerialization.data(withJSONObject: envelope)
+        if method == "session/prompt" {
+            request.httpBody = try await Task.detached(priority: .userInitiated) { try JSONSerialization.data(withJSONObject: envelope) }.value
+        } else { request.httpBody = try JSONSerialization.data(withJSONObject: envelope) }
         if (request.httpBody?.count ?? 0) > 100_000 { ImageTiming.log("json-encode", start: encodeStart, "\(method) bytes=\(request.httpBody?.count ?? 0)") }
         let netStart = DispatchTime.now().uptimeNanoseconds
         let (bytes, response): (Data, URLResponse)
@@ -566,17 +612,12 @@ final class Harness {
         try JSONSerialization.jsonObject(with: data) as? Object
     }
 
-    private nonisolated static func boundedResponse(_ session: URLSession, _ request: URLRequest, limit: Int) async throws -> (Data, URLResponse) {
-        let (stream, response) = try await session.bytes(for: request)
-        defer { stream.task.cancel() }
-        guard response.expectedContentLength <= Int64(limit) else { throw HostError(String(localized: "内容太大，没能读取。")) }
-        var body = Data()
-        if response.expectedContentLength > 0 { body.reserveCapacity(Int(response.expectedContentLength)) }
-        for try await byte in stream {
-            guard body.count < limit else { throw HostError(String(localized: "内容太大，没能读取。")) }
-            body.append(byte)
+    nonisolated static func boundedResponse(_ session: URLSession, _ request: URLRequest, limit: Int) async throws -> (Data, URLResponse) {
+        do {
+            return try await BoundedHTTP.data(for: request, limit: limit, configuration: session.configuration, followHTTPSRedirects: false)
+        } catch BoundedTransferError.tooLarge {
+            throw HostError(String(localized: "内容太大，没能读取。"))
         }
-        return (body, response)
     }
 
     private func rpcResult(_ result: Object, method: String) throws -> Any {
@@ -637,5 +678,20 @@ extension Harness: SessionLogExporting {
         let file = folder.appending(path: "dsh-session-\(safe.isEmpty ? "export" : safe).zip")
         try FileManager.default.moveItem(at: download, to: file)
         return file
+    }
+}
+
+/// Hands back the first of the pong and the timeout; the later one is ignored.
+private final class PingAnswer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done: CheckedContinuation<Bool, Never>?
+    init(_ done: CheckedContinuation<Bool, Never>) { self.done = done }
+    func finish(_ answered: Bool) {
+        let pending: CheckedContinuation<Bool, Never>? = lock.withLock {
+            let first = done
+            done = nil
+            return first
+        }
+        pending?.resume(returning: answered)
     }
 }

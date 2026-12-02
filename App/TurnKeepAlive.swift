@@ -55,36 +55,69 @@ final class TurnKeepAlive {
         active = max(0, count)
         if active > 0, was == 0 { offerNotificationsIfLong() }
         guard active == 0, was > 0 else { return }
+        if let leftAt {
+            Log.engine.notice("reply keep-alive: turns ended \(Int(Date().timeIntervalSince(leftAt)), privacy: .public) s after leaving, continued task \(self.task != nil, privacy: .public)")
+        }
         if UIApplication.shared.applicationState != .active, leftAt != nil {
             let first = ReplyNotificationPreview.firstSentence(replyPreview?())
             // The Apple model's one line comes a moment after the turn ends; without it, the reply's first sentence.
             let ended = Date().addingTimeInterval(-1)
-            let hold = UIApplication.shared.beginBackgroundTask(withName: "Reply summary")
+            var hold: UIBackgroundTaskIdentifier = .invalid
+            hold = UIApplication.shared.beginBackgroundTask(withName: "Reply summary") {
+                MainActor.assumeIsolated {
+                    if hold != .invalid { UIApplication.shared.endBackgroundTask(hold); hold = .invalid }
+                }
+            }
             let session = leftSession
+            let run = offScreen
             Task {
-                let line = AppleModel.available ? await AppleModelSummaries.shared.line(after: ended, wait: 2.5) : nil
-                notify(String(localized: "办好了"), body: line ?? first, id: "turn-done", session: session)
+                defer { if hold != .invalid { UIApplication.shared.endBackgroundTask(hold); hold = .invalid } }
+                // The shell's newest reply and the one line may be another conversation's: a task names itself.
+                if run == nil {
+                    let line = AppleModel.available ? await AppleModelSummaries.shared.line(after: ended, wait: 2.5) : nil
+                    notify(String(localized: "办好了"), body: line ?? first, id: "turn-done", session: session)
+                }
                 try? await Task.sleep(for: .milliseconds(300))
-                if hold != .invalid { UIApplication.shared.endBackgroundTask(hold) }
             }
         }
         end(success: true)
     }
 
-    private func leaving() {
+    /// A turn started off screen (Shortcuts' 「运行自动化任务」) gets the background time and the
+    /// done / paused notifications of one the person left, but no continued task: iOS grants that only
+    /// to an app in front (dasd: "not present in the list of 0 foregrounded applications", on a
+    /// locked iPad, 2026-11-22).
+    func holdOffScreen(_ run: OffScreenRun) {
+        guard UIApplication.shared.applicationState != .active else { return }
+        offScreen = run
+        leaving(continued: false)
+    }
+
+    /// The task such a run is for: its notifications name the task and open its conversation, and a
+    /// pause is kept for the task's run history.
+    struct OffScreenRun {
+        let task: String
+        let title: String
+        let session: String?
+        let deliveredAt: Date?
+    }
+    private var offScreen: OffScreenRun?
+
+    private func leaving(continued: Bool = true) {
         guard active > 0 else { return }
         Task { await NotificationOffer.shared.quietIfUnasked() }
         guard task == nil, !submitted, bridge == .invalid else { return }
         // So does pairing: its banner carries the pairing code, and one banner is enough.
         guard !LanServices.shared.advertising else { return }
         leftAt = Date()
-        leftSession = replySession?()
+        leftSession = offScreen?.session ?? replySession?()
         bridge = UIApplication.shared.beginBackgroundTask(withName: "Reply") { [weak self] in
             MainActor.assumeIsolated { self?.expired() }
         }
-        guard #available(iOS 26, *), registered else { return }
-        let request = BGContinuedProcessingTaskRequest(identifier: identifier, title: String(localized: "Pallas Agent 正在回复"),
-                                                       subtitle: String(localized: "回到 Pallas Agent 查看进度"))
+        guard continued, #available(iOS 26, *), registered else { return }
+        let lines = banner
+        shownBanner = lines
+        let request = BGContinuedProcessingTaskRequest(identifier: identifier, title: lines.0, subtitle: lines.1)
         request.strategy = .fail
         do { try BGTaskScheduler.shared.submit(request); submitted = true }
         catch { Log.engine.notice("reply keep-alive not submitted: \(error.localizedDescription, privacy: .public)") }
@@ -112,12 +145,25 @@ final class TurnKeepAlive {
         guard #available(iOS 26, *), let task = task as? BGContinuedProcessingTask else { return }
         if let leftAt, Date().timeIntervalSince(leftAt) > Self.limit { expired(); return }
         task.progress.completedUnitCount = min(Self.units - 1, task.progress.completedUnitCount + 1)
+        let lines = banner
+        if shownBanner.map({ $0 != lines }) ?? true { shownBanner = lines; task.updateTitle(lines.0, subtitle: lines.1) }
+    }
+
+    private var shownBanner: (String, String)?
+
+    /// What the banner says: the reply in general, or during phone-control setup the thing the person
+    /// is doing outside Pallas (a VPN question, a step in Settings or Safari). Also the pairing task's once its job is over.
+    var banner: (String, String) {
+        return (String(localized: "Pallas Agent 正在回复"), String(localized: "回到 Pallas Agent 查看进度"))
     }
 
     private func expired() {
         guard leftAt != nil else { return }
         Log.engine.notice("reply keep-alive ended by iOS, turns open \(self.active, privacy: .public)")
-        if active > 0 { notify(String(localized: "回复已暂停，打开 Pallas Agent 继续"), id: "turn-paused") }
+        if active > 0, let run = offScreen {
+            notify(run.title, body: String(localized: "还没做完，打开 Pallas Agent 接着做"), id: "turn-paused", session: leftSession)
+            if let at = run.deliveredAt { PAKernel.notePaused(task: run.task, deliveredAt: at) }
+        } else if active > 0 { notify(String(localized: "回复已暂停，打开 Pallas Agent 继续"), id: "turn-paused") }
         end(success: false)
     }
 
@@ -137,6 +183,7 @@ final class TurnKeepAlive {
         submitted = false
         leftAt = nil
         leftSession = nil
+        offScreen = nil
         if bridge != .invalid { UIApplication.shared.endBackgroundTask(bridge); bridge = .invalid }
     }
 
@@ -163,7 +210,7 @@ final class TurnKeepAlive {
                 content.userInfo = ["kind": Self.doneKind, "session": session]
                 content.sound = .default
             }
-            try? await center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+            try? await PAKernel.deliver(UNNotificationRequest(identifier: id, content: content, trigger: nil), combine: id == "turn-done")
         }
     }
 }

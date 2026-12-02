@@ -74,7 +74,7 @@
 +				input.filePath = input.filePath.replace(/^~(?=\/|$)/, "/root");
 +				const { guestReadPath } = globalThis[Symbol.for("dsh.local.workspace")];
 +				const path = guestReadPath(input.filePath, (await sessionResolveOptions(ctx, exec)).cwd);
-+				if (path !== undefined) {
++				if (path !== undefined && process.env.DSH_IOS_SHELL_MODULE) {
 +					const guest = await import(process.env.DSH_IOS_SHELL_MODULE);
 +					try {
 +						const window = await buildWindow(guest.readText(path, exec.signal), {

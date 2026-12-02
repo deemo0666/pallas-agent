@@ -62,13 +62,42 @@ enum UITrace {
 
 /// The chat list's latest scroll geometry, kept outside SwiftUI state so scrolling does not redraw the list.
 final class ScrollProbe {
+    var firstFrame = CGRect.null
     var content: CGFloat = 0
     var top: CGFloat = 0
     var visible: CGFloat = 0
     var insets: CGFloat = 0
+    /// The part of the list the bars cover at the bottom.
+    var bottomInset: CGFloat = 0
     /// Everything is on screen (known from iOS 18 on): there is nowhere to scroll to.
     var fits: Bool { content > 0 && content + insets <= visible + 1 }
+    /// How far the list still is from its very end (0 there; known from iOS 18 on).
+    var toEnd: CGFloat { HistoryEdge.toEnd(content: content, offset: top, visible: visible, bottomInset: bottomInset) }
     var summary: String { "content \(Int(content)) offset \(Int(top)) visible \(Int(visible))" }
+}
+
+/// Which chat rows (keyed `epoch:id`) the lazy list has actually put on screen, kept outside SwiftUI state.
+/// After rows were replaced while the app was in the background, the lazy list could come back with its
+/// height laid out but no row views at all (test iPhone, 2026-11-22): this is how that blank list is noticed.
+final class RowPresence {
+    private(set) var onScreen: Set<String> = []
+
+    func appeared(_ id: String) { onScreen.insert(id) }
+    func disappeared(_ id: String) { onScreen.remove(id) }
+
+    #if DEBUG
+    /// Launch argument `-forceBlankListOnReturn YES`: treat every return as blank, to exercise the rebuild.
+    private static let forceBlank = UserDefaults.standard.bool(forKey: "forceBlankListOnReturn")
+    #else
+    private static let forceBlank = false
+    #endif
+
+    /// Nothing that should be visible was drawn: at the end of the list the last row, elsewhere any row.
+    func blank(_ ids: [String], atEnd: Bool) -> Bool {
+        guard let last = ids.last else { return false }
+        if Self.forceBlank { return true }
+        return atEnd ? !onScreen.contains(last) : onScreen.isDisjoint(with: ids)
+    }
 }
 
 /// 发图片各步的耗时和主线程卡顿，写进 ui.log（行首 `img`）。启动参数 `-imageTiming YES` 打开。

@@ -14,6 +14,8 @@ struct HostSessionRow: Identifiable {
     var snippet: String?
     /// Never prompted. DSH only creates a conversation on its first message, so these stay out of the list.
     let blank: Bool
+    /// Serves something else and stays out of the lists, like a subagent (see `unlist`).
+    let unlisted: Bool
 
     init(_ object: Object) throws {
         guard let id = object["sessionId"] as? String, !id.isEmpty,
@@ -29,12 +31,36 @@ struct HostSessionRow: Identifiable {
         subagent = object["origin"] as? String == "subagent"
         cwd = object["cwd"] as? String
         blank = object["blank"] as? Bool == true
+        // The main conversation's segments open from its own row, never as conversations of their own.
+        unlisted = Self.unlistedIDs.contains(id) || PAKernel.isSegment(id) || Self.deviceMains.contains(id)
         let values = (object["projections"] as? Object)?["values"] as? Object
         let named = (values?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         title = !named.isEmpty ? named : object["blank"] as? Bool == true ? String(localized: "新对话") : String(localized: "未命名对话")
     }
 
     var updatedDate: Date { Date(timeIntervalSince1970: Double(updated) / 1000) }
+
+    /// Other devices' main conversations (their own Pallas, opened from the portrait), as each said when switched to:
+    /// like 本机's, not a conversation of the list.
+    private static let deviceMainsKey = "deviceMainSessions"
+    static var deviceMains: Set<String> { Set(UserDefaults.standard.stringArray(forKey: deviceMainsKey) ?? []) }
+    static func rememberDeviceMain(_ id: String) {
+        var ids = UserDefaults.standard.stringArray(forKey: deviceMainsKey) ?? []
+        guard !ids.contains(id) else { return }
+        ids.append(id)
+        UserDefaults.standard.set(ids, forKey: deviceMainsKey)
+    }
+
+    private static let unlistedKey = "unlistedSessions"
+    static var unlistedIDs: Set<String> { Set(UserDefaults.standard.stringArray(forKey: unlistedKey) ?? []) }
+    /// Keeps a conversation out of the conversation list, search and Spotlight: one that runs turns for
+    /// something with its own screen. Call it before the conversation's first message.
+    static func unlist(_ id: String) {
+        var ids = UserDefaults.standard.stringArray(forKey: unlistedKey) ?? []
+        guard !ids.contains(id) else { return }
+        ids.append(id)
+        UserDefaults.standard.set(Array(ids.suffix(64)), forKey: unlistedKey)
+    }
 
     @MainActor func creationTime(on host: Harness) async throws -> Int64 {
         if let created { return created }
@@ -47,6 +73,14 @@ struct HostSessionRow: Identifiable {
 
     static func list(_ host: Harness) async throws -> [Self] {
         let result = try await host.sessionList()
+        guard let items = result["items"] as? [Object] else { throw HostError(String(localized: "设备未返回对话列表。")) }
+        return try items.map(Self.init)
+    }
+
+    /// The host's most recent conversations, for drawing before the whole list arrives; nil when the
+    /// host has no such page (see `Harness.recentSessionList`).
+    static func recent(_ host: Harness, limit: Int) async throws -> [Self]? {
+        guard let result = try await host.recentSessionList(limit) else { return nil }
         guard let items = result["items"] as? [Object] else { throw HostError(String(localized: "设备未返回对话列表。")) }
         return try items.map(Self.init)
     }
@@ -68,6 +102,7 @@ struct HostReadHistory: Codable {
     static func forget(_ scope: String) {
         UserDefaults.standard.removeObject(forKey: key(for: scope))
         HostFolderLibrary.forget(scope)
+        DrawerMemory.forget(scope)
     }
 
     static func forgetDeleted(_ ids: Set<String>, scope: String) throws {
@@ -102,4 +137,3 @@ struct HostReadHistory: Codable {
     }
 }
 
-enum RemoteSessionFilter: String, CaseIterable { case all = "全部", running = "运行中", waiting = "待确认", unread = "未读" }

@@ -7,18 +7,20 @@ struct ChatCardShell<Content: View>: View {
     let tone: Color
     @ViewBuilder let content: Content
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
+        // A card as on the settings page: white, radius 24, no border; the state is in the tinted icon tile.
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
                 Image(systemName: icon).font(.system(size: 15, weight: .semibold)).foregroundStyle(tone)
+                    .frame(width: 30, height: 30)
+                    .background(tone.opacity(0.16), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 Text(title).font(.headline).foregroundStyle(ChatColors.ink)
                 Spacer(minLength: 0)
             }.accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
             content
         }
-        .padding(14)
+        .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(ChatColors.chip, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(tone.opacity(0.55), lineWidth: 1))
+        .background(ChatColors.chip, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
     }
 }
 
@@ -35,7 +37,7 @@ struct HostInteractionView: View {
     @State private var busy: String?
     @State private var confirmAll = false
     /// The command or path behind the plain-words line, opened on request.
-    @State private var showCode = false
+    @State private var expandedOverride: Bool?
     private var request: Object { event["request"] as? Object ?? [:] }
     private var questions: [Object] { request["questions"] as? [Object] ?? [] }
 
@@ -76,11 +78,29 @@ struct HostInteractionView: View {
         return text.map(ShareText.redacted).flatMap { $0.isEmpty ? nil : $0 }
     }
 
+    /// Only uncomplicated, read-only commands start folded. Unknown commands, shell operators,
+    /// writes and sandbox escalation are displayed for inspection. This never grants permission.
+    static func expandDetails(for step: ChatStep?, request: Object) -> Bool {
+        if (request["reason"] as? String)?.hasPrefix("escalate sandbox to ") == true { return true }
+        guard let step else { return false }
+        if let permissions = step.arg("sandbox_permissions"), permissions != "use_default" { return true }
+        if let command = step.command {
+            let simple = #"^(?:(?:pwd|whoami|date)|uname(?:[ \t]+-[asnrmv]+)?|ls(?:[ \t]+[a-zA-Z0-9_./-]+)*)\z"#
+            return command.trimmingCharacters(in: .whitespaces).range(of: simple, options: .regularExpression) == nil
+        }
+        switch step.kind {
+        case .read, .search, .web: return false
+        default: return true
+        }
+    }
+
     private var approval: some View {
         let step = tool
         let root = workspace.isEmpty ? chat.workspace : workspace
         let isCommand = step?.command != nil
-        let code = (step?.command ?? step?.path.map { ChatStep.displayPath($0, workspace: root) })?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let details = step?.arguments.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let code = step?.command ?? (details.isEmpty || details == "{}" ? step?.path : ShareText.redacted(details)) ?? ""
+        let showCode = expandedOverride ?? Self.expandDetails(for: step, request: request)
         // What this step is for, in the model's or the engine's words; then what the tool row would say.
         let said = step?.arg("description")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let summary = step.map { $0.summaryIsCode ? "" : $0.summary(in: root) } ?? ""
@@ -97,13 +117,13 @@ struct HostInteractionView: View {
             if !code.isEmpty {
                 if !purpose.isEmpty {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.2)) { showCode.toggle() }
+                        withAnimation(.easeInOut(duration: 0.2)) { expandedOverride = !showCode }
                     } label: {
                         HStack(spacing: 4) {
-                            Text(isCommand ? "查看命令" : "查看文件位置")
+                            Text(isCommand ? "查看命令" : "查看详情")
                             Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
                                 .rotationEffect(.degrees(showCode ? 180 : 0))
-                        }.font(.footnote).foregroundStyle(ChatColors.muted).frame(minHeight: 28).contentShape(Rectangle())
+                        }.font(.footnote).foregroundStyle(ChatColors.muted).frame(minHeight: 44).contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityIdentifier("approvalShowCode")
                 }
                 if purpose.isEmpty || showCode {
@@ -125,14 +145,14 @@ struct HostInteractionView: View {
                     busyLabel(String(localized: "允许这一次"), busy: busy == "allowed-once").frame(maxWidth: .infinity, minHeight: 32)
                 }.prominentButton()
             }.padding(.top, 6)
-            Button("这个对话都允许") { confirmAll = true }
+            Button("这个对话都跳过权限") { confirmAll = true }
                 .font(.footnote).foregroundStyle(ChatColors.muted)
                 .frame(maxWidth: .infinity, minHeight: 36)
         }
-        .alert("这个对话都允许？", isPresented: $confirmAll) {
+        .alert(PermissionOption.skipRisk.title, isPresented: $confirmAll) {
             Button("取消", role: .cancel) {}
-            Button("这个对话都允许") { chat.setAutoApprove(true) }
-        } message: { Text("这个对话之后的命令和改动都不再问你，可在输入框上方随时关闭。") }
+            Button(PermissionOption.skipRisk.action) { Task { await chat.skipPermissions() } }
+        } message: { Text(PermissionOption.skipRisk.body) }
     }
 
     @ViewBuilder private func busyLabel(_ title: String, busy: Bool) -> some View {
@@ -210,7 +230,10 @@ struct HostInteractionView: View {
             }
             if allowsCustom && !options.isEmpty {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { customOpen[id] = !(customOpen[id] ?? false) }
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        customOpen[id] = !(customOpen[id] ?? false)
+                        if customOpen[id] != true { custom.removeValue(forKey: id) }
+                    }
                 } label: {
                     Label("其他回答", systemImage: "plus").font(.subheadline)
                 }.buttonStyle(.borderless).padding(.top, 2)

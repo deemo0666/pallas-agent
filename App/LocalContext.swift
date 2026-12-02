@@ -6,7 +6,8 @@ import Foundation
 struct ModelBudget {
     let window: Int
     let output: Int
-    let source: String
+    enum Source { case settings, serviceError, modelList, standard }
+    let source: Source
 
     static func key(service: String, model: String) -> String {
         let digest = Data(SHA256.hash(data: Data((service + "\u{0}" + model).utf8))).base64EncodedString()
@@ -15,10 +16,10 @@ struct ModelBudget {
 
     static func resolve(_ key: String) -> Self {
         let settings = UserDefaults.standard
-        let values = [(String(localized: "设置"), settings.integer(forKey: key + ".custom")),
-                      (String(localized: "服务错误"), settings.integer(forKey: key + ".learned")),
-                      (String(localized: "模型列表"), settings.integer(forKey: key + ".window"))]
-        let (source, reported) = values.first { $0.1 > 0 } ?? (String(localized: "默认"), 262144)
+        let values: [(Source, Int)] = [(.settings, settings.integer(forKey: key + ".custom")),
+                      (.serviceError, settings.integer(forKey: key + ".learned")),
+                      (.modelList, settings.integer(forKey: key + ".window"))]
+        let (source, reported) = values.first { $0.1 > 0 } ?? (.standard, 262144)
         let window = min(reported, 1_000_000_000)
         let output = settings.integer(forKey: key + ".output")
         return Self(window: window, output: max(1, min(window / 4, output > 0 ? output : 32768)), source: source)
@@ -28,8 +29,13 @@ struct ModelBudget {
         UserDefaults.standard.string(forKey: key(service: service, model: model) + ".displayName") ?? model
     }
 
+    private static func distinctEfforts(_ values: [String]) -> [String] {
+        var seen = Set<String>()
+        return values.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
     static func efforts(service: String, model: String) -> [String] {
-        if let reported = UserDefaults.standard.stringArray(forKey: key(service: service, model: model) + ".efforts") { return reported }
+        if let reported = UserDefaults.standard.stringArray(forKey: key(service: service, model: model) + ".efforts") { return distinctEfforts(reported) }
         // 模型列表没报档位时按名字推：gpt-6 系列都支持 low 到 max。
         if model.hasPrefix("gpt-6") { return ["low", "medium", "high", "xhigh", "max"] }
         if model.range(of: #"^(gpt-5|o[0-9])"#, options: .regularExpression) != nil { return ["low", "medium", "high"] }
@@ -56,13 +62,15 @@ struct ModelBudget {
         if !account {
             let modalities = entry["input_modalities"] as? [String] ?? (entry["architecture"] as? Object)?["input_modalities"] as? [String]
             if let modalities { UserDefaults.standard.set(modalities.contains("image"), forKey: key + ".advertisedImage") }
+            // A server that names no modalities may still say the model is a vision-language one (oMLX: model_type vlm).
+            else if entry["model_type"] as? String == "vlm" { UserDefaults.standard.set(true, forKey: key + ".advertisedImage") }
         }
         if account {
             let advertised = (entry["effort"] as? Object)?["supported_levels"] as? [String] ?? []
             let levels = ["low", "high", "max"].filter(advertised.contains)
             UserDefaults.standard.set(levels.isEmpty ? [] : ["off"] + levels, forKey: key + ".efforts")
         } else if let efforts = entry["supported_reasoning_efforts"] as? [String] {
-            UserDefaults.standard.set(efforts.filter { !$0.isEmpty }, forKey: key + ".efforts")
+            UserDefaults.standard.set(distinctEfforts(efforts), forKey: key + ".efforts")
         }
         for (suffix, fields) in [("window", ["context_length", "context_window", "max_model_len", "max_context_length"]),
                                  ("output", ["max_completion_tokens", "max_output_tokens"])] {

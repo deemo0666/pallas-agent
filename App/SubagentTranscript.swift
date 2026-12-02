@@ -10,11 +10,12 @@ struct SubagentTranscript: View {
     @State private var items: [Message] = []
     @State private var issue: String?
     @State private var loaded = false
+    @State private var finished = false
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
-                if let issue, items.isEmpty {
+                if let issue {
                     OfflineMessage(symbol: "exclamationmark.triangle", title: String(localized: "没能读取子任务的对话"), detail: issue) { Task { await load() } }
                 } else if !loaded {
                     ProgressView().frame(maxWidth: .infinity).padding(.top, 40)
@@ -25,7 +26,7 @@ struct SubagentTranscript: View {
                     if let step = item.tool {
                         ToolRowView(step: step, status: Self.status(step), host: host)
                     } else {
-                        MessageBubble(text: item.text, outgoing: item.outgoing, font: typeSize.font, share: {}, quote: {}, showActions: false)
+                        MessageBubble(text: item.text, outgoing: item.outgoing, font: typeSize.font, share: {}, showActions: false, readOnly: true)
                     }
                 }
             }.padding(.horizontal, 16).padding(.vertical, 12)
@@ -33,10 +34,10 @@ struct SubagentTranscript: View {
         .background(ChatColors.canvas.ignoresSafeArea())
         .navigationTitle(node.label).inlineNavigationTitle()
         .accessibilityIdentifier("subagentTranscript")
-        .task {
+        .task(id: node.id) {
             while !Task.isCancelled {
                 await load()
-                guard node.state == .running else { break }
+                guard node.state == .running, !finished else { break }
                 try? await Task.sleep(for: .seconds(3))
             }
         }
@@ -57,7 +58,20 @@ struct SubagentTranscript: View {
         do {
             let snapshot = try await host.snapshot(session: node.id, maxMessages: 200, parent: node.parent, mode: node.mode)
             let events = ((snapshot["records"] as? [Object]) ?? []).compactMap { $0["event"] as? Object }
-            items = Self.messages(events)
+            let ids = items.reduce(into: [Int: UUID]()) { ids, message in
+                if let sequence = message.sequence { ids[sequence] = message.id }
+            }
+            try Task.checkCancellation()
+            items = Self.messages(events).map { message in
+                var next = message
+                if let seq = next.sequence, let id = ids[seq] { next.id = id }
+                return next
+            }
+            if node.state == .running, let sessions = try? await host.sessionList(),
+               let current = HostSubagentNode.lineage(of: node.parent, items: sessions["items"] as? [Object] ?? [])
+                .flatMap(\.flattened).first(where: { $0.id == node.id }) {
+                finished = current.state != .running
+            }
             issue = nil
         } catch { issue = HostError.explain(error) }
         loaded = true
@@ -85,7 +99,7 @@ struct SubagentTranscript: View {
                 else { continue }
                 result.append(Message(outgoing: true, text: text, sequence: event["seq"] as? Int))
             case "assistant/message":
-                if let message = Message.assistant(event), !message.text.isEmpty { result.append(message) }
+                if let message = Message.assistant(event), message.text.contains(where: { !$0.isWhitespace }) { result.append(message) }
             case "tool/call", "tool/result":
                 guard let record = Message.toolRecord(event), let step = record.tool else { continue }
                 if let index = tools[step.id] { result[index].mergeTool(record) }

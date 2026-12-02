@@ -1,23 +1,33 @@
 // Persistent memory for the embedded engine: two small files under DSH_HOME/memories that the model
 // writes with the `memory` tool and that every new conversation reads once, at its start.
-//   USER.md    what the model knows about the person      (1,375 characters at most)
-//   MEMORY.md  notes the model keeps for itself            (2,200 characters at most)
+//   USER.md    what the model knows about the person      (4,000 characters at most)
+//   MEMORY.md  notes the model keeps for itself            (8,000 characters at most)
 // Entries are separated by a line holding only 「§」 and start with the day they were written:
 // 「[2026-11-12] 回复尽量简短」. Characters are counted as Unicode code points, the same on the
 // Swift side (unicodeScalars). The memory page in the app reads and writes the same files.
 //
 // A conversation sees the files as they were when it began: writes made during it land on disk
-// and reach the prompt of the next conversation, so the prompt (and its cache) does not change
-// under a running conversation. The snapshot of each conversation is kept in snapshots.json so a
-// conversation picked up again after the app was closed still sees the same text.
+// and reach the prompt of the next conversation, so the prompt (and its cache) does not change under a
+// running conversation. The
+// snapshot of each conversation is kept in snapshots.json so a conversation picked up again after the
+// app was closed still sees the same text. The owner's rules (RULES.md) are runtime context instead:
+// an edit reaches every conversation at its next step, appended after the history, the cache intact.
 const fs = require('node:fs');
 const path = require('node:path');
 const P = require('./prompts/memory.cjs');
+/** A session the app marks private: no memory in its prompt, no memory tool. */
+const hidden = id => Boolean(globalThis[Symbol.for('dsh.ios.privateSession')]?.(id));
+/** Builds without itemised memory keep the two files only. */
+const NO_ITEMS = {
+  add() {}, remove() {}, invalidate() {}, containing: () => [], search: () => [],
+  erase: () => ({ deleted: [], kept: [] }), reaction: () => false, reactionsSince: () => [], erasedRanges: () => [],
+  erasedKeys: () => new Set(), exportAll: () => ({ items: [], erased: [] }), importAll: () => ({}),
+};
 
 const SEPARATOR = '\n§\n';
 const TARGETS = {
-  user: { file: 'USER.md', limit: 1375, title: 'USER PROFILE' },
-  memory: { file: 'MEMORY.md', limit: 2200, title: 'MEMORY' },
+  user: { file: 'USER.md', limit: 4000, title: P.titles.user },
+  memory: { file: 'MEMORY.md', limit: 8000, title: P.titles.memory },
 };
 const SNAPSHOT_KEEP = 64;
 
@@ -79,10 +89,10 @@ const SECRET = [
 
 /** Why [text] must not be stored, or undefined when it may. */
 function refusal(text) {
-  if (INVISIBLE.test(text)) return 'contains invisible Unicode characters';
-  if (text.includes('§')) return 'contains the entry separator §';
-  if (INJECTION.some(pattern => pattern.test(text))) return 'looks like an instruction aimed at the assistant (prompt injection)';
-  if (SECRET.some(pattern => pattern.test(text))) return 'looks like a password, key or token; never store secrets';
+  if (INVISIBLE.test(text)) return P.refusals.invisible;
+  if (text.includes('§')) return P.refusals.separator;
+  if (INJECTION.some(pattern => pattern.test(text))) return P.refusals.injection;
+  if (SECRET.some(pattern => pattern.test(text))) return P.refusals.secret;
   return undefined;
 }
 
@@ -133,6 +143,17 @@ class MemoryStore {
 
   file(target) { return path.join(this.dir, TARGETS[target].file); }
 
+  /** The owner's own rules (RULES.md, written in settings) as they wrote them, at most 4,000 characters. */
+  ownerRulesText() {
+    const file = path.join(this.dir, 'RULES.md');
+    try { if (!fs.lstatSync(file).isFile()) return ''; } catch { return ''; }
+    return Array.from(readText(file).trim()).slice(0, 4000).join('');
+  }
+  ownerRules() {
+    const rules = this.ownerRulesText();
+    return rules ? P.ownerRules(rules) : '';
+  }
+
   entries(target) { return parse(readText(this.file(target))); }
 
   settings() {
@@ -142,48 +163,62 @@ class MemoryStore {
 
   write(target, entries) { writeAtomic(this.file(target), serialize(entries)); }
 
+  /** Where each entry of the two files came from: {user: {"<entry body>": [{session, from, to}]}, memory: {…}}. */
+  sources() {
+    const value = readJSON(path.join(this.dir, 'sources.json'), {});
+    return { user: value.user ?? {}, memory: value.memory ?? {} };
+  }
+  saveSources(value) { writeAtomic(path.join(this.dir, 'sources.json'), JSON.stringify(value)); }
+  /** Records [source] for the entry whose body is [text]; drops keys of entries that are gone. */
+  noteSources(target, text, source) {
+    const all = this.sources();
+    const live = new Set(this.entries(target).map(body));
+    for (const key of Object.keys(all[target])) if (!live.has(key)) delete all[target][key];
+    if (text && source && live.has(text)) all[target][text] = [...(all[target][text] ?? []), source];
+    this.saveSources(all);
+  }
+
   header(target, entries) {
     const spec = TARGETS[target];
     const count = used(entries);
-    return `${spec.title} [${Math.round(count / spec.limit * 100)}% — ${grouped(count)}/${grouped(spec.limit)} chars]`;
+    return P.header(spec.title, Math.round(count / spec.limit * 100), grouped(count), grouped(spec.limit));
   }
 
   /** Runs one tool call; returns the text the model reads, throws for a refused call. */
   apply(args) {
     const target = args?.target;
     const spec = TARGETS[target];
-    if (!spec) throw new Error('target must be "user" or "memory"');
+    if (!spec) throw new Error(P.errors.target);
     const action = args.action;
     const entries = this.entries(target);
     const content = typeof args.content === 'string' ? args.content.trim() : '';
     const needle = typeof args.old_text === 'string' ? args.old_text.trim() : '';
     if (action === 'add' || action === 'patch') {
-      if (!content) throw new Error('content is required');
+      if (!content) throw new Error(P.errors.content);
       const why = refusal(content);
-      if (why) throw new Error(`refused: content ${why}`);
+      if (why) throw new Error(P.errors.refused(why));
     }
     let next;
     if (action === 'add') {
-      if (entries.some(entry => body(entry) === content)) return `Already in ${spec.title}; nothing written.\n${this.header(target, entries)}`;
+      if (entries.some(entry => body(entry) === content)) return `${P.results.already(spec.title)}\n${this.header(target, entries)}`;
       next = [...entries, `[${today(this.now())}] ${content}`];
     } else if (action === 'patch' || action === 'remove') {
-      if (!needle) throw new Error('old_text is required: a short unique piece of the entry to change');
+      if (!needle) throw new Error(P.errors.oldText);
       const index = this.locate(entries, needle);
       if (action === 'remove') next = entries.toSpliced(index, 1);
       else {
-        if (entries.some((entry, i) => i !== index && body(entry) === content)) throw new Error('another entry already says exactly this; remove this one instead');
+        if (entries.some((entry, i) => i !== index && body(entry) === content)) throw new Error(P.errors.duplicate);
         next = entries.toSpliced(index, 1, `[${today(this.now())}] ${content}`);
       }
     } else {
-      throw new Error('action must be add, patch or remove');
+      throw new Error(P.errors.action);
     }
     const count = used(next);
     if (count > spec.limit) {
-      throw new Error(`${spec.title} would be ${grouped(count)}/${grouped(spec.limit)} chars. Free at least ${grouped(count - spec.limit)} chars first: remove outdated entries or patch long ones shorter, then retry. Nothing was written.`);
+      throw new Error(P.errors.full(spec.title, grouped(count), grouped(spec.limit), grouped(count - spec.limit)));
     }
     this.write(target, next);
-    const verb = { add: 'Added to', patch: 'Updated in', remove: 'Removed from' }[action];
-    return `${verb} ${spec.title}. Takes effect from the next conversation.\n${this.header(target, next)}`;
+    return `${P.results.done(action, spec.title)}\n${this.header(target, next)}`;
   }
 
   /** The one entry [needle] picks out; throws when none or several do. */
@@ -196,8 +231,8 @@ class MemoryStore {
         index = i;
       }
     });
-    if (hits === 0) throw new Error(`no entry contains "${needle}"`);
-    if (hits > 1) throw new Error(`"${needle}" matches ${hits} places; quote a longer piece that appears only once`);
+    if (hits === 0) throw new Error(P.errors.notFound(needle));
+    if (hits > 1) throw new Error(P.errors.ambiguous(needle, hits));
     return index;
   }
 
@@ -232,7 +267,7 @@ const SEARCH_RULE = P.searchRule;
 /** The section the model reads; empty when memory is switched off. */
 function promptSection(store, id, search = false) {
   if (!store.settings().enabled) return '';
-  return `${RULES}${search ? `\n\n${SEARCH_RULE}` : ''}\n\n${store.snapshot(id)}`;
+  return `${RULES}\n\n${P.itemsRule}${search ? `\n\n${SEARCH_RULE}` : ''}\n\n${store.snapshot(id)}`;
 }
 
 // The history index is built on its first search, from every conversation on the phone (about
@@ -262,12 +297,91 @@ function warmSearch(ctx) {
 
 exports.create = function create(send, home = process.env.DSH_HOME, { phone = false } = {}) {
   const store = new MemoryStore(home);
+  let items = NO_ITEMS;
+  /**
+   * Every memory write also notes its source, so forgetting the message it came from takes it away.
+   * A failure here never fails the tool call: the file write stands.
+   */
+  function mirror(args, session) {
+    try {
+      const source = session?.id ? { session: session.id, from: Number(session.seq ?? 0), to: Number(session.seq ?? 0) } : undefined;
+      const content = typeof args?.content === 'string' ? args.content.trim() : '';
+      const needle = typeof args?.old_text === 'string' ? args.old_text.trim() : '';
+      if (args?.action === 'patch' || args?.action === 'remove') {
+        for (const item of needle ? items.containing(needle) : []) {
+          if (args.action === 'remove') items.remove(item.id); else items.invalidate(item.id);
+        }
+      }
+      if ((args?.action === 'add' || args?.action === 'patch') && content) {
+        items.add({ text: content, kind: args.target, origin: 'person', sources: source ? [source] : [] });
+        store.noteSources(args.target, content, source);
+      } else {
+        store.noteSources(args?.target, undefined, undefined);
+      }
+    } catch {}
+  }
+
+  /**
+   * Forgets [session]'s messages [from]…[to] (all of them when omitted): what was learned only from them
+   * goes, entries of the two files with any source in them go, the range is never read
+   * by the review again, a review already running is stopped (it may have read the range), and copies
+   * that could still hold the text (each conversation's snapshot, the review's backup) are cleared. The
+   * conversation's own log is not changed here.
+   */
+  function erase(session, from = 0, to = Number.MAX_SAFE_INTEGER) {
+    dreaming.invalidate();
+    const result = items.erase(session, from, to);
+    const removed = forgetEntries([{ session, from, to }]);
+    return { deleted: result.deleted.length, kept: result.kept.length, entries: removed };
+  }
+  /**
+   * The entries of the two files with a source inside [ranges] go, with the snapshots and backup that
+   * still hold them. Any source, not only the last one: an entry the review wrote lists every conversation
+   * that pass read (dream.cjs), so it may have come from the forgotten one; more is forgotten than strictly
+   * needed, never less. One pass and one write for any number of ranges. Answers how many entries went.
+   */
+  function forgetEntries(ranges) {
+    const inRange = source => ranges.some(({ session, from, to, reactionOnly }) => (!reactionOnly || source?.reaction) && source?.session === session && source.to >= from && source.from <= to);
+    const all = store.sources();
+    if (ranges.every(r=>r.reactionOnly) && !Object.values(all).some(entries =>
+      Object.values(entries).some(sources => sources.some(inRange)))) return 0;
+    let removed = 0;
+    for (const target of ['user', 'memory']) {
+      const entries = store.entries(target);
+      const keep = entries.filter(entry => {
+        const sources = all[target][body(entry)];
+        if (!sources?.length || !sources.some(inRange)) return true;
+        delete all[target][body(entry)];
+        removed++;
+        return false;
+      });
+      if (keep.length !== entries.length) store.write(target, keep);
+    }
+    store.saveSources(all);
+    try { fs.rmSync(path.join(store.dir, 'snapshots.json'), { force: true }); store.cache = undefined; } catch {}
+    try { fs.rmSync(path.join(store.dir, 'backup'), { recursive: true, force: true }); } catch {}
+    return removed;
+  }
   const dreaming = require('./dream.cjs').install(send, store, home);
+  // The review skips what the person had forgotten.
+  const reaction = payload => {
+    if (items.reaction(payload)) {
+      dreaming.invalidate();
+      forgetEntries([{session:payload.session,from:payload.seq,to:payload.seq,reactionOnly:true}]);
+    }
+  };
+  dreaming.dreamer.reactions = revision => items.reactionsSince(revision);
+  dreaming.dreamer.erased = id => { try { return items.erasedRanges(id); } catch { return []; } };
   function register(ctx, defineTool) {
     dreaming.attach(ctx);
     warmSearch(ctx);
     if (phone) {
       require('./web-search.cjs').attach(ctx);
+      ctx.systemPrompt.context?.({
+        name: 'ios:assistant-name', order: 225, required: true,
+        text: () => require('./prompts/persona.cjs').chosenName(require('./ui-names.cjs').assistantName()),
+        interpolate: false,
+      });
       ctx.systemPrompt.section({
         name: 'ios:surface',
         order: ctx.systemPrompt.getSectionOrder('FILE_REFERENCE') + 40,
@@ -275,10 +389,17 @@ exports.create = function create(send, home = process.env.DSH_HOME, { phone = fa
         interpolate: false,
       });
     }
+    // Read at every step but sent only when it changed, after the history: an edit in settings applies
+    // at once without rewriting the system prompt (and its cache) of every conversation.
+    ctx.systemPrompt.context?.({
+      name: 'pallas:owner-rules', order: 226, required: true,
+      text: () => store.ownerRules(), interpolate: false,
+    });
     ctx.systemPrompt.section({
       name: phone ? 'ios:memory' : 'pallas:memory',
       order: ctx.systemPrompt.getSectionOrder('FILE_REFERENCE') + 50,
-      text: ({scope}) => promptSection(store, scope?.id, ctx.tools.get('session_search', scope) !== undefined),
+      // A conversation the app marks private neither reads nor writes memory.
+      text: ({scope}) => (hidden(scope?.id) ? '' : promptSection(store, scope?.id, ctx.tools.get('session_search', scope) !== undefined)),
       interpolate: false,
     });
     ctx.tools.register(defineTool({
@@ -291,20 +412,39 @@ exports.create = function create(send, home = process.env.DSH_HOME, { phone = fa
         old_text: { type: 'string', description: P.params.old_text },
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{type: 'text', text: value}] },
-      async execute(args) {
-        return store.apply(args);
+      async execute(args, exec) {
+        const result = store.apply(args);
+        mirror(args, exec?.agent?.session);
+        return result;
       },
-    }), { when: () => store.settings().enabled });
+    }), { when: ({ agent } = {}) => store.settings().enabled && !hidden(agent?.id) });
   }
-  return { store, register, dreaming };
+  /** Changes whenever anything another device would need to sync changes: the two files, items, forgotten ranges. */
+  const revision = () => {
+    const bundle = items.exportAll();
+    const shape = JSON.stringify([store.entries('user'), store.entries('memory'),
+      bundle.items.map(item => [item.id, item.invalidAt ?? 0]).sort(), bundle.erased.map(range => [range.session, range.from, range.to])]);
+    return require('node:crypto').createHash('sha256').update(shape).digest('hex').slice(0, 16);
+  };
+  /** The host's memory commands, the same on the phone and the Mac (dreaming answers its own). */
+  function reply(message) {
+  }
+
+  return { store, register, dreaming, items, erase, reply, revision, reaction };
 };
 
 exports.install = function install(send, home) {
-  const { store, register, dreaming } = exports.create(send, home, { phone: true });
+  const { store, register, dreaming, items, erase, reply, reaction } = exports.create(send, home, { phone: true });
+  exports.reaction = reaction;
   exports.store = store;
   exports.dreaming = dreaming;
+  exports.items = items;
+  exports.erase = erase;
   globalThis[Symbol.for('dsh.ios.memoryTool')] = register;
-  return dreaming.reply;
+  return message => {
+    dreaming.reply(message);
+    reply(message);
+  };
 };
 
 Object.assign(exports, { MemoryStore, TARGETS, parse, serialize, body, used, length, refusal, refusalOfFile, writeAtomic, promptSection, today, SEPARATOR });

@@ -1,4 +1,5 @@
 // The run_shortcut tool. The native app runs the named shortcut and replies over the engine pipe.
+const nativeReply = require('./native-tool-reply.cjs');
 const { randomUUID } = require('node:crypto');
 const P = require('./prompts/shortcuts.cjs');
 const { approvalPolicy } = require('./mac-host.cjs');
@@ -33,11 +34,11 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
         const input = typeof args?.input === 'string' && args.input !== '' ? args.input : undefined;
         if (desktop && (Buffer.byteLength(name) > 4096 || Buffer.byteLength(input ?? '') > 256 * 1024)) {
           return JSON.stringify({ tool: 'run_shortcut', ok: false, timestamp: new Date().toISOString(),
-            error: { code: 'invalid_args', message: 'The shortcut name or input is too long.' } });
+            error: { code: 'invalid_args', message: P.tooLong } });
         }
         return new Promise((resolve, reject) => {
-          const abort = () => cancel('shortcut_request_cancelled');
-          const timer = setTimeout(() => cancel('internal_error: the app did not answer in time'), limit);
+          const abort = () => cancel(P.cancelled);
+          const timer = setTimeout(() => cancel(P.timedOut), limit);
           function cancel(code) {
             try { send({ shortcutCancel: id }); } catch {}
             finish(new Error(code));
@@ -51,8 +52,9 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
           pending.set(id, finish);
           exec.signal?.addEventListener('abort', abort, {once: true});
           try {
-            send({ shortcutRequest: id, args: input === undefined ? { name } : { name, input },
-              ...(desktop ? { approval: approvalPolicy(exec.agent?.session) } : {}) });
+            send({ shortcutRequest: id, sessionId: exec.agent?.session?.id, args: input === undefined ? { name } : { name, input },
+              ...(desktop ? { approval: approvalPolicy(exec.agent?.session) } : {}),
+              permission: require('./permission.cjs').permissionOf(exec.agent?.session) });
           } catch (error) { finish(error); }
         });
       }
@@ -60,7 +62,7 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
   }
   function receive(reply) {
     if (typeof reply?.shortcutReply !== 'string') return;
-    pending.get(reply.shortcutReply)?.(reply.error ? new Error(reply.error) : null, String(reply.value ?? ''));
+    nativeReply.finish(pending.get(reply.shortcutReply), reply);
   }
   return { register, receive };
 };
@@ -72,5 +74,5 @@ exports.install = function install(send) {
     previous?.(ctx, defineTool);
     register(ctx, defineTool);
   };
-  return line => { if (line.startsWith('{')) receive(JSON.parse(line)); };
+  return message => receive(message);
 };

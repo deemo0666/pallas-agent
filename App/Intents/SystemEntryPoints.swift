@@ -46,7 +46,8 @@ struct SystemEntryPoints: ViewModifier {
             activity.persistentIdentifier = session
             activity.isEligibleForSearch = false
             #if os(iOS)
-            activity.isEligibleForHandoff = true
+            // Only conversations on a shared paired computer can hand off cleanly to another device.
+            activity.isEligibleForHandoff = pairedHost != nil
             activity.isEligibleForPrediction = ConversationIndex.shared.searchable
             #else
             // A paired Harness can hold the same conversation for both clients.

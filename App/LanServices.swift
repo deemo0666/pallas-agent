@@ -24,8 +24,7 @@ final class LanServices {
     #if os(iOS)
     private var inBackground = false
 
-    /// Whether a service is published now. Pairing with siboot happens in Settings, so Pallas
-    /// stays alive in the background while one is.
+    /// Whether a service is published now; Pallas stays alive in the background while one is.
     var advertising: Bool { items.values.contains(where: \.isAdvertisement) }
 
     private init() {
@@ -74,10 +73,10 @@ final class LanServices {
             envelope["error"] = ["code": error.code, "message": error.message]
         } catch is CancellationError {
             envelope["ok"] = false
-            envelope["error"] = ["code": "cancelled", "message": "The request was cancelled."]
+            envelope["error"] = ["code": "cancelled", "message": ToolErrors.cancellation]
         } catch {
             envelope["ok"] = false
-            envelope["error"] = ["code": "internal_error", "message": error.localizedDescription]
+            envelope["error"] = ["code": "internal_error", "message": ToolErrors.internalFailure]
         }
         let data = (try? JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys])) ?? Data()
         return String(decoding: data, as: UTF8.self)
@@ -92,39 +91,39 @@ final class LanServices {
         case "advertise": return try await advertise(args, authorize: authorizeAdvertisement)
         case "list": return list()
         case "stop": return try stop(args)
-        default: throw LanError("invalid_args", "Unknown action. Use one of: types, browse, resolve, connect, advertise, list, stop.")
+        default: throw LanError.unknownAction
         }
     }
 
     // MARK: Arguments
 
     private func checkedType(_ raw: String?, tcpOnly: Bool) throws -> String {
-        guard let raw else { throw LanError("invalid_args", "Pass type, for example _http._tcp. Call types to see the declared ones.") }
+        guard let raw else { throw LanError.missingType }
         let type = BonjourCatalog.normalize(raw)
         guard BonjourCatalog.wellFormed(type) else {
-            throw LanError("invalid_args", "type must look like _name._tcp or _name._udp (letters, digits and -).")
+            throw LanError.badType
         }
         guard BonjourCatalog.declared.contains(type) else {
             #if os(macOS)
-            throw LanError("not_declared", "Pallas can only use its declared Bonjour types. Call types for the list.")
+            throw LanError.undeclaredType
             #else
-            throw LanError("not_declared", "iOS lets this app use only the Bonjour types it declares; \(type) is not one of them. Call types for the list.")
+            throw LanError.typeNotDeclared(type)
             #endif
         }
         if tcpOnly, type.hasSuffix("._udp") {
-            throw LanError("invalid_args", "Only TCP services can be resolved, connected or advertised; \(type) is UDP and can only be browsed.")
+            throw LanError.tcpRequired(type)
         }
         return type
     }
 
     private func timeout(_ value: Double?, default fallback: Double) throws -> Double {
         guard let value else { return fallback }
-        guard value > 0, value <= 60 else { throw LanError("invalid_args", "timeout must be more than 0 and at most 60 seconds.") }
+        guard value > 0, value <= 60 else { throw LanError.badTimeout }
         return value
     }
 
     private func checkedPort(_ value: Int?) throws -> UInt16 {
-        guard let value, (1...65535).contains(value) else { throw LanError("invalid_args", "port must be 1–65535.") }
+        guard let value, (1...65535).contains(value) else { throw LanError.badPort }
         return UInt16(value)
     }
 
@@ -141,7 +140,7 @@ final class LanServices {
         if let category {
             let wanted = category.lowercased()
             guard BonjourCatalog.categories.contains(wanted) else {
-                throw LanError("invalid_args", "Unknown category. Use one of: " + BonjourCatalog.categories.joined(separator: ", ") + ".")
+                throw LanError.unknownCategory
             }
             entries = entries.filter { $0["category"] as? String == wanted }
             out["category"] = wanted
@@ -183,32 +182,33 @@ final class LanServices {
         // A blank host or port 0 is a field the caller left unused.
         let givenHost = args.host.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
         if givenHost != nil || (args.port ?? 0) != 0 {
-            guard args.name == nil else { throw LanError("invalid_args", "Pass either name or host and port, not both.") }
+            guard args.name == nil else { throw LanError.conflictingTarget }
             guard let host = givenHost?.trimmingCharacters(in: .whitespaces) else {
-                throw LanError("invalid_args", "host and port go together.")
+                throw LanError.missingPort
             }
+            guard !Self.isBlockedHost(host) else { throw LanError.blockedHost }
             let port = try checkedPort(args.port)
             var interface: NWInterface?
             if p2p {
                 interface = seen.values.lazy.flatMap(\.interfaces).first(where: LanBrowse.isPeerToPeer)
-                guard interface != nil else { throw LanError("not_available", "No peer-to-peer (AWDL) link has been seen yet. Browse first.") }
+                guard interface != nil else { throw LanError.noPeerLink }
             }
             return Target(endpoint: .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!),
                           interface: interface, summary: ["host": host, "port": Int(port)])
         }
         guard let name = args.name, !name.isEmpty else {
-            throw LanError("invalid_args", "Pass name (a service from browse) or host and port.")
+            throw LanError.missingTarget
         }
         let domain = args.domain ?? "local."
         let type: String
         let known = seen[name]
         if let raw = args.type { type = try checkedType(raw, tcpOnly: true) }
         else if let known { type = try checkedType(known.type, tcpOnly: true) }
-        else { throw LanError("invalid_args", "\(name) has not been seen by a browse in this app run. Browse first or pass type.") }
+        else { throw LanError.serviceNotSeen(name) }
         var interface: NWInterface?
         if p2p {
             interface = known?.interfaces.first(where: LanBrowse.isPeerToPeer)
-            guard interface != nil else { throw LanError("not_available", "\(name) has not been seen on a peer-to-peer (AWDL) link. Browse with p2p_only first.") }
+            guard interface != nil else { throw LanError.peerNotSeen(name) }
         }
         return Target(endpoint: .service(name: name, type: type, domain: domain, interface: interface), interface: interface,
                       summary: ["service": name, "type": type, "domain": domain])
@@ -227,7 +227,7 @@ final class LanServices {
 
     private func nextID(_ prefix: String) throws -> String {
         guard items.values.filter({ $0.state != .stopped }).count < Self.limit else {
-            throw LanError("not_available", "At most \(Self.limit) forwards and advertisements can be open. Stop one first.")
+            throw LanError.tooManyItems(Self.limit)
         }
         counter += 1
         return prefix + "-" + String(counter)
@@ -242,10 +242,10 @@ final class LanServices {
     }
 
     private func advertise(_ args: Request.Args, authorize: AuthorizeAdvertisement) async throws -> [String: Any] {
-        if args.p2p_only == true { throw LanError("invalid_args", "advertise has no p2p_only: a published service is offered on every link.") }
+        if args.p2p_only == true { throw LanError.advertiseOnAllLinks }
         let type = try checkedType(args.type, tcpOnly: true)
         guard let name = args.name?.trimmingCharacters(in: .whitespaces), !name.isEmpty, name.utf8.count <= 63 else {
-            throw LanError("invalid_args", "name must be 1–63 bytes.")
+            throw LanError.badServiceName
         }
         let serverPort = try checkedPort(args.port)
         var txt: [String: String] = [:]
@@ -253,18 +253,18 @@ final class LanServices {
             let parts = raw.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard let first = parts.first, !first.isEmpty, raw.utf8.count <= 255,
                   first.unicodeScalars.allSatisfy({ (0x20...0x7e).contains($0.value) }) else {
-                throw LanError("invalid_args", "Each txt entry is key=value, key printable ASCII without =, at most 255 bytes.")
+                throw LanError.badTXT
             }
             let key = String(first)
-            guard txt[key] == nil else { throw LanError("invalid_args", "txt has \(key) twice.") }
+            guard txt[key] == nil else { throw LanError.duplicateTXT(key) }
             txt[key] = parts.count > 1 ? String(parts[1]) : ""
         }
         try await authorize(name, serverPort)
         try Task.checkCancellation()
         let id = try nextID("adv")
         #if os(iOS)
-        guard let hostPort = GuestForward.open(serverPort) else {
-            throw LanError("not_available", "Linux is not running, or it refused the forward. Start the server with bash first (listening on 0.0.0.0:\(serverPort)), then advertise.")
+        guard let hostPort = await GuestForward.open(serverPort) else {
+            throw LanError.guestUnavailable(serverPort)
         }
         #else
         let hostPort = serverPort
@@ -306,9 +306,9 @@ final class LanServices {
         let ids: [String]
         if args.all == true { ids = order }
         else if let id = args.id {
-            guard items[id] != nil else { throw LanError("invalid_args", "No open item \(id). Call list for the ids.") }
+            guard items[id] != nil else { throw LanError.unknownItem(id) }
             ids = [id]
-        } else { throw LanError("invalid_args", "Pass id, or all: true.") }
+        } else { throw LanError.missingItem }
         remove(ids)
         return ["stopped": ids, "count": ids.count]
     }
@@ -321,6 +321,32 @@ final class LanServices {
     private func remove(_ ids: [String]) {
         for id in ids { items.removeValue(forKey: id)?.stop() }
         order.removeAll { ids.contains($0) }
+    }
+
+    private static func isBlockedHost(_ raw: String) -> Bool {
+        var host = raw.lowercased()
+        if host.hasPrefix("[") && host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
+        if let zone = host.firstIndex(of: "%") { host = String(host[..<zone]) }
+        if host == "localhost" || host.hasSuffix(".localhost") || host == "0.0.0.0" || host == "::" || host == "::1" { return true }
+        if host.hasPrefix("127.") || host.hasPrefix("169.254.") || host.hasPrefix("0.") { return true }
+        if host.hasPrefix("fe80:") || host.hasPrefix("::ffff:127.") || host.hasPrefix("::ffff:169.254.") || host.hasPrefix("::ffff:0.") { return true }
+        var v4 = in_addr()
+        if inet_pton(AF_INET, host, &v4) == 1 {
+            let ip = UInt32(bigEndian: v4.s_addr)
+            let first = (ip >> 24) & 0xff, second = (ip >> 16) & 0xff
+            if first == 127 || first == 0 || (first == 169 && second == 254) { return true }
+        }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, host, &v6) == 1 {
+            let bytes = withUnsafeBytes(of: v6) { Array($0) }
+            let isLoopback = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+            let isUnspecified = bytes.allSatisfy { $0 == 0 }
+            let isLinkLocal = bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80
+            let isMappedV4 = bytes[0..<10].allSatisfy { $0 == 0 } && bytes[10] == 0xff && bytes[11] == 0xff
+            if isLoopback || isUnspecified || isLinkLocal { return true }
+            if isMappedV4 && (bytes[12] == 127 || bytes[12] == 0 || (bytes[12] == 169 && bytes[13] == 254)) { return true }
+        }
+        return false
     }
 
     #if os(iOS)
@@ -342,12 +368,22 @@ enum GuestForward {
         guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "dsh_guest_forward") else { return nil }
         return unsafeBitCast(symbol, to: Function.self)
     }
-    /// A loopback port QEMU forwards to `guestPort` in Linux, or nil.
-    static func open(_ guestPort: UInt16) -> UInt16? {
-        guard let port = function?(guestPort, 0), port != 0 else { return nil }
-        return port
+    /// A loopback port QEMU forwards to `guestPort` in Linux, or nil. Runs off the main actor
+    /// because QEMU monitor IPC can block for several seconds.
+    static func open(_ guestPort: UInt16) async -> UInt16? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let port = function?(guestPort, 0), port != 0 else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: port)
+            }
+        }
     }
-    static func close(_ hostPort: UInt16) { _ = function?(0, hostPort) }
+    static func close(_ hostPort: UInt16) {
+        DispatchQueue.global(qos: .utility).async { _ = function?(0, hostPort) }
+    }
 }
 #endif
 
@@ -406,7 +442,7 @@ final class LanItem {
         }
         let listener: NWListener
         do { listener = try NWListener(using: parameters) }
-        catch { fail("could not create the listener: \(error)"); throw LanError("not_available", "The listener could not start: \(error).") }
+        catch { fail("could not create the listener: \(error)"); throw LanError.listenerStartFailed }
         self.listener = listener
         if case let .advertisement(type, name, txt, _, _) = kind {
             listener.service = NWListener.Service(name: name, type: type, domain: nil, txtRecord: NWTXTRecord(txt))
@@ -436,7 +472,7 @@ final class LanItem {
                     if let port = listener.port?.rawValue, case .forward = self.kind { self.localPort = port }
                     once.finish(.success(()))
                 case .failed(let error):
-                    once.finish(.failure(LanBrowse.refusal(error) ?? LanError("not_available", "The listener failed: \(error.debugDescription).")))
+                    once.finish(.failure(LanBrowse.refusal(error) ?? LanError.listenerFailed))
                     self.fail(error.debugDescription)
                 case .waiting(let error):
                     if let denied = LanBrowse.refusal(error) {
@@ -451,7 +487,7 @@ final class LanItem {
         }
         listener.start(queue: LanQueue.queue)
         LanQueue.queue.asyncAfter(deadline: .now() + 10) {
-            once.finish(.failure(LanError("not_available", "The listener did not start within 10 seconds.")))
+            once.finish(.failure(LanError.listenerTimeout))
         }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { once.set($0) }
@@ -465,7 +501,7 @@ final class LanItem {
                 try await Task.sleep(for: .milliseconds(100))
             }
             #if os(macOS)
-            guard confirmed else { throw LanError("not_available", "Bonjour did not confirm the advertisement.") }
+            guard confirmed else { throw LanError.unconfirmed }
             #endif
         }
     }
@@ -489,8 +525,10 @@ final class LanItem {
         #endif
     }
 
+    private static let maxPipes = 64
+
     private func accept(_ inbound: NWConnection) {
-        guard state == .ready else { inbound.cancel(); return }
+        guard state == .ready, pipes.count < Self.maxPipes else { inbound.cancel(); return }
         accepted += 1
         let outbound: NWConnection
         switch kind {
@@ -548,7 +586,7 @@ final class LanItem {
             #endif
             out["txt"] = txt
             if let port = listener?.port?.rawValue { out["listener_port"] = Int(port) }
-            if state == .ready && !confirmed { out["warning"] = "registration not confirmed within 8 seconds" }
+            if state == .ready && !confirmed { out["warning"] = AppPrompts.registrationPending }
         }
         if let lastError { out["last_error"] = lastError }
         if state == .failed {
@@ -572,20 +610,33 @@ final class Splice: @unchecked Sendable {
 
     init(_ a: NWConnection, _ b: NWConnection) { self.a = a; self.b = b }
 
+    private var connectTimeout: DispatchWorkItem?
+
     /// `ended` gets nil on a clean close, else what failed.
     func start(path: @escaping (NWPath?) -> Void, ended: @escaping (String?) -> Void) {
         self.ended = ended
+        let timeout = DispatchWorkItem { [weak self] in
+            self?.end("target: connect timed out")
+        }
+        lock.lock(); connectTimeout = timeout; lock.unlock()
+        LanQueue.queue.asyncAfter(deadline: .now() + 15, execute: timeout)
         b.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             switch state {
             case .ready:
+                self.cancelConnectTimeout()
                 path(self.b.currentPath)
                 self.a.start(queue: LanQueue.queue)
                 self.pump(self.a, self.b)
                 self.pump(self.b, self.a)
             case .failed(let error): self.end("target: \(error.debugDescription)")
             case .cancelled: self.end(nil)
-            case .waiting(let error): self.end("target: \(error.debugDescription)")
+            case .waiting(let error):
+                // AWDL/Bonjour peer links frequently enter `.waiting` briefly while the link wakes up;
+                // only abort immediately on an explicit local-network permission denial.
+                if LanBrowse.refusal(error) != nil {
+                    self.end("target: \(error.debugDescription)")
+                }
             default: break
             }
         }
@@ -593,6 +644,14 @@ final class Splice: @unchecked Sendable {
             if case .failed(let error) = state { self?.end("client: \(error.debugDescription)") }
         }
         b.start(queue: LanQueue.queue)
+    }
+
+    private func cancelConnectTimeout() {
+        lock.lock()
+        let timer = connectTimeout
+        connectTimeout = nil
+        lock.unlock()
+        timer?.cancel()
     }
 
     private func pump(_ from: NWConnection, _ to: NWConnection) {
@@ -623,7 +682,10 @@ final class Splice: @unchecked Sendable {
         over = true
         let callback = ended
         ended = nil
+        let timer = connectTimeout
+        connectTimeout = nil
         lock.unlock()
+        timer?.cancel()
         a.cancel(); b.cancel()
         callback?(failure)
     }

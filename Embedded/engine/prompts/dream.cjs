@@ -24,5 +24,9 @@ Answer with exactly this and nothing else:
 …entries of MEMORY…
 </memory>`,
 
+  /** One message of a conversation excerpt, and one conversation of them. */
+  line: (role, text) => `${role === 'user' ? 'User' : 'Assistant'}: ${text}`,
+  conversation: (day, lines) => `## Conversation of ${day}\n${lines.join('\n')}`,
+
   input: ({ today, user, memory, transcript }) => `Today is ${today}.\n\n<user>\n${user}\n</user>\n<memory>\n${memory}\n</memory>\n\n# Conversations since the last review\n\n${transcript || '(none)'}`,
 };

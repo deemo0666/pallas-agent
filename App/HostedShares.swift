@@ -61,21 +61,18 @@ enum HostedShares {
     }
 
     private static func send(_ request: URLRequest, limit: Int, status: Int, allowMissing: Bool = false) async throws -> Data {
-        let session = URLSession(configuration: .ephemeral, delegate: RedirectPolicy(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        let (bytes, response) = try await session.bytes(for: request)
+        let data: Data, response: URLResponse
+        do {
+            (data, response) = try await BoundedHTTP.data(for: request, limit: limit, configuration: .ephemeral, followHTTPSRedirects: false)
+        } catch BoundedTransferError.tooLarge {
+            throw HostError(String(localized: "分享文件过大。"))
+        }
         if allowMissing, (response as? HTTPURLResponse)?.statusCode == 404 { return Data() }
         if request.httpMethod == "GET", (response as? HTTPURLResponse)?.statusCode == 404 {
             throw HostError(String(localized: "链接已过期或已被删除（HTTP 404）。"), code: "share/not-found")
         }
         guard let reply = response as? HTTPURLResponse, reply.statusCode == status else {
             throw HostError(String(localized: "分享服务返回 HTTP ") + String((response as? HTTPURLResponse)?.statusCode ?? 0) + String(localized: "。"))
-        }
-        guard response.expectedContentLength <= limit else { throw HostError(String(localized: "分享文件过大。")) }
-        var data = Data()
-        for try await byte in bytes {
-            guard data.count < limit else { throw HostError(String(localized: "分享文件过大。")) }
-            data.append(byte)
         }
         return data
     }

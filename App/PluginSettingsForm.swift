@@ -165,6 +165,7 @@ struct PluginSettingsForm: View {
     @State private var document: ConfigDocument?
     @State private var fields: [ConfigField] = []
     @State private var draft: [String: Any] = [:]
+    @State private var clearingSecrets: Set<String> = []
     @State private var secretDraft: [String: String] = [:]
     @State private var missing = false
     @State private var issue: String?
@@ -172,12 +173,19 @@ struct PluginSettingsForm: View {
     @State private var saving = false
 
     private var editable: Bool { document?.writable == true && document?.revision != nil && !saving }
-    private var changed: Bool { !pendingOps().isEmpty }
+    private var invalidNumber: Bool {
+        fields.contains { field in
+            guard case .number(let low, let high, let step) = field.kind, let text = draft[field.key] as? String else { return false }
+            return Self.numeric(text, low: low, high: high, step: step) == nil
+        }
+    }
+    private var changed: Bool { invalidNumber || !pendingOps().isEmpty }
     private var shown: [ConfigField] { ConfigSchema.relabel(fields, copy: copy) }
 
     var body: some View {
         Form {
             if let document {
+                if let issue { Section { Text(issue).foregroundStyle(.red).accessibilityIdentifier("pluginSettingsIssue") } }
                 if !document.writable {
                     Section { Text("这台设备的设置是只读的。").foregroundStyle(ChatColors.muted) }
                 }
@@ -185,12 +193,11 @@ struct PluginSettingsForm: View {
                     ForEach(shown) { field in row(field, document) }
                 }
                 Section {
-                    Button(saving ? "正在保存…" : "保存") { save() }.disabled(!editable || !changed)
+                    Button(saving ? "正在保存…" : "保存") { save() }.disabled(!editable || !changed || invalidNumber)
                         .accessibilityIdentifier("pluginSettingsSave")
-                    if changed { Button("放弃修改", role: .destructive) { draft = [:]; secretDraft = [:]; issue = nil } }
+                    if changed { Button("放弃修改", role: .destructive) { draft = [:]; secretDraft = [:]; clearingSecrets = []; issue = nil } }
                 }
                 if let notice { Section { Text(notice).accessibilityIdentifier("pluginSettingsNotice") } }
-                if let issue { Section { Text(issue).foregroundStyle(.red).accessibilityIdentifier("pluginSettingsIssue") } }
             } else if missing {
                 OfflineMessage(symbol: "slider.horizontal.3", title: String(localized: "没有可修改的设置"), detail: String(localized: "这台设备没有提供「\(ns)」的设置，或插件未启用。"))
             } else if let issue {
@@ -198,8 +205,11 @@ struct PluginSettingsForm: View {
             } else { ProgressView().frame(maxWidth: .infinity) }
         }
         .navigationTitle(title ?? ns).inlineNavigationTitle()
+        .formKeyboard()
+        .confirmFormExit(when: changed)
         .task { await load() }
-        .refreshable { await load() }
+        .refreshable { if draft.isEmpty && secretDraft.isEmpty && clearingSecrets.isEmpty { await load() } }
+        .scrollDismissesKeyboard(.interactively)
         .autocorrectionDisabled().noAutomaticCapitalization()
     }
 
@@ -213,9 +223,10 @@ struct PluginSettingsForm: View {
                 Toggle(field.title, isOn: Binding(get: { current as? Bool ?? false }, set: { draft[field.key] = $0 })).disabled(!enabled)
             case .number(let low, let high, let step):
                 LabeledContent(field.title) {
-                    TextField("数值", text: Binding(get: { Self.number(current) }, set: { draft[field.key] = Double($0).map { Self.fit($0, step) } ?? $0 }))
-                        .decimalKeyboard().multilineTextAlignment(.trailing).disabled(!enabled)
+                    TextField("数值", text: Binding(get: { Self.number(current) }, set: { draft[field.key] = $0 }))
+                        .multilineTextAlignment(.trailing).disabled(!enabled)
                 }
+                if let text = draft[field.key] as? String, Self.numeric(text, low: low, high: high, step: step) == nil { Text("数值无效").foregroundStyle(.red) }
                 if low != nil || high != nil {
                     Text([String(localized: "范围"), low.map { Self.number($0) }, "–", high.map { Self.number($0) }].compactMap { $0 }.joined(separator: " "))
                         .font(.caption).foregroundStyle(ChatColors.muted)
@@ -229,11 +240,11 @@ struct PluginSettingsForm: View {
                     ForEach(options.indices, id: \.self) { index in Text(options[index].label).tag(options[index].value) }
                 }.disabled(!enabled).accessibilityIdentifier("pluginSetting-" + field.key)
             case .secret:
-                LabeledContent(field.title, value: document.secrets[field.key] == true ? String(localized: "已配置") : String(localized: "未配置"))
-                SecureField("输入新密钥以替换", text: Binding(get: { secretDraft[field.key] ?? "" }, set: { secretDraft[field.key] = $0 }))
+                LabeledContent(field.title, value: document.secrets[field.key] == true && !clearingSecrets.contains(field.key) ? String(localized: "已配置") : String(localized: "未配置"))
+                SecureField("输入新密钥以替换", text: Binding(get: { secretDraft[field.key] ?? "" }, set: { secretDraft[field.key] = $0; clearingSecrets.remove(field.key) }))
                     .disabled(!enabled).accessibilityIdentifier("pluginSecret-" + field.key)
-                if document.secrets[field.key] == true, enabled {
-                    Button("清除已保存的密钥", role: .destructive) { secretDraft[field.key] = "\u{0}" }
+                if document.secrets[field.key] == true, enabled, !clearingSecrets.contains(field.key) {
+                    Button("清除已保存的密钥", role: .destructive) { secretDraft[field.key] = nil; clearingSecrets.insert(field.key) }
                 }
             case .readOnly:
                 LabeledContent(field.title, value: Self.summary(current))
@@ -246,10 +257,17 @@ struct PluginSettingsForm: View {
     private static func number(_ value: Any?) -> String {
         guard let number = value as? NSNumber else { return value.map { "\($0)" } ?? "" }
         let double = number.doubleValue
-        return double == double.rounded() ? String(Int(double)) : String(double)
+        return Int(exactly: double).map(String.init) ?? number.stringValue
     }
 
-    private static func fit(_ value: Double, _ step: Double?) -> Any { step == 1 ? Int(value) as Any : value as Any }
+    private static func numeric(_ text: String, low: Double?, high: Double?, step: Double?) -> NSNumber? {
+        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: Locale.current.decimalSeparator ?? ".", with: ".")
+        guard let value = Double(normalized), value.isFinite, low.map({ value >= $0 }) ?? true,
+              high.map({ value <= $0 }) ?? true else { return nil }
+        if step == 1 { return Int(exactly: value).map { NSNumber(value: $0) } }
+        return NSNumber(value: value)
+    }
 
     private static func summary(_ value: Any?) -> String {
         guard let value else { return String(localized: "默认") }
@@ -265,12 +283,15 @@ struct PluginSettingsForm: View {
         var ops: [Object] = []
         for field in fields {
             if case .secret = field.kind {
-                guard let typed = secretDraft[field.key], !typed.isEmpty else { continue }
-                ops.append(typed == "\u{0}" ? ["op": "unset", "path": [field.key]] : ["op": "set", "path": [field.key], "value": typed])
+                if clearingSecrets.contains(field.key) { ops.append(["op": "unset", "path": [field.key]]) }
+                else if let typed = secretDraft[field.key], !typed.isEmpty { ops.append(["op": "set", "path": [field.key], "value": typed]) }
                 continue
             }
             guard var value = draft[field.key] else { continue }
-            if case .number = field.kind, let text = value as? String { guard let parsed = Double(text) else { continue }; value = parsed }
+            if case .number(let low, let high, let step) = field.kind, let text = value as? String {
+                guard let parsed = Self.numeric(text, low: low, high: high, step: step) else { continue }
+                value = parsed
+            }
             let shown = document.value[field.key] ?? field.fallback
             if let shown, (shown as? NSObject)?.isEqual(value) == true { continue }
             let inherited = document.base[field.key] ?? field.fallback
@@ -307,9 +328,16 @@ struct PluginSettingsForm: View {
                 self.document = saved
                 fields = ConfigSchema.fields(saved.schema ?? document.schema)
                 // Only the edits the host now reports drop out of the draft; anything else stays for another try.
-                let unconfirmed = draft.filter { key, value in !(((saved.value[key] ?? saved.base[key]) as? NSObject)?.isEqual(value) ?? false) }.map(\.key)
+                let unconfirmed = draft.keys.filter { key in
+                    guard let field = fields.first(where: { $0.key == key }) else { return true }
+                    var expected = draft[key]
+                    if case .number(let low, let high, let step) = field.kind, let text = expected as? String {
+                        expected = Self.numeric(text, low: low, high: high, step: step)
+                    }
+                    return !(((saved.value[key] ?? saved.base[key] ?? field.fallback) as? NSObject)?.isEqual(expected) ?? false)
+                }
                 draft = draft.filter { unconfirmed.contains($0.key) }
-                secretDraft = [:]
+                secretDraft = [:]; clearingSecrets = []
                 await load()
                 notice = unconfirmed.isEmpty ? String(localized: "已保存。") : String(localized: "这几项没有存上：") + unconfirmed.joined(separator: String(localized: "、"))
             } catch let error as HostError where error.code == "settings/conflict" {

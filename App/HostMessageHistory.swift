@@ -23,11 +23,21 @@ private indirect enum StreamItem: Identifiable {
     case tool(ToolEntry)
     case group([ToolEntry], live: Bool)
     case notice(Message)
-    case process(TurnTrace, [StreamItem], label: String, cut: Int?)
+    case process(TurnTrace, [StreamItem], label: String, failed: Bool, cut: Int?)
     case footnote(TurnTrace)
     case changes([TurnFileChange], anchor: String)
-    case files([HostDeliverable], turn: Int)
+    /// [key] is the turn and its session (`HostDeliverable.turnKey`).
+    case files([HostDeliverable], key: String)
+    case browser(BrowserPage, anchor: String, latest: Bool)
     case interaction(Object)
+    /// Where a new segment of the main conversation begins (a line, then what it carried over).
+    case segment(String)
+    /// The time over a turn that opens the page or comes a while after the one before: 「昨天 18:20」.
+    case stamp(Date, anchor: String)
+    /// Main: a step you allowed or turned down, where its card stood: 正在做 → 办好了 / 没办成, or 你没允许.
+    case decided(ToolEntry, outcome: String)
+    /// Main: a step that left something behind you should know of, as one line (an automation made or changed).
+    case event(ToolEntry)
 
     var id: String {
         switch self {
@@ -36,11 +46,16 @@ private indirect enum StreamItem: Identifiable {
         case .tool(let entry): "t" + entry.id.uuidString
         case .group(let entries, _): "g" + (entries.first?.id.uuidString ?? "")
         case .notice(let m): "n" + m.id.uuidString
-        case .process(let trace, _, _, let cut): "p\(trace.startSeq)" + (cut.map { "@\($0)" } ?? "")
+        case .process(let trace, _, _, _, let cut): "p\(trace.startSeq)" + (cut.map { "@\($0)" } ?? "")
         case .footnote(let trace): "f\(trace.startSeq)"
         case .changes(_, let anchor): "c" + anchor
-        case .files(_, let turn): "d\(turn)"
+        case .files(_, let key): "d" + key
+        case .browser(_, let anchor, _): "b" + anchor
         case .interaction(let event): "i" + (event["eventId"] as? String ?? "")
+        case .segment(let segment): "s" + segment
+        case .stamp(_, let anchor): "ts" + anchor
+        case .decided(let entry, _): "dc" + entry.id.uuidString
+        case .event(let entry): "ev" + entry.id.uuidString
         }
     }
 
@@ -52,19 +67,28 @@ private indirect enum StreamItem: Identifiable {
         case .tool, .group: return true
         case .assistant(let m, let thinking, let text, _, _):
             return thinking && (!text || m.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        case .notice(let m): return m.notice?.kind != "error" && m.notice?.kind != "late"
+        case .notice(let m): return !["error", "late", "outbox"].contains(m.notice?.kind ?? "")
         default: return false
         }
     }
 
     var isCard: Bool {
-        switch self { case .changes, .files, .interaction: true; default: false }
+        switch self {
+        case .changes, .files, .browser, .interaction, .decided: true
+        default: false
+        }
     }
 
     /// 换轮 24、同一轮 8、相邻过程行 0、卡片 12、脚注 4.
     func gap(after previous: StreamItem?) -> CGFloat {
         guard let previous else { return 0 }
-        if isUser { return previous.isUser ? 8 : 24 }
+        if case .segment = self { return 24 }
+        if case .stamp = self { return 24 }
+        if isUser {
+            if case .segment = previous { return 16 }
+            if case .stamp = previous { return 8 }
+            return previous.isUser ? 8 : 24
+        }
         if isProcess && previous.isProcess { return 0 }
         if isCard { return 12 }
         if case .footnote = self { return 4 }
@@ -147,7 +171,7 @@ private struct SheetTarget: Identifiable { let id: Int }
 /// Where a failed turn's button leads: the DeepSeek account (top up, sign in) or the saved API keys.
 #if os(iOS)
 private enum NoticeDestination: String, Identifiable {
-    case account, apiKeys
+    case account, chatGPT, apiKeys
     var id: String { rawValue }
 }
 #endif
@@ -156,10 +180,12 @@ struct HostMessageHistory: View {
     @ObservedObject var chat: Conversation
     let font: Font
     let share: (UUID) -> Void
+    let quote: (String) -> Void
     @AppStorage("collapseChatSteps") private var foldTurns = true
-    @State private var firstFrame = CGRect.null
+
     @State private var anchor: (id: String, point: UnitPoint)?
     @State private var following = true
+    @State private var openedTools = Set<UUID>()
     @State private var nearEnd = true
     @State private var unseen = false
     @State private var topVisible = false
@@ -169,7 +195,26 @@ struct HostMessageHistory: View {
     #endif
     /// 哪些行是打开后才来的：只有它们播进场动画。
     @State private var ledger = EntranceLedger()
+    @State private var projection = Projection()
+    @Environment(\.locale) private var locale
+    private final class Projection {
+        var revision = -1
+        var fold = false
+        var main = false
+        var locale = ""
+        var rows: [StreamItem] = []
+        var placed: [Placed] = []
+        var ids: [String] = []
+        var pending: Set<String> = []
+    }
     @State private var probe = ScrollProbe()
+    /// 哪些行真画出来了；回到前台时列表空着就换一个 epoch，让懒加载列表整个重建。
+    @State private var presence = RowPresence()
+    @State private var listEpoch = 0
+    /// 前台的空白检查：行变了之后等布局稳下来再看，连续两次都空才重建。
+    @State private var blankCheck: Task<Void, Never>?
+    /// What takes 回到底部 the rest of the way after its glide.
+    @State private var landing: Task<Void, Never>?
     @Environment(\.scenePhase) private var scenePhase
     /// 逐字显现推进时跟随到底部用。
     @State private var proxy: ScrollViewProxy?
@@ -179,18 +224,68 @@ struct HostMessageHistory: View {
         return { Task { await chat.branch(kind, at: row) } }
     }
 
+    /// The long-press menu's emoji row: for a message the conversation has saved (it has its place in the record).
+    private func reactAction(_ row: Message) -> ((String) -> Void)? {
+        return nil
+    }
+
+    /// The emoji the person put on [row].
+    private func reaction(_ row: Message) -> String? {
+        return nil
+    }
+
+    /// 带回主对话: a finished reply of a side conversation on 本机.
+    private func bringBack(_ row: Message) -> (() -> Void)? {
+        guard chat.canBringBack(row) else { return nil }
+        return { Task { await chat.bringBack(row) } }
+    }
+
     // MARK: Rows
+
+    /// A conversation shows Pallas's words, the cards that need you and what came of the work. How it worked (steps,
+    /// thinking, changes, the turn's time) is in the pill under the title while it works and in 对话详情 › 过程.
+    /// Every conversation now, side chats and another device's too (the AI team's bots keep their old rows).
+    private var showsWorkElsewhere: Bool { !chat.botSession }
+
+    /// What the main conversation keeps of a row: every word Pallas says (also between steps, so nothing it said
+    /// disappears when the turn ends), the cards that need you or show a result, errors, segment lines.
+    private func mainRows(_ row: StreamItem) -> [StreamItem] {
+        switch row {
+        case .user, .segment, .stamp, .files, .interaction: return [row]
+        case .assistant(let m, _, let text, let actions, _):
+            guard text, m.text.contains(where: { !$0.isWhitespace }) || !m.images.isEmpty else { return [] }
+            return [.assistant(m, thinking: false, text: true, actions: actions, footnote: nil)]
+        case .notice: return row.isProcess ? [] : [row]
+        case .tool(let entry): return mainStep(entry)
+        case .group(let entries, _): return entries.flatMap(mainStep)
+        // The page Pallas is using, live, as Muse keeps its browser card: only the latest one, to watch or take over.
+        case .browser(_, _, let latest): return latest ? [row] : []
+        default: return []
+        }
+    }
+
+    /// What the main conversation keeps of a step: the card of a decision you made on it, or one line for what it
+    /// left behind; nothing for the rest.
+    private func mainStep(_ entry: ToolEntry) -> [StreamItem] {
+        if let outcome = chat.approvalOutcomes[Conversation.callID(of: entry.step)] { return [.decided(entry, outcome: outcome)] }
+        if entry.status == .succeeded, ["schedule_create", "schedule_edit"].contains(entry.step.name) { return [.event(entry)] }
+        return []
+    }
 
     /// Rows from events: turns, tool groups, folded processes, footnotes, change cards, cards.
     private func derive() -> [StreamItem] {
+        let main = showsWorkElsewhere
         let traces = chat.traces
         let messages = chat.messages
         let running = chat.phase == .replying
         let approvals = chat.interactions.filter { $0["event"] as? String == "approval/request" }
         var byCall: [String: Object] = [:]
         for item in approvals { if let call = (item["request"] as? Object)?["callId"] as? String { byCall[call] = item } }
-        let deliverables = Dictionary(grouping: chat.deliverables, by: \.turn)
-        var attached = Set<String>(), shownFiles = Set<Int>()
+        let deliverables = Dictionary(grouping: chat.deliverables, by: \.turnKey)
+        var attached = Set<String>(), shownFiles = Set<String>()
+        // The session the chat follows: the turn records (traces) are its own. Rows of an earlier segment of the main
+        // conversation carry their own session, whose turn and sequence numbers overlap with this one's.
+        let following = chat.connection?.sessionID ?? ""
 
         var rows: [StreamItem] = []
         var tools: [ToolEntry] = []
@@ -199,6 +294,7 @@ struct HostMessageHistory: View {
         var lastText: Int?
         var turn: TurnTrace?
         var turnNumber: Int?
+        var turnSegment: String?
         var turnTools: [ToolEntry] = []
         var cursor = 0
 
@@ -260,13 +356,14 @@ struct HostMessageHistory: View {
             if toolCalls == 0 && replies == 0 && process.count <= 1 { return reply }
             let thoughts = process.filter { if case .assistant(let m, true, _, _, _) = $0 { return !m.thinking.isEmpty }; return false }.count
             // What was done, not how many calls it took: 「已完成 · 操作手机 6 步 · 改了 2 个文件」.
-            var parts = [String(localized: "已完成")]
+            let failures = worked.filter { $0.status == .failed || $0.status == .denied }.count
+            var parts = [failures == 0 ? String(localized: "已完成") : String(localized: "有步骤未完成")]
             if toolCalls > 0 {
                 let done = ToolSummary.parts(worked)
                 parts += done.isEmpty ? [String(localized: "做了 \(toolCalls) 步操作")] : Array(done.prefix(3))
             } else if replies > 0 { parts.append(String(localized: "说明了 \(replies) 次")) }
             else if thoughts > 0 { parts.append(String(localized: "思考了 \(thoughts) 次")) }
-            var replacement: [StreamItem] = [.process(trace, process, label: parts.joined(separator: " · "), cut: cut)] + kept
+            var replacement: [StreamItem] = [.process(trace, process, label: parts.joined(separator: " · "), failed: failures > 0, cut: cut)] + kept
             if let answerRow { replacement.append(answerRow) }
             let removed = (answer.map { $0 + 1 } ?? end) - start
             rows.replaceSubrange(start..<(start + removed), with: replacement)
@@ -280,7 +377,7 @@ struct HostMessageHistory: View {
             let last = cut == nil
             let done = turn.flatMap { !$0.running && $0.endSeq != nil ? $0 : nil }
             var index = lastText
-            if foldTurns, let done, pieceStart != nil, done.completed { index = fold(done, reply: index, cut: cut) }
+            if foldTurns && !main, let done, pieceStart != nil, done.completed { index = fold(done, reply: index, cut: cut) }
             let footnote = last ? done : nil
             if let index, case .assistant(let m, let thinking, let text, _, _) = rows[index] {
                 rows[index] = .assistant(m, thinking: thinking, text: text, actions: true, footnote: footnote)
@@ -295,31 +392,46 @@ struct HostMessageHistory: View {
                 let anchor = turnTools.first { $0.step.kind == .edit }?.step.id ?? "\(pieceEnd)"
                 rows.insert(.changes(files, anchor: anchor), at: pieceEnd); pieceEnd += 1
             }
-            if let number = turn?.turn ?? turnNumber, !shownFiles.contains(number), let cards = deliverables[number], !cards.isEmpty {
-                shownFiles.insert(number)
-                rows.insert(.files(cards, turn: number), at: pieceEnd); pieceEnd += 1
+            if let (page, anchor) = BrowserPage.last(in: turnTools.map(\.step)) {
+                rows.insert(.browser(page, anchor: anchor, latest: false), at: pieceEnd); pieceEnd += 1
+            }
+            let key = turn.map { HostDeliverable.turnKey(following, $0.turn) } ?? turnNumber.map { HostDeliverable.turnKey(turnSegment ?? following, $0) }
+            if let key, !shownFiles.contains(key), let cards = deliverables[key], !cards.isEmpty {
+                shownFiles.insert(key)
+                rows.insert(.files(cards, key: key), at: pieceEnd); pieceEnd += 1
             }
             turnTools = []
             turnNumber = nil
+            turnSegment = nil
             pieceEnd = rows.count
         }
 
+        // The main conversation's segments: a line where the segment changes between two of the person's messages,
+        // and above the first one when nothing older is left to read and that segment did not open the conversation.
+        var lastSegment: String?
+        var lastStamp: Date?
         for (i, m) in messages.enumerated() {
+            let segment = chat.segmentKey(of: m)
             if let seq = m.sequence {
-                let owner = turnAt(seq)
+                let owner = segment == following ? turnAt(seq) : nil
                 if owner?.startSeq != turn?.startSeq {
                     close()
                     turn = owner
                 }
             }
-            if let number = m.turn { turnNumber = number }
+            if let number = m.turn {
+                // A turn of another session starts here: what the last one left is closed first.
+                if turn == nil, let open = turnNumber, turnSegment != segment || (open != number && segment != following) { close() }
+                turnNumber = number; turnSegment = segment
+            }
             if let step = m.tool {
                 var approval: Object?
-                if let pending = byCall[Conversation.callID(of: step)] {
+                // In the main conversation the step is not drawn, so its approval stands as a card of its own.
+                if !main, let pending = byCall[Conversation.callID(of: step)] {
                     approval = pending
                     if let id = pending["eventId"] as? String { attached.insert(id) }
                 }
-                let entry = ToolEntry(id: m.id, step: step, status: chat.toolStatus(step, turn: m.turn), approval: approval)
+                let entry = ToolEntry(id: m.id, step: step, status: chat.toolStatus(step, turn: m.turn, segment: segment), approval: approval)
                 tools.append(entry)
                 turnTools.append(entry)
             } else if m.outgoing {
@@ -328,6 +440,23 @@ struct HostMessageHistory: View {
                 } else {
                     close()
                     if m.sequence == nil { turn = nil }
+                }
+                if let segment = chat.segment(of: m) {
+                    // What another device handed over gets no line above it: the line under it says where it came from.
+                    if segment.hasPrefix(Conversation.carriedPrefix) {}
+                    else if let lastSegment, lastSegment != segment { rows.append(.segment(segment)) }
+                    else if lastSegment == nil, !chat.hasOlder, (PAKernel.segmentReason(segment) ?? "start") != "start" { rows.append(.segment(segment)) }
+                    lastSegment = segment
+                }
+                // A time over the first turn on the page and over one that comes half an hour or more after the last;
+                // not under a segment line, which says its own time. A message still on its way is now.
+                let sent = m.time ?? (m.sequence == nil ? Date() : nil)
+                if let sent {
+                    let underLine: Bool = { if case .segment? = rows.last { return true }; return false }()
+                    if !underLine, lastStamp.map({ sent.timeIntervalSince($0) >= 30 * 60 }) ?? true {
+                        rows.append(.stamp(sent, anchor: m.id.uuidString))
+                    }
+                    lastStamp = sent
                 }
                 rows.append(.user(m))
                 pieceEnd = rows.count
@@ -340,6 +469,10 @@ struct HostMessageHistory: View {
                 rows.append(.notice(m))
                 pieceEnd = rows.count
             } else {
+                // A saved reply with nothing to show (some models write "\n\n" before every tool call) gets no
+                // row: it would stand as an empty bubble and split the tool calls around it into single rows.
+                // The streaming reply keeps its row, since its words land without the rows being derived again.
+                if m.sequence != nil, m.thinking.isEmpty, m.images.isEmpty, !m.text.contains(where: { !$0.isWhitespace }) { continue }
                 flushTools()
                 if pieceStart == nil { pieceStart = rows.count }
                 rows.append(.assistant(m, thinking: true, text: true, actions: false, footnote: nil))
@@ -347,7 +480,32 @@ struct HostMessageHistory: View {
                 pieceEnd = rows.count
             }
         }
-        if running { flushTools(live: true) } else { close() }
+        // The segment the chat follows has nothing on screen yet (a new day, or just taken over): its line goes under
+        // what came before, so the page reads as the same conversation going on.
+        if let lastSegment, let current = chat.currentSegment, lastSegment != current,
+           !messages.contains(where: { chat.segment(of: $0) == current }) { rows.append(.segment(current)) }
+        if running {
+            flushTools(live: true)
+            // The browser the running turn is using, live, at the bottom.
+            if let (page, anchor) = BrowserPage.last(in: turnTools.map(\.step)) { rows.append(.browser(page, anchor: anchor, latest: false)) }
+        } else { close() }
+        // Only the last browser card shows the live page.
+        if let last = rows.lastIndex(where: { if case .browser = $0 { return true }; return false }),
+           case .browser(let page, let anchor, _) = rows[last] { rows[last] = .browser(page, anchor: anchor, latest: true) }
+        if main { rows = rows.flatMap(mainRows) }
+        // The icon row and the turn's time stand under the latest reply only; earlier replies open the same menu on a
+        // long press, and 对话详情 › 过程 keeps every turn's time.
+        if let latest = rows.lastIndex(where: { if case .assistant(_, _, _, true, _) = $0 { return true }; return false }) {
+            for i in rows.indices where i != latest {
+                if case .assistant(let m, let thinking, let text, true, _) = rows[i] {
+                    rows[i] = .assistant(m, thinking: thinking, text: text, actions: false, footnote: nil)
+                }
+            }
+            rows = rows.enumerated().filter { index, row in
+                if case .footnote = row { return index > latest }
+                return true
+            }.map(\.element)
+        }
         for item in approvals where !attached.contains(item["eventId"] as? String ?? "") { rows.append(.interaction(item)) }
         for item in chat.interactions where item["event"] as? String == "user-questions/request" { rows.append(.interaction(item)) }
         return rows
@@ -367,6 +525,26 @@ struct HostMessageHistory: View {
         rows.indices.map { Placed(item: rows[$0], gap: rows[$0].gap(after: $0 > 0 ? rows[$0 - 1] : nil), first: $0 == 0, index: $0) }
     }
 
+    /// Streaming text updates only the assistant row. Rebuild turn groups for structural changes.
+    private func projectedRows() -> [StreamItem] {
+        if projection.revision != chat.historyRevision || projection.fold != foldTurns || projection.main != showsWorkElsewhere
+            || projection.locale != locale.identifier {
+            let rows = derive()
+            projection.rows = rows
+            projection.placed = Self.positioned(rows)
+            projection.ids = rows.map(\.id)
+            projection.pending = Set(rows.compactMap { row in
+                if case .user(let message) = row, message.sequence == nil, !message.carried { return row.id }
+                return nil
+            })
+            projection.revision = chat.historyRevision
+            projection.fold = foldTurns
+            projection.main = showsWorkElsewhere
+            projection.locale = locale.identifier
+        }
+        return projection.rows
+    }
+
     /// 回复还没来第一个字：最后一行是刚发出的提问。
     private func waiting(_ rows: [StreamItem]) -> Bool {
         guard chat.phase == .replying, !chat.preparingPhoneCommand, case .user? = rows.last else { return false }
@@ -375,9 +553,56 @@ struct HostMessageHistory: View {
 
     /// To the end of the list, unless it all fits on screen: scrolling short content to the bottom pulls it
     /// past the top bar and it springs back, so every streamed word made a new conversation shake.
+    private func isBlank() -> Bool {
+        presence.blank(derive().map { "\(listEpoch):\($0.id)" }, atEnd: following || nearEnd)
+    }
+
+    /// Gives the list a new identity so every row is built again, and lands at the end when following.
+    private func rebuild(_ reader: ScrollViewProxy, why: String) async {
+        UITrace.note("history blank \(why): rows=\(derive().count) drawn=\(presence.onScreen.count) \(probe.summary); rebuilt")
+        listEpoch += 1
+        try? await Task.sleep(for: .milliseconds(150))
+        if following { toLatest(reader) }
+    }
+
+    /// In front: once rows settle, a list with rows but none drawn is rebuilt (two looks 0.5 s apart, so a row
+    /// that is only about to appear does not count).
+    private func checkBlankSoon(_ reader: ScrollViewProxy, why: String) {
+        blankCheck?.cancel()
+        blankCheck = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(800))
+            guard !Task.isCancelled, scenePhase == .active, isBlank() else { return }
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, scenePhase == .active, isBlank() else { return }
+            await rebuild(reader, why: why)
+        }
+    }
+
     private func toLatest(_ reader: ScrollViewProxy) {
         guard !probe.fits else { return }
         reader.scrollTo("latest", anchor: .bottom)
+    }
+
+    /// 回到底部. A lazy list aims the glide by the guessed heights of rows it has not drawn yet, so a glide from far up
+    /// can stop short of the end; once it stops, the list goes the rest of the way without one.
+    private func jumpToEnd(_ reader: ScrollViewProxy) {
+        following = true
+        unseen = false
+        if Motion.reduced { reader.scrollTo("latest", anchor: .bottom) }
+        else { withAnimation(Motion.std(Motion.emphasized)) { reader.scrollTo("latest", anchor: .bottom) } }
+        landing?.cancel()
+        landing = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(Motion.emphasized + 0.1))
+            guard !Task.isCancelled else { return }
+            UITrace.note("history jump landed toEnd=\(Int(probe.toEnd)) \(probe.summary)")
+            var tries = 0
+            while !Task.isCancelled, following, probe.toEnd > 1, tries < 6 {
+                reader.scrollTo("latest", anchor: .bottom)
+                tries += 1
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            if tries > 0 { UITrace.note("history jump settled toEnd=\(Int(probe.toEnd)) after \(tries) \(probe.summary)") }
+        }
     }
 
     private func follow(animated: Bool) {
@@ -390,31 +615,40 @@ struct HostMessageHistory: View {
     }
 
     var body: some View {
-        let rows = derive()
-        let pending = Set(rows.compactMap { row -> String? in
-            if case .user(let m) = row, m.sequence == nil { return row.id }
-            return nil
-        })
+        let rows = projectedRows()
         // A reload (reconnect, back from the background) rebuilds every row with new ids: count it as a fresh open.
-        let reloaded = ledger.prime(rows.map(\.id), pending: pending,
+        let reloaded = ledger.prime(projection.ids, pending: projection.pending,
                                     session: chat.connection.map { $0.sessionID + "#" + $0.sessionGeneration.uuidString })
         let _ = reloaded ? UITrace.note("history baseline rows=\(rows.count) messages=\(chat.messages.count) session=\(Log.session(chat.connection?.sessionID)) generation=\(chat.connection?.sessionGeneration.uuidString.prefix(8) ?? "-")") : ()
         let waitingForReply = waiting(rows)
+        let liveReply = chat.streamingReply
         GeometryReader { viewport in
             ScrollViewReader { reader in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if chat.hasOlder || chat.loadingOlder {
                             Group {
-                                if chat.loadingOlder { ProgressView().controlSize(.small) } else { Color.clear }
+                                if chat.loadingOlder { ProgressView().controlSize(.small) }
+                                else if chat.olderLoadFailed { Button("重试") { autoLoad(rows, viewport: viewport.size, retry: true) } }
+                                // Another device: its older messages come only when asked for, a page at a time.
+                                else if chat.olderOnRequest {
+                                    Button("加载更早的") { autoLoad(rows, viewport: viewport.size, retry: true) }
+                                        .font(.footnote.weight(.semibold)).foregroundStyle(ChatColors.muted)
+                                        .accessibilityIdentifier("loadOlderMessages")
+                                }
+                                else { Color.clear }
                             }
                             .frame(maxWidth: .infinity, minHeight: 48)
-                            .onAppear { topVisible = true; autoLoad(rows, viewport: viewport.size) }
+                            .onAppear { topVisible = true; if !chat.olderOnRequest { autoLoad(rows, viewport: viewport.size) } }
                             .onDisappear { topVisible = false }
                             .accessibilityLabel(chat.loadingOlder ? "正在加载更早消息" : "")
                         }
-                        ForEach(Self.positioned(rows)) { placed in
-                            rowView(placed.item)
+                        // 无痕旁聊: said once at the top, where the conversation begins.
+                        if !chat.hasOlder, PAKernel.isIncognito(chat.connection?.sessionID) {
+                            IncognitoNote().frame(maxWidth: .infinity).padding(.bottom, 16)
+                        }
+                        ForEach(projection.placed) { placed in
+                            rowView(placed.item, liveReply: liveReply)
                                 .modifier(StreamEntrance(play: ledger.play(placed.id, index: placed.index, count: rows.count),
                                                          rise: placed.item.isUser))
                                 .padding(.top, placed.gap)
@@ -426,23 +660,33 @@ struct HostMessageHistory: View {
                                     }
                                 }
                                 .id(placed.id)
+                                .onAppear { [listEpoch] in presence.appeared("\(listEpoch):\(placed.id)") }
+                                .onDisappear { [listEpoch] in presence.disappeared("\(listEpoch):\(placed.id)") }
                         }
                         if waitingForReply {
                             TypingDots().padding(.top, 14).frame(maxWidth: .infinity, alignment: .leading)
                                 .transition(.asymmetric(insertion: .opacity.animation(Motion.std(Motion.quick)),
                                                         removal: .opacity.animation(.linear(duration: 0.09))))
                         }
-                        Color.clear.frame(height: 1).id("latest")
+                        // The list's very end, its bottom margin included: scrolled to, nothing is left below.
+                        Color.clear.frame(height: 1).padding(.bottom).id("latest")
                     }
                     .animation(.linear(duration: 0.09), value: waitingForReply)
-                    .padding()
+                    .padding(.horizontal).padding(.top)
+                    // One readable column on a wide iPad, the composer's width.
+                    .frame(maxWidth: 692).frame(maxWidth: .infinity)
                     .background {
                         GeometryReader { geometry in
                             Color.clear.preference(key: HistoryEnd.self, value: geometry.frame(in: .named("hostHistory")).maxY)
                         }
                     }
                 }
+                // A new identity builds the whole list again and, like opening the conversation, starts at the end.
+                .id(listEpoch)
                 .coordinateSpace(name: "hostHistory")
+                #if os(iOS)
+                .environment(\.chatHistoryFollowing, $following)
+                #endif
                 .accessibilityIdentifier("hostHistory")
                 .modifier(StartAtEnd())
                 .onAppear {
@@ -454,16 +698,24 @@ struct HostMessageHistory: View {
                     }
                 }
                 .modifier(HistoryTracking(following: $following, nearEnd: $nearEnd, height: viewport.size.height) { anchor = nil })
-                .modifier(ScrollProbing(probe: probe))
+                .modifier(ScrollProbing(probe: probe) {
+                    if following, anchor == nil, !chat.loadingOlder { toLatest(reader) }
+                })
                 .onChange(of: scenePhase) { _, phase in
                     guard phase == .active else { return }
-                    // Once layout has settled after coming back: what the list holds and where it is scrolled.
                     Task { @MainActor in
-                        try? await Task.sleep(for: .seconds(1))
-                        UITrace.note("history on return rows=\(derive().count) messages=\(chat.messages.count) chat=\(chat.phase) following=\(following) nearEnd=\(nearEnd) \(probe.summary) viewport \(Int(viewport.size.height))")
+                        // Rows replaced in the background can leave the lazy list laid out but with no row drawn:
+                        // give it a new identity so every row is built again.
+                        try? await Task.sleep(for: .milliseconds(400))
+                        if scenePhase == .active, isBlank() {
+                            await rebuild(reader, why: "on return")
+                        }
+                        // Once layout has settled after coming back: what the list holds and where it is scrolled.
+                        try? await Task.sleep(for: .milliseconds(600))
+                        UITrace.note("history on return rows=\(derive().count) drawn=\(presence.onScreen.count) messages=\(chat.messages.count) chat=\(chat.phase) following=\(following) nearEnd=\(nearEnd) \(probe.summary) viewport \(Int(viewport.size.height))")
                     }
                 }
-                .onPreferenceChange(FirstMessageFrame.self) { firstFrame = $0 }
+                .onPreferenceChange(FirstMessageFrame.self) { probe.firstFrame = $0 }
                 .onChange(of: rows.first?.id) { _, _ in
                     if let anchor {
                         reader.scrollTo(anchor.id, anchor: anchor.point)
@@ -472,6 +724,7 @@ struct HostMessageHistory: View {
                 }
                 .onChange(of: chat.messages.last?.id, initial: true) { old, id in
                     // A new row glides into view; the first layout just lands at the end.
+                    if old != nil, chat.messages.last?.outgoing == true { following = true; unseen = false }
                     if following && id != nil {
                         if old == nil { toLatest(reader) } else { follow(animated: true) }
                     } else if id != nil { unseen = true }
@@ -481,7 +734,10 @@ struct HostMessageHistory: View {
                 }
                 .onChange(of: chat.phase) { _, _ in
                     if following { toLatest(reader) }
+                    checkBlankSoon(reader, why: "after phase \(chat.phase)")
                 }
+                // The list can also lose every drawn row in front, e.g. when a finished turn reshapes its rows.
+                .onChange(of: rows.count) { _, _ in checkBlankSoon(reader, why: "after rows changed") }
                 .onChange(of: chat.interactions.count) { _, _ in
                     if following { toLatest(reader) }
                 }
@@ -490,7 +746,7 @@ struct HostMessageHistory: View {
                     guard following || nearEnd else { return }
                     Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(120))
-                        toLatest(reader)
+                        if following { toLatest(reader) }
                     }
                 }
                 .onChange(of: following) { _, value in
@@ -503,11 +759,7 @@ struct HostMessageHistory: View {
                     // Pops in from 0.6× on a spring, leaves in 160ms.
                     ZStack {
                         if !following && !nearEnd {
-                            JumpToBottom(waiting: chat.interactions.count, unseen: unseen) {
-                                following = true
-                                unseen = false
-                                withAnimation(Motion.std(Motion.emphasized)) { reader.scrollTo("latest", anchor: .bottom) }
-                            }.padding(12)
+                            JumpToBottom(waiting: chat.interactions.count, unseen: unseen) { jumpToEnd(reader) }.padding(12)
                             .transition(.asymmetric(insertion: .scale(scale: 0.6).combined(with: .opacity),
                                                     removal: .scale(scale: 0.8).combined(with: .opacity).animation(Motion.enter(Motion.quick))))
                         }
@@ -515,7 +767,7 @@ struct HostMessageHistory: View {
                 }
                 .overlay(alignment: .bottom) {
                     if let toast = chat.forkToast {
-                        ForkToast(text: toast, parent: chat.forkParent, chat: chat).padding(.bottom, 12).padding(.horizontal, 16)
+                        ForkToast(text: toast, parent: chat.forkParent, chat: chat).padding(.bottom, !following && !nearEnd ? 64 : 12).padding(.horizontal, 16)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
@@ -531,6 +783,7 @@ struct HostMessageHistory: View {
                         Group {
                             switch target {
                             case .account: DeepSeekAccountPage()
+                            case .chatGPT: ChatGPTAccountPage()
                             case .apiKeys: ThirdPartyListPage()
                             }
                         }
@@ -544,10 +797,11 @@ struct HostMessageHistory: View {
     }
 
     /// Older messages load when the top comes into view (after the person scrolled, or when everything fits).
-    private func autoLoad(_ rows: [StreamItem], viewport: CGSize) {
+    private func autoLoad(_ rows: [StreamItem], viewport: CGSize, retry: Bool = false) {
         Task {
             try? await Task.sleep(for: .milliseconds(350))
-            guard topVisible, !following || nearEnd, chat.hasOlder, !chat.loadingOlder else { return }
+            guard topVisible, retry || !chat.olderLoadFailed, retry || !following || nearEnd, chat.hasOlder, !chat.loadingOlder else { return }
+            let firstFrame = probe.firstFrame
             if let first = rows.first, !firstFrame.isNull {
                 let span = viewport.height - firstFrame.height
                 let y = abs(span) > 1 ? firstFrame.minY / span : 0
@@ -561,60 +815,90 @@ struct HostMessageHistory: View {
 
     // MARK: Row views
 
-    private func rowView(_ row: StreamItem) -> AnyView {
+    @ViewBuilder private func rowView(_ row: StreamItem, liveReply: Message?) -> some View {
         switch row {
-        case .user(let m): return AnyView(userRow(m))
+        case .user(let m): userRow(m)
         case .assistant(let m, let thinking, let text, let actions, let footnote):
-            return AnyView(assistantRow(m, thinking: thinking, text: text, actions: actions, footnote: footnote))
+            let current = liveReply.flatMap { $0.id == m.id ? $0 : nil } ?? m
+            assistantRow(current, thinking: thinking, text: text, actions: actions, footnote: footnote)
         case .tool(let entry):
-            return AnyView(ToolRowView(step: entry.step, status: entry.status, workspace: chat.workspace, host: chat.connection, chat: chat, approval: entry.approval))
+            ToolRowView(step: entry.step, status: entry.status, workspace: chat.workspace, host: chat.connection, chat: chat, approval: entry.approval, disclosure: entry.disclosure(in: $openedTools))
         case .group(let entries, let live):
-            return AnyView(ToolGroupView(entries: entries, live: live, workspace: chat.workspace, host: chat.connection, chat: chat))
+            ToolGroupView(entries: entries, live: live, workspace: chat.workspace, host: chat.connection, chat: chat, opened: $openedTools)
         case .notice(let m):
-            return AnyView(NoticeRowView(notice: m.notice ?? TurnNotice(kind: "error"), action: noticeAction(m)))
-        case .process(_, let items, let label, _):
-            return AnyView(TurnProcessView(label: label) {
+            NoticeRowView(notice: m.notice ?? TurnNotice(kind: "error"), action: noticeAction(m))
+        case .process(_, let items, let label, let failed, _):
+            AnyView(TurnProcessView(label: label, failed: failed) {
                 ForEach(items.indices, id: \.self) { i in
-                    rowView(items[i]).padding(.top, items[i].gap(after: i > 0 ? items[i - 1] : nil))
+                    rowView(items[i], liveReply: liveReply).padding(.top, items[i].gap(after: i > 0 ? items[i - 1] : nil))
                 }
             })
         case .footnote(let trace):
-            return AnyView(HStack { Spacer(); TurnFootnote(trace: trace) { trajectory = SheetTarget(id: trace.startSeq) } })
+            HStack { Spacer(); TurnFootnote(trace: trace) { trajectory = SheetTarget(id: trace.startSeq) } }
         case .changes(let files, _):
-            return AnyView(ChangeCardView(files: files, workspace: chat.workspace))
+            ChangeCardView(files: files, workspace: chat.workspace)
         case .files(let files, _):
-            if let host = chat.connection { return AnyView(HostTurnFiles(host: host, files: files)) }
-            return AnyView(EmptyView())
+            if let host = chat.connection { HostTurnFiles(host: host, files: files) }
+        case .browser(let page, _, let latest):
+            BrowserCard(page: page, latest: latest)
         case .interaction(let event):
-            return AnyView(HostInteractionView(event: event, chat: chat).id(event["eventId"] as? String))
+            HostInteractionView(event: event, chat: chat).id(event["eventId"] as? String)
+        case .segment(let segment):
+            EmptyView().id(segment)
+        case .decided(let entry, let outcome):
+            DecisionCard(entry: entry, outcome: outcome, workspace: chat.workspace)
+        case .event(let entry):
+            HStack(spacing: 8) {
+                Image(systemName: ChatStep.symbol(for: entry.step.name)).font(.system(size: 14)).foregroundStyle(ChatColors.muted)
+                Text(verbatim: [entry.step.verb, entry.step.summary(in: chat.workspace)].filter { !$0.isEmpty }.joined(separator: String(localized: "：")))
+                    .font(.subheadline).foregroundStyle(ChatColors.secondary).lineLimit(2)
+                Spacer(minLength: 0)
+            }.padding(.horizontal, 4).accessibilityElement(children: .combine)
+        case .stamp(let date, _):
+            Text(verbatim: Calendar.current.isDateInToday(date) ? date.formatted(date: .omitted, time: .shortened) : ChatTime.when(date))
+                .font(.caption).foregroundStyle(ChatColors.muted)
+                .frame(maxWidth: .infinity).accessibilityAddTraits(.isStaticText)
         }
     }
 
     @ViewBuilder private func userRow(_ m: Message) -> some View {
-        let pending = m.sequence == nil && !chat.botSession
+        // A message sent while Pallas works is delivered and read before its next step: no 「插话中」, no dimming.
+        let pending = m.sequence == nil && !m.carried && !chat.botSession && !m.steering
         VStack(alignment: .trailing, spacing: 6) {
             if let host = chat.connection, !m.images.isEmpty {
                 if m.images.count > 1 {
-                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(DraftImageStack.side), spacing: 6), count: min(3, m.images.count)), alignment: .trailing, spacing: 6) {
-                        HostImageGallery(host: host, images: m.images, square: DraftImageStack.side)
-                    }.fixedSize()
+                    AttachmentGrid(count: m.images.count) { side in
+                        HostImageGallery(host: host, images: m.images, square: side)
+                    }
                 } else { HostImageGallery(host: host, images: m.images) }
             } else if !m.drafts.isEmpty {
                 DraftImageStack(images: m.drafts.filter(\.isImage))
             }
-            ForEach(m.files.indices, id: \.self) { FileAttachmentCard(name: m.files[$0]) }
+            let pickedFiles = m.pickedFileSources.isEmpty ? m.drafts.filter { !$0.isImage } : m.pickedFileSources
+            ForEach(m.files.indices, id: \.self) { index in
+                FileAttachmentCard(name: m.files[index], draft: pickedFiles.indices.contains(index) && pickedFiles[index].name == m.files[index] ? pickedFiles[index] : nil,
+                                   source: m.fileSources.indices.contains(index) ? m.fileSources[index] : nil, host: chat.connection)
+            }
             if !m.bubbleText.isEmpty {
                 MessageBubble(text: m.bubbleText, outgoing: true, font: font,
-                              share: { share(m.id) }, quote: { chat.draft = MessageBubble.quoting(m.bubbleText, in: chat.draft) },
-                              edit: action(.edit, m))
+                              share: { share(m.id) }, quote: quote,
+                              edit: action(.edit, m),
+                              forget: chat.canForget(m) ? { Task { await chat.forget(m) } } : nil,
+                              broughtFrom: AppPrompts.sideChatNote(in: m.prompt ?? m.text)?.title,
+                              reaction: reaction(m),
+                              react: reactAction(m))
             }
             if m.failed {
                 HStack(spacing: 4) {
                     Label("未送达 · 已保留", systemImage: "exclamationmark.circle").font(.caption).foregroundStyle(ChatColors.muted)
+                    if let held = chat.heldForModel, held.requestID == m.requestID {
+                        Button("选择模型") { chat.askForModel() }.font(.caption.weight(.semibold))
+                            .accessibilityIdentifier("heldPickModel")
+                    }
                     Button("编辑后重发") { chat.editFailed(m.id) }.font(.caption.weight(.semibold))
                 }.padding(.trailing, 8)
             } else if pending {
-                Label(m.steering ? "插话中" : "发送中", systemImage: "clock").font(.caption).foregroundStyle(ChatColors.muted)
+                Label("发送中", systemImage: "clock").font(.caption).foregroundStyle(ChatColors.muted)
                     .padding(.trailing, 8)
                     .transition(.reveal(Motion.standard))
             }
@@ -627,20 +911,24 @@ struct HostMessageHistory: View {
     @ViewBuilder private func assistantRow(_ m: Message, thinking: Bool, text: Bool, actions: Bool, footnote: TurnTrace?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             if thinking && !m.thinking.isEmpty {
-                ThinkingRow(text: m.thinking, active: m.sequence == nil && chat.phase == .replying && m.text.isEmpty)
+                ThinkingRow(text: m.thinking, active: m.sequence == nil && chat.phase == .replying && !m.text.contains(where: { !$0.isWhitespace }))
             }
             if text {
                 if let host = chat.connection, !m.images.isEmpty {
                     HostImageGallery(host: host, images: m.images).frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if !m.text.isEmpty {
+                // Only line breaks or spaces so far (the streaming reply before its first word): no bubble, so no lone ⋯.
+                if m.text.contains(where: { !$0.isWhitespace }) {
                     MessageBubble(text: m.text, outgoing: false, font: font,
-                                  share: { share(m.id) }, quote: { chat.draft = MessageBubble.quoting(m.text, in: chat.draft) },
+                                  share: { share(m.id) }, quote: quote,
                                   fork: action(.fork, m), retry: action(.retry, m),
+                                  bring: bringBack(m), retryInPlace: chat.isMainThread,
                                   showActions: actions,
                                   footnote: footnote.map { trace in AnyView(TurnFootnote(trace: trace) { trajectory = SheetTarget(id: trace.startSeq) }) },
                                   interrupted: m.interrupted, busy: chat.forking,
-                                  live: m.sequence == nil && chat.phase == .replying,
+                                  live: m.sequence == nil && !m.carried && chat.phase == .replying,
+                                  reaction: reaction(m),
+                                  react: reactAction(m),
                                   onReveal: { follow(animated: false) })
                 }
             }
@@ -665,6 +953,9 @@ struct HostMessageHistory: View {
                 return (String(localized: "去充值"), { destination = .account })
             case "AUTH", "INVALID_CREDENTIAL", "MISSING_CREDENTIAL":
                 guard let host = chat.connection, EmbeddedEngine.shared.owns(host) else { return nil }
+                if chat.modelProvider == ChatGPTChannel.route {
+                    return (ChatGPTAccount.shared.signedIn ? String(localized: "去设置") : String(localized: "去登录"), { destination = .chatGPT })
+                }
                 let ownKey = notice.notice?.message?.hasPrefix("llm-pi-ai") == true
                     || (!DeepSeekAccount.shared.signedIn && !ThirdPartyProviders.load().isEmpty)
                 if ownKey { return (String(localized: "去设置"), { destination = .apiKeys }) }
@@ -681,7 +972,7 @@ struct HostMessageHistory: View {
         case "interrupted", "max-tokens": repeatable = true
         default: repeatable = false
         }
-        guard repeatable, !messages.contains(where: { $0.outgoing && $0.sequence == nil }) else { return nil }
+        guard repeatable, !messages.suffix(from: at).contains(where: { $0.outgoing && !$0.failed && $0.sequence == nil && !chat.botSession }) else { return nil }
         var prompt: Message?
         var worked = false
         var i = at - 1
@@ -695,7 +986,7 @@ struct HostMessageHistory: View {
         if kind == "error", !worked, !prompt.hasAttachment, let text = prompt.prompt, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return (String(localized: "重试"), { Task { await chat.send(text) } })
         }
-        return (String(localized: "继续"), { Task { await chat.send(String(localized: "继续")) } })
+        return (String(localized: "继续"), { Task { await chat.send(AppPrompts.continueChat) } })
     }
 
     /// 「压缩对话」: the engine's own compaction, so the person never types a command.
@@ -912,7 +1203,7 @@ private struct ChangeCardView: View {
                     }.padding(.horizontal, 14).frame(minHeight: 40).contentShape(Rectangle())
                 }.buttonStyle(.plain)
                     .contextMenu { Button { PlatformPasteboard.copy(file.path) } label: { Label("复制文件位置", systemImage: "link") } }
-                    .accessibilityLabel(file.created ? "\(file.fileName(workspace))，新建" : file.fileName(workspace))
+                    .accessibilityLabel(file.created ? String(localized: "\(file.fileName(workspace))，新建") : file.fileName(workspace))
             }
             Divider().overlay(ChatColors.line)
             Button { open = SheetTarget(id: 0) } label: {
@@ -1145,8 +1436,12 @@ private struct TrajectorySheet: View {
         NavigationStack {
             Group {
                 if let trace = chat.traces.first(where: { $0.startSeq == startSeq }) {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        content(trace, now: trace.running ? context.date : (trace.end ?? context.date))
+                    if trace.running {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            content(trace, now: context.date)
+                        }
+                    } else {
+                        content(trace, now: trace.end ?? Date())
                     }
                 } else {
                     Text("本轮记录尚未加载").foregroundStyle(ChatColors.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1506,17 +1801,36 @@ private struct StepDetailView: View {
     }
 }
 
+/// Where the chat list's end is. The list runs under the floating top and bottom bars (`safeAreaBar`), so its
+/// `containerSize` is only the part between them, while it scrolls by its whole height (`visibleRect`): measured
+/// with `containerSize`, the very end looked a bar-height short (265 pt on the test iPhone, 2026-12-01), so the
+/// list never counted as at the end, 回到底部 showed at the bottom and new words stopped being followed.
+enum HistoryEdge {
+    static func toEnd(content: CGFloat, offset: CGFloat, visible: CGFloat, bottomInset: CGFloat) -> CGFloat {
+        content + bottomInset - (offset + visible)
+    }
+
+    @available(iOS 18, macOS 15, *)
+    static func toEnd(_ geometry: ScrollGeometry) -> CGFloat {
+        toEnd(content: geometry.contentSize.height, offset: geometry.contentOffset.y,
+              visible: geometry.visibleRect.height, bottomInset: geometry.contentInsets.bottom)
+    }
+}
+
 /// Feeds the list's scroll geometry into a `ScrollProbe` for the UI trace.
 private struct ScrollProbing: ViewModifier {
     let probe: ScrollProbe
+    let grew: () -> Void
 
     @ViewBuilder func body(content: Content) -> some View {
         if #available(iOS 18, macOS 15, *) {
             content.onScrollGeometryChange(for: [Int].self) { geometry in
                 [Int(geometry.contentSize.height), Int(geometry.contentOffset.y), Int(geometry.visibleRect.height),
-                 Int(geometry.contentInsets.top + geometry.contentInsets.bottom)]
-            } action: { _, value in
+                 Int(geometry.contentInsets.top + geometry.contentInsets.bottom), Int(geometry.contentInsets.bottom)]
+            } action: { old, value in
                 probe.content = CGFloat(value[0]); probe.top = CGFloat(value[1]); probe.visible = CGFloat(value[2]); probe.insets = CGFloat(value[3])
+                probe.bottomInset = CGFloat(value[4])
+                if value[0] > old[0] && !probe.fits { grew() }
             }
         } else {
             content
@@ -1534,7 +1848,7 @@ private struct HistoryTracking: ViewModifier {
     @ViewBuilder func body(content: Content) -> some View {
         if #available(iOS 18, macOS 15, *) {
             content.onScrollGeometryChange(for: Bool.self) { geometry in
-                geometry.visibleRect.maxY >= geometry.contentSize.height - 30
+                HistoryEdge.toEnd(geometry) <= 30
             } action: { _, close in
                 nearEnd = close
                 if scrolling { following = close }
@@ -1545,7 +1859,7 @@ private struct HistoryTracking: ViewModifier {
                     scrolling = true
                     following = false
                 } else if phase == .idle && scrolling {
-                    let close = context.geometry.visibleRect.maxY >= context.geometry.contentSize.height - 30
+                    let close = HistoryEdge.toEnd(context.geometry) <= 30
                     nearEnd = close; following = close; scrolling = false
                 }
             }
@@ -1561,6 +1875,59 @@ private struct HistoryTracking: ViewModifier {
                 nearEnd = end.map { $0 >= 0 && $0 <= height + 30 } ?? false
                 if nearEnd { following = true }
             }
+        }
+    }
+}
+
+/// A step you allowed or turned down, in the main conversation where its card stood: what it does, and where it got
+/// to (正在做, 办好了, 没办成) or that you did not allow it. The card stays; it changes in place.
+private struct DecisionCard: View {
+    let entry: ToolEntry
+    let outcome: String
+    let workspace: String
+
+    private var allowed: Bool { outcome.hasPrefix("allow") }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            tile
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: [entry.step.verb, entry.step.summary(in: workspace)].filter { !$0.isEmpty }.joined(separator: " "))
+                    .font(.body.weight(.semibold)).foregroundStyle(ChatColors.ink).lineLimit(2)
+                Text(verbatim: line).font(.footnote).foregroundStyle(ChatColors.muted)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ChatColors.chip, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .accessibilityElement(children: .combine)
+        .animation(Motion.std(Motion.standard), value: entry.status)
+    }
+
+    private var line: String {
+        guard allowed else { return String(localized: "你没允许") }
+        switch entry.status {
+        case .running, .awaitingApproval: return String(localized: "你允许了，正在做")
+        case .succeeded: return String(localized: "办好了")
+        case .failed: return String(localized: "没办成")
+        case .denied: return String(localized: "你没允许")
+        case .cancelled: return String(localized: "已取消")
+        }
+    }
+
+    @ViewBuilder private var tile: some View {
+        if allowed, entry.status == .running || entry.status == .awaitingApproval {
+            ProgressView().controlSize(.small).frame(width: 30, height: 30)
+                .background(ChatColors.tile, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        } else if allowed, entry.status == .succeeded {
+            TaskTile(symbol: "checkmark", tone: SettingsStyle.ok)
+        } else if allowed, entry.status == .failed {
+            TaskTile(symbol: "xmark", tone: .red)
+        } else if allowed, entry.status == .cancelled {
+            TaskTile(symbol: "minus", tone: nil)
+        } else {
+            TaskTile(symbol: "xmark", tone: nil)
         }
     }
 }
