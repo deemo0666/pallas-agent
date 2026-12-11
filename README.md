@@ -1,13 +1,15 @@
 <h1 align="center">Pallas Agent</h1>
 
 <p align="center">
-  <b>An AI assistant that works across iPhone, iPad, and Mac</b><br>
-  <a href="https://testflight.apple.com/join/73Pbt1su">Join the TestFlight beta</a> · <a href="#turn-on-phone-control">Set up phone control</a> · <a href="README.zh-CN.md">简体中文</a>
+  <b>A personal AI agent for iPhone, iPad, and Mac — handles chores in your signed-in apps, on the web, and over the phone.</b><br>
+  <a href="https://pallas-agent.com/">Website</a> · <a href="https://testflight.apple.com/join/73Pbt1su">Join the TestFlight beta</a> · <a href="https://pallas-agent.com/download/mac">Download for Mac</a> · <a href="#turn-on-phone-control">Set up phone control</a> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-Each of your devices has its own Pallas. You talk to it in one Main Chat that carries on from day to day, and the work you hand it shows up under Tasks. Ask Pallas to call a restaurant, add an event to Calendar, fill in a form on a website, use another app, or process a spreadsheet with Python in its built-in Linux environment. Open a Side Chat when you want a separate conversation. To get several devices working, put them in a group chat and @-mention the one that should take a task, or name a paired iPhone, iPad or Mac in any chat. Replies and files come back to the chat the task came from.
+**Pallas Agent** ([pallas-agent.com](https://pallas-agent.com/)) is a native Swift and SwiftUI personal AI agent for **iPhone, iPad, and Mac**. Each of your devices has its own Pallas: talk to it in one ongoing **Main Chat** that carries on from day to day, and track everything it handles under **Tasks**. Ask Pallas to [operate your signed-in iPhone apps](https://pallas-agent.com/features/iphone-app-control) without giving up passwords, [place real AI phone calls with instant human takeover](https://pallas-agent.com/features/ai-phone-calls), [fill forms in its built-in web browser](https://pallas-agent.com/features/ai-web-browser), add events to Calendar, or [coordinate tasks and files across iPhone, iPad, and Mac](https://pallas-agent.com/features/multi-device-ai) in end-to-end encrypted device group chats.
 
-Pallas Agent is a native Swift and SwiftUI app with a mobile-adapted [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) engine built in. The engine and local tasks run on the device. Model inference uses the online service you choose.
+Execution, signed-in app sessions, long-term memory, and authorized files stay on your own devices. Model inference goes directly from your device to the provider you choose (ChatGPT sign-in, DeepSeek sign-in, or any OpenAI-compatible API). The mobile-adapted [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) engine runs locally on device.
+
+- **Guides & comparisons:** [How Pallas compares to cloud agents](https://pallas-agent.com/compare/pallas-vs-cloud-agents) · [vs. Apple Shortcuts & Siri](https://pallas-agent.com/compare/pallas-vs-apple-shortcuts) · [vs. Open Minis](https://pallas-agent.com/compare/pallas-vs-open-minis) · [Safety & privacy architecture](https://pallas-agent.com/features/safety-and-privacy) · [Verified use cases](https://pallas-agent.com/use-cases/)
 
 **0.5.4** · 2026-12-01 · iOS 18+
 
@@ -87,7 +89,7 @@ By default, Pallas asks before key actions such as opening an app, sending, dele
 Phone control is an optional feature of the TestFlight version and needs a separate control component. Two ways to install it:
 
 - **On the device** (iOS / iPadOS 27 or later): in Pallas Agent, open **Settings › Capabilities › Phone Control**, tap **Install Plugin**, then **Start Setup**. A card above the message box takes you through each step: allow local network access and the VPN, pair in Settings, sign in with a free Apple Account and trust the developer. If Developer Mode has never been on, a few steps come first, with one restart. Renewals then happen on their own. The plugin's source is [pallas-phone-control](https://github.com/deemo0666/pallas-phone-control).
-- **With the Mac installer** (iOS / iPadOS 18–26, or if you'd rather use a computer; beta): on a Mac with macOS 13 or later, [download the Pallas Phone Control Installer](https://pallas-agent.pages.dev/downloads/Pallas-Phone-Control-Installer.zip), unzip and open it, connect the device that has Pallas Agent from TestFlight with a cable, click **Install Phone Control**, turn on Developer Mode and sign in to your Apple Account when the window asks, then trust the developer under **Settings › General › VPN & Device Management** on the device. Free-account signatures expire after 7 days; connect the Mac again before then and reinstall. The installer has not yet been through a full acceptance run with a real free account.
+- **With the Mac installer** (iOS / iPadOS 18–26, or if you'd rather use a computer; beta): on a Mac with macOS 13 or later, [download the Pallas Phone Control Installer](https://pallas-agent.com/downloads/Pallas-Phone-Control-Installer.zip), unzip and open it, connect the device that has Pallas Agent from TestFlight with a cable, click **Install Phone Control**, turn on Developer Mode and sign in to your Apple Account when the window asks, then trust the developer under **Settings › General › VPN & Device Management** on the device. Free-account signatures expire after 7 days; connect the Mac again before then and reinstall. The installer has not yet been through a full acceptance run with a real free account.
 
 Then tap **Try Phone Control** under **Settings › Capabilities › Phone Control** and check that the Calculator test passes. If you already use DSH Web on a computer, the Pallas iPhone Control plugin can also install the component over USB; see the [plugin's USB instructions](https://github.com/deemo0666/pallas-iphone-dsh-plugin/blob/main/README.md#install-the-runner-on-the-iphone).
 
@@ -154,4 +156,4 @@ The source code in this repository is licensed under the [Apache License 2.0](LI
 
 Third-party components keep their own licenses. See `App/ThirdPartyLicenses.txt` and **Settings › About** in the app.
 
-Pallas Agent is an independent project and is not affiliated with DeepSeek.
+Pallas Agent ([pallas-agent.com](https://pallas-agent.com/), `deemo0666/pallas-agent`) is an independent Apple-ecosystem personal agent project and is not affiliated with DeepSeek, VinkuraAI's Pallas-agent, or Pallas Chat.

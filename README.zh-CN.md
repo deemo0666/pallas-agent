@@ -1,13 +1,15 @@
 <h1 align="center">Pallas Agent</h1>
 
 <p align="center">
-  <b>在 iPhone、iPad 和 Mac 之间协作的 AI 助手</b><br>
-  <a href="https://testflight.apple.com/join/73Pbt1su">加入 TestFlight 测试</a> · <a href="#开通手机操控">开通手机操控</a> · <a href="README.md">English</a>
+  <b>iPhone、iPad 与 Mac 上的私人 AI 助理——在你已登录的 App、网页和真实电话里替你办琐事</b><br>
+  <a href="https://pallas-agent.com/zh/">官网</a> · <a href="https://testflight.apple.com/join/73Pbt1su">加入 TestFlight 测试</a> · <a href="https://pallas-agent.com/download/mac">下载 Mac 版</a> · <a href="#开通手机操控">开通手机操控</a> · <a href="README.md">English</a>
 </p>
 
-每台设备上都有自己的 Pallas。你和它在同一个主对话里一天天聊下去，交给它的事都列在「任务」里。Pallas 可以替你打电话订位、把活动加进日历、在网站上填表、操作其他 App，或者在内置 Linux 里用 Python 处理表格。想另开话题就开一个旁聊。要让几台设备一起干活，把它们拉进群聊，@ 哪台就交给哪台；也可以在任何对话里点名配对的 iPhone、iPad 或 Mac。答复和文件会传回任务发出的那个对话。
+**Pallas Agent**（[pallas-agent.com](https://pallas-agent.com/zh/)）是为 **iPhone、iPad 和 Mac** 打造的原生 Swift / SwiftUI 个人 AI 助理。每台设备上都有自己的 Pallas，你和它在同一个「主对话」里一天天聊下去，交给它的事都列在「任务」里。Pallas 可以[操作你已登录的 iPhone App](https://pallas-agent.com/zh/features/iphone-app-control)（不用交密码）、[替你拨打可随时真人接管的 AI 电话](https://pallas-agent.com/zh/features/ai-phone-calls)、[在内置浏览器里填表](https://pallas-agent.com/zh/features/ai-web-browser)、联动日历和快捷指令，或通过[多端端到端加密群聊](https://pallas-agent.com/zh/features/multi-device-ai)让 iPhone、iPad 和 Mac 互相派活、回传文件。
 
-Pallas Agent 用 Swift 和 SwiftUI 原生开发，内置适配移动设备的 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 引擎。引擎和本机任务在设备上运行，模型推理由你选择的联网服务提供。
+执行过程、已登录 App 状态、长期记忆和授权文件都留在你自己的设备上；模型推理从设备直连你选择的 AI 服务（支持 ChatGPT 登录、DeepSeek 登录或任意 OpenAI 兼容 API），内置移动端适配的 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 引擎。
+
+- **文档与对比：**[对比云端 Agent](https://pallas-agent.com/zh/compare/pallas-vs-cloud-agents) · [对比苹果快捷指令与 Siri](https://pallas-agent.com/zh/compare/pallas-vs-apple-shortcuts) · [对比 Open Minis](https://pallas-agent.com/zh/compare/pallas-vs-open-minis) · [安全与隐私架构](https://pallas-agent.com/zh/features/safety-and-privacy) · [真实场景实测](https://pallas-agent.com/zh/use-cases/)
 
 **0.5.4** · 2026-12-01 · iOS 18+
 
@@ -87,7 +89,7 @@ Pallas 在设备上看屏幕、点按、滑动和输入，操作后再读屏核�
 手机操控是 TestFlight 版里的可选功能，要另外装一个操控组件。两种装法：
 
 - **在手机上开通**（iOS / iPadOS 27 或更新版本）：在 Pallas Agent 里打开「设置 › 能力 › 手机操控」，点「安装插件」，再点「开始开通」。输入框上方的卡片会一步步带你做：允许本地网络和 VPN，在设置里配对，登录免费 Apple 账号，信任开发者。开发者模式从没开过的话，前面要多几步，中间手机会重启一次。之后续期自动完成。插件源码在 [pallas-phone-control](https://github.com/deemo0666/pallas-phone-control)。
-- **用 Mac 安装器**（iOS / iPadOS 18–26，或者更想用电脑装；测试版）：在 Mac（macOS 13 或更新版本）上[下载 Pallas 手机操控安装器](https://pallas-agent.pages.dev/downloads/Pallas-Phone-Control-Installer.zip)，解压后打开，用数据线连上装好 TestFlight 版 Pallas Agent 的手机，点「安装手机操控」，按窗口提示打开开发者模式、登录 Apple 账号，装好后在手机「设置 › 通用 › VPN 与设备管理」里信任开发者。免费账号的签名 7 天到期，到期前接回 Mac 再装一次。安装器还没用真实免费账号完整验收过。
+- **用 Mac 安装器**（iOS / iPadOS 18–26，或者更想用电脑装；测试版）：在 Mac（macOS 13 或更新版本）上[下载 Pallas 手机操控安装器](https://pallas-agent.com/downloads/Pallas-Phone-Control-Installer.zip)，解压后打开，用数据线连上装好 TestFlight 版 Pallas Agent 的手机，点「安装手机操控」，按窗口提示打开开发者模式、登录 Apple 账号，装好后在手机「设置 › 通用 › VPN 与设备管理」里信任开发者。免费账号的签名 7 天到期，到期前接回 Mac 再装一次。安装器还没用真实免费账号完整验收过。
 
 装好后在「设置 › 能力 › 手机操控」点「试一下手机操控」，确认计算器测试通过。已经在用电脑上 DSH Web 的，也可以用 Pallas iPhone 操控插件经 USB 安装组件，见[插件的 USB 安装说明](https://github.com/deemo0666/pallas-iphone-dsh-plugin/blob/main/README.zh-CN.md#给-iphone-安装-runner)。
 
@@ -154,4 +156,4 @@ Copyright © 2026 deemo0666。
 
 第三方组件各自沿用其许可证，详见 `App/ThirdPartyLicenses.txt` 和 App 内「设置 › 关于」。
 
-Pallas Agent 是独立项目，与 DeepSeek 无隶属关系。
+Pallas Agent（[pallas-agent.com](https://pallas-agent.com/zh/)，`deemo0666/pallas-agent`）是独立的苹果生态个人助理项目，与 DeepSeek、VinkuraAI 的 Pallas-agent 或 Pallas Chat 无隶属关系。
