@@ -2,7 +2,7 @@
 
 <p align="center">
   <b>iPhone、iPad 与 Mac 上的私人 AI 助理——在你已登录的 App、网页和真实电话里替你办琐事</b><br>
-  <a href="https://pallas-agent.com/zh/">官网</a> · <a href="https://testflight.apple.com/join/73Pbt1su">加入 TestFlight 测试</a> · <a href="https://pallas-agent.com/download/mac">下载 Mac 版</a> · <a href="#开通手机操控">开通手机操控</a> · <a href="README.md">English</a>
+  <a href="https://pallas-agent.com/zh/">官网</a> · <a href="https://testflight.apple.com/join/73Pbt1su">加入 TestFlight 测试</a> · <a href="https://pallas-agent.com/download/mac">下载 Mac 版</a> · <a href="https://pallas-agent.com/downloads/Pallas-Phone-Control-Installer.zip">手机操控安装器（Mac）</a> · <a href="#开通手机操控">开通手机操控</a> · <a href="README.md">English</a>
 </p>
 
 **Pallas Agent**（[pallas-agent.com](https://pallas-agent.com/zh/)）是为 **iPhone、iPad 和 Mac** 打造的原生 Swift / SwiftUI 个人 AI 助理。每台设备上都有自己的 Pallas，你和它在同一个「主对话」里一天天聊下去，交给它的事都列在「任务」里。Pallas 可以[操作你已登录的 iPhone App](https://pallas-agent.com/zh/features/iphone-app-control)（不用交密码）、[替你拨打可随时真人接管的 AI 电话](https://pallas-agent.com/zh/features/ai-phone-calls)、[在内置浏览器里填表](https://pallas-agent.com/zh/features/ai-web-browser)、联动日历和快捷指令，或通过[多端端到端加密群聊](https://pallas-agent.com/zh/features/multi-device-ai)让 iPhone、iPad 和 Mac 互相派活、回传文件。

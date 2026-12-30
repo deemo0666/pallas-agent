@@ -2,7 +2,7 @@
 
 <p align="center">
   <b>A personal AI agent for iPhone, iPad, and Mac — handles chores in your signed-in apps, on the web, and over the phone.</b><br>
-  <a href="https://pallas-agent.com/">Website</a> · <a href="https://testflight.apple.com/join/73Pbt1su">Join the TestFlight beta</a> · <a href="https://pallas-agent.com/download/mac">Download for Mac</a> · <a href="#turn-on-phone-control">Set up phone control</a> · <a href="README.zh-CN.md">简体中文</a>
+  <a href="https://pallas-agent.com/">Website</a> · <a href="https://testflight.apple.com/join/73Pbt1su">Join the TestFlight beta</a> · <a href="https://pallas-agent.com/download/mac">Download for Mac</a> · <a href="https://pallas-agent.com/downloads/Pallas-Phone-Control-Installer.zip">Phone Control Installer (Mac)</a> · <a href="#turn-on-phone-control">Set up phone control</a> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 **Pallas Agent** ([pallas-agent.com](https://pallas-agent.com/)) is a native Swift and SwiftUI personal AI agent for **iPhone, iPad, and Mac**. Each of your devices has its own Pallas: talk to it in one ongoing **Main Chat** that carries on from day to day, and track everything it handles under **Tasks**. Ask Pallas to [operate your signed-in iPhone apps](https://pallas-agent.com/features/iphone-app-control) without giving up passwords, [place real AI phone calls with instant human takeover](https://pallas-agent.com/features/ai-phone-calls), [fill forms in its built-in web browser](https://pallas-agent.com/features/ai-web-browser), add events to Calendar, or [coordinate tasks and files across iPhone, iPad, and Mac](https://pallas-agent.com/features/multi-device-ai) in end-to-end encrypted device group chats.
