@@ -6,8 +6,6 @@
 	<array>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).memory.dream</string>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).turn</string>
-		<string>$(PRODUCT_BUNDLE_IDENTIFIER).notice.watch</string>
-		<string>$(PRODUCT_BUNDLE_IDENTIFIER).pairing</string>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).tasks.due</string>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).tasks.idle</string>
 	</array>
@@ -75,7 +73,6 @@
 	</dict>
 	<key>NSBonjourServices</key>
 	<array>
-		<string>_pallas-host._tcp</string>
 		<string>_ictrl._tcp</string>
 		<string>_remoted._tcp</string>
 		<string>_hap._tcp</string>
@@ -112,8 +109,6 @@
 	<string>用来扫描电脑上显示的配对码，连接这台设备和你的电脑。</string>
 	<key>NSContactsUsageDescription</key>
 	<string>你让 Pallas 给某人发信息时，查到对方的电话或邮箱。</string>
-	<key>NSFaceIDUsageDescription</key>
-	<string>付款、发送这类步骤，先用面容 ID 确认是你本人。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用来查找和连接局域网设备，并在你请求时共享本机服务。</string>
 	<key>NSMicrophoneUsageDescription</key>

@@ -26,11 +26,7 @@ struct FolderRequest: Decodable, Sendable {
 // a request from an already running conversation must resolve the grant again.
 actor AuthorizedFolders {
     static let shared = AuthorizedFolders()
-    #if os(macOS)
-    static let bookmarksKey = "macAuthorizedFolderBookmarks.v1"
-    #else
     static let bookmarksKey = "iphoneAuthorizedFolderBookmarks.v1"
-    #endif
 
     func grants() throws -> [FolderGrant] {
         guard let data = UserDefaults.standard.data(forKey: Self.bookmarksKey) else { return [] }
@@ -43,21 +39,13 @@ actor AuthorizedFolders {
 
     func authorize(_ url: URL) throws {
         let scoped = url.startAccessingSecurityScopedResource()
-        #if os(iOS)
         guard scoped else {
             throw HostError(String(localized: "系统未授予访问权，请重新选择文件夹。"), code: "folder_access_denied")
         }
-        #endif
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         guard try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
             throw HostError(String(localized: "请选择文件夹。"), code: "folder_not_directory")
         }
-        #if os(macOS)
-        // The Mac target runs outside App Sandbox. Check the selected folder with the
-        // app's actual filesystem permissions even when the picker returns an unscoped URL.
-        let directory = try Self.openRelative(url.resolvingSymlinksInPath(), parts: [], directory: true)
-        close(directory)
-        #endif
         let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
         var items = try grants()
         let canonical = url.resolvingSymlinksInPath().standardizedFileURL
@@ -69,26 +57,12 @@ actor AuthorizedFolders {
         let grant = FolderGrant(id: existing.map { items[$0].id } ?? UUID(), name: url.lastPathComponent, bookmark: bookmark)
         if let existing { items[existing] = grant } else { items.append(grant) }
         try save(items)
-        #if os(iOS)
         held.removeValue(forKey: grant.id)?.stopAccessingSecurityScopedResource()
-        #endif
     }
 
     func revoke(_ id: UUID) throws {
         try save(grants().filter { $0.id != id })
-        #if os(iOS)
         held.removeValue(forKey: id)?.stopAccessingSecurityScopedResource()
-        #endif
-    }
-
-    #if os(iOS)
-    /// Whether iCloud Drive itself (its root) is among the grants.
-    func hasICloudDrive() -> Bool {
-        ((try? grants()) ?? []).contains { grant in
-            var stale = false
-            let url = try? URL(resolvingBookmarkData: grant.bookmark, options: [.withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale)
-            return grant.name == "com~apple~CloudDocs" || url?.path.hasSuffix("/Mobile Documents/com~apple~CloudDocs") == true
-        }
     }
 
     /// Folders this process keeps open so the engine's file tools reach them directly.
@@ -125,7 +99,6 @@ actor AuthorizedFolders {
         if changed { try? save(items) }
         return rows
     }
-    #endif
 
     func perform(_ request: FolderRequest.Arguments, workspace: URL) async throws -> String {
         try Task.checkCancellation()
@@ -134,10 +107,8 @@ actor AuthorizedFolders {
         if request.action == "folders" {
             value = items.map { grant -> [String: String] in
                 var row = ["id": grant.id.uuidString, "name": grant.name]
-                #if os(iOS)
                 // Where file tools reach it directly, while the app holds it open.
                 if let url = held[grant.id] { row["path"] = url.resolvingSymlinksInPath().standardizedFileURL.path }
-                #endif
                 return row
             }
         } else {
@@ -151,24 +122,14 @@ actor AuthorizedFolders {
                 throw HostError(String(localized: "文件夹授权已失效，请从聊天的＋重新选择。"), code: "folder_access_denied")
             }
             let scoped = url.startAccessingSecurityScopedResource()
-            #if os(iOS)
             guard scoped else {
                 throw HostError(String(localized: "文件夹授权已失效，请从聊天的＋重新选择。"), code: "folder_access_denied")
             }
-            #endif
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             if stale {
                 items[index].bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
                 try save(items)
             }
-            #if os(macOS)
-            if request.action == "resolve", request.folder.flatMap(UUID.init(uuidString:)) == items[index].id {
-                let root = url.resolvingSymlinksInPath().standardizedFileURL
-                let directory = try Self.openRelative(root, parts: [], directory: true)
-                close(directory)
-                return root.path
-            }
-            #endif
             let relative = request.path ?? ""
             let parts = relative.components(separatedBy: "/")
             guard relative.isEmpty || parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\0") }) else {
@@ -293,13 +254,8 @@ actor AuthorizedFolders {
 
         let workspace = workspace.deletingLastPathComponent().resolvingSymlinksInPath()
             .appending(path: workspace.lastPathComponent, directoryHint: .isDirectory)
-        #if os(macOS)
-        let group = "authorized-files"
-        let root = workspace.path
-        #else
         let group = "iphone-files"
         let root = "/root/workspace"
-        #endif
         let groupURL = workspace.appending(path: group)
         guard workspace.resolvingSymlinksInPath().path == workspace.path,
               groupURL.resolvingSymlinksInPath().path == groupURL.path else {
@@ -339,15 +295,32 @@ actor AuthorizedFolders {
 
     /// The text layer of a PDF, cut to what fits a tool result; nil for a scan with no text.
     private static func pdfText(_ url: URL, limit: Int = 12000) -> String? {
-        guard let document = PDFDocument(url: url) else { return nil }
-        var parts: [String] = []
-        for index in 0..<document.pageCount {
-            if let page = document.page(at: index)?.string, !page.isEmpty { parts.append(page) }
-            if parts.joined().count > limit { break }
-        }
-        let text = parts.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let pages = try? PDFText.pages(url, characters: limit) else { return nil }
+        let text = pages.filter { !$0.isEmpty }.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         return text.count > limit ? String(text.prefix(limit)) + "\n[…]" : text
+    }
+}
+
+/// The text layer of a PDF, page by page: iphone_files open puts it in its result, and read on a PDF
+/// returns it (Embedded/engine/documents.cjs asks with documentRequest).
+enum PDFText {
+    /// Each page's text in order, "" for a page that is a scan or a picture. With `characters`, stops after
+    /// the page that passes that many. Throws pdf_unreadable, pdf_locked or pdf_no_text (ToolErrors).
+    static func pages(_ url: URL, characters limit: Int = .max) throws -> [String] {
+        guard let document = PDFDocument(url: url) else { throw HostError("", code: "pdf_unreadable") }
+        // Most locked PDFs only restrict printing or copying and open with an empty password.
+        if document.isLocked && !document.unlock(withPassword: "") { throw HostError("", code: "pdf_locked") }
+        var pages: [String] = []
+        var total = 0
+        for index in 0..<document.pageCount {
+            let text = autoreleasepool { document.page(at: index)?.string ?? "" }
+            pages.append(text)
+            total += text.count
+            if total > limit { break }
+        }
+        guard pages.contains(where: { $0.contains { !$0.isWhitespace } }) else { throw HostError("", code: "pdf_no_text") }
+        return pages
     }
 }
 
@@ -357,7 +330,7 @@ struct AuthorizedFoldersPage: View {
     @State private var picking = false
     @State private var notice: String?
     var body: some View {
-        List {
+        SettingsList {
             Section {
                 Button("选择文件夹…") { picking = true }.accessibilityIdentifier("chooseAuthorizedFolder")
             }
@@ -376,7 +349,6 @@ struct AuthorizedFoldersPage: View {
             }
             if let notice { Text(notice).foregroundStyle(.secondary) }
         }
-        .groupedList()
         .navigationTitle("授权文件夹")
         .task { do { try await reload() } catch { notice = error.localizedDescription } }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
@@ -385,9 +357,7 @@ struct AuthorizedFoldersPage: View {
     }
     private func reload() async throws {
         items = try await AuthorizedFolders.shared.grants()
-        #if os(iOS)
         unavailable = await AuthorizedFolders.shared.unavailableGrants()
-        #endif
     }
     private func change(_ action: @escaping () async throws -> Void) {
         Task {
@@ -395,9 +365,7 @@ struct AuthorizedFoldersPage: View {
                 try await action()
                 try await reload()
                 notice = nil
-                #if os(iOS)
                 EmbeddedEngine.shared.foldersChanged()
-                #endif
             } catch { if (error as NSError).code != NSUserCancelledError { notice = error.localizedDescription } }
         }
     }

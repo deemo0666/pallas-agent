@@ -12,30 +12,17 @@ struct RecentTaskProvider: TimelineProvider {
         RecentTaskEntry(date: .now, task: PallasRecentTask(title: String(localized: "设置"), status: .done, step: "", updated: .now))
     }
     func getSnapshot(in context: Context, completion: @escaping (RecentTaskEntry) -> Void) {
-        #if os(macOS)
-        let task = recent ?? (context.isPreview ? placeholder(in: context).task : nil)
-        #else
         let task = recent ?? placeholder(in: context).task
-        #endif
         completion(RecentTaskEntry(date: .now, task: task))
     }
     func getTimeline(in context: Context, completion: @escaping (Timeline<RecentTaskEntry>) -> Void) {
         let entry = RecentTaskEntry(date: .now, task: recent)
-        #if os(macOS)
-        // Recheck a live entry if the app exits without sending a reload.
-        let policy: TimelineReloadPolicy = entry.task?.status.live == true ? .after(entry.date.addingTimeInterval(60)) : .never
-        #else
         let policy: TimelineReloadPolicy = .never
-        #endif
         completion(Timeline(entries: [entry], policy: policy))
     }
 
     private var recent: PallasRecentTask? {
-        #if os(macOS)
-        PallasShared.displayRecent()
-        #else
         PallasShared.readRecent()
-        #endif
     }
 }
 
@@ -50,11 +37,7 @@ struct RecentTaskWidget: Widget {
     }
 
     private var families: [WidgetFamily] {
-        #if os(macOS)
-        [.systemSmall, .systemMedium]
-        #else
         [.systemSmall, .systemMedium, .accessoryRectangular]
-        #endif
     }
 }
 
@@ -91,7 +74,6 @@ struct RecentTaskView: View {
 
     var body: some View {
         switch family {
-        #if os(iOS)
         case .accessoryRectangular:
             VStack(alignment: .leading, spacing: 2) {
                 Label { Text(verbatim: task?.title ?? "Pallas Agent").font(.headline) } icon: { Image(systemName: task?.status.symbol ?? "sparkles") }
@@ -99,7 +81,6 @@ struct RecentTaskView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .widgetURL(PallasShared.openURL)
-        #endif
         case .systemMedium:
             HStack(alignment: .center, spacing: 12) {
                 summary
@@ -119,21 +100,7 @@ struct RecentTaskView: View {
     }
 
     @ViewBuilder private var primaryAction: some View {
-        #if os(macOS)
-        if let ticket = task?.mac?.stopTicket, task?.status.live == true {
-            stopButton(MacWidgetStopIntent(ticket: ticket))
-        } else {
-            askLink
-        }
-        #elseif APP_STORE
         askLink
-        #else
-        if task?.status.live == true {
-            stopButton(StopPhoneActivityIntent())
-        } else {
-            askLink
-        }
-        #endif
     }
 
     private func stopButton(_ intent: some AppIntent) -> some View {
@@ -166,35 +133,19 @@ struct RecentTaskView: View {
 struct AskPallasWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "PallasAskVoice", provider: AskProvider()) { _ in
-            #if os(macOS)
-            Button(intent: MacWidgetAskIntent(dictation: true)) {
-                VStack(spacing: 8) {
-                    Image(systemName: "mic.fill").font(.title2)
-                    Text("问 Pallas").font(.headline)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .buttonStyle(.plain)
-            .containerBackground(.fill.tertiary, for: .widget)
-            #else
             ZStack {
                 AccessoryWidgetBackground()
                 Image(systemName: "mic.fill").font(.title2)
             }
             .widgetURL(PallasShared.voiceURL)
             .containerBackground(.fill.tertiary, for: .widget)
-            #endif
         }
         .configurationDisplayName("问 Pallas")
         .supportedFamilies(families)
     }
 
     private var families: [WidgetFamily] {
-        #if os(macOS)
-        [.systemSmall]
-        #else
         [.accessoryCircular]
-        #endif
     }
 }
 

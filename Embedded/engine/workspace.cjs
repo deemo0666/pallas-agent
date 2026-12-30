@@ -38,17 +38,20 @@ exports.install = function install(root) {
   const own = canonical(realOrAncestor(resolve(container, 'Library')));
   const appTmp = canonical(realOrAncestor(resolve(container, 'tmp')));
   const docsRoot = canonical(realOrAncestor(dirname(root)));
-  const attachmentsRoot = canonical(realOrAncestor(resolve(container, 'Library/Application Support/DSH/attachments')));
-  const skillsRoot = canonical(realOrAncestor(resolve(container, 'Library/Application Support/DSH/skills')));
+  // The engine home: Library/Application Support/DSH, or a demo run's own (App/AppProfile.swift).
+  const home = process.env.DSH_HOME || resolve(container, 'Library/Application Support/DSH');
+  const attachmentsRoot = canonical(realOrAncestor(resolve(home, 'attachments')));
+  const skillsRoot = canonical(realOrAncestor(resolve(home, 'skills')));
   let renewal;
   globalThis[Symbol.for('dsh.local.workspace')] = {
     setFolders(list) {
       folders = (Array.isArray(list) ? list : []).filter(path => typeof path === 'string' && isAbsolute(path)).map(canonical);
     },
     folders: () => folders.slice(),
-    /** Full access may write anywhere the app can, except the app's own settings, credentials, staging tmp and renewal config. */
-    guardWrite(path) {
-      if (typeof path !== 'string') return;
+    /** The app's own settings, credentials, staging tmp and renewal config take full access (跳过权限):
+     *  below it a write there is denied, and the denial offers escalation (patches/ios-protect-app-data.diff). */
+    guardWrite(path, mode) {
+      if (typeof path !== 'string' || mode === 'danger-full-access') return;
       const target = canonical(realOrAncestor(resolve(map(path, root))));
       if (isWithin(target, own) || isWithin(target, appTmp) || target === renewal) {
         const error = new Error(require('./prompts/surface.cjs').protectedPath(path));

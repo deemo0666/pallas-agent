@@ -1,8 +1,5 @@
 import SwiftUI
 import SwiftTerm
-#if os(macOS)
-import AppKit
-#endif
 
 @MainActor
 final class ShellAttachment: ObservableObject {
@@ -36,11 +33,7 @@ final class ShellAttachment: ObservableObject {
     func measureViewport(_ size: CGSize, fontSize: Double) {
         guard active == nil, screen.superview == nil, size.width > 0, size.height > 100 else { return }
         screen.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
-        #if os(iOS)
         let chrome: CGFloat = 44 + 52
-        #else
-        let chrome: CGFloat = 44
-        #endif
         screen.frame = CGRect(origin: .zero, size: CGSize(width: size.width, height: size.height - chrome))
         let grid = screen.getTerminal()
         preferredSize = (grid.cols, grid.rows)
@@ -285,11 +278,7 @@ private struct ShellSurface {
         func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
         func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
             guard let url = URL(string: link), ["https", "http"].contains(url.scheme) else { return }
-            #if os(macOS)
-            NSWorkspace.shared.open(url)
-            #else
             UIApplication.shared.open(url)
-            #endif
         }
         func clipboardCopy(source: TerminalView, content: Data) {
             // A remote shell cannot change the system pasteboard via an escape sequence.
@@ -299,17 +288,10 @@ private struct ShellSurface {
     }
 }
 
-#if os(macOS)
-extension ShellSurface: NSViewRepresentable {
-    func makeNSView(context: Context) -> TerminalView { makeTerminal(context.coordinator) }
-    func updateNSView(_ view: TerminalView, context: Context) { updateTerminal(view) }
-}
-#else
 extension ShellSurface: UIViewRepresentable {
     func makeUIView(context: Context) -> TerminalView { makeTerminal(context.coordinator) }
     func updateUIView(_ view: TerminalView, context: Context) { updateTerminal(view) }
 }
-#endif
 
 struct TerminalPanel: View {
     let host: Harness
@@ -369,7 +351,7 @@ struct TerminalPanel: View {
                 ShellSurface(shell: shell, fontSize: fontSize).accessibilityIdentifier("terminalScreen")
                 bottomBar(id)
             } else {
-                List {
+                SettingsList {
                     if let id = shell.lost {
                         Section {
                             HStack {
@@ -416,7 +398,7 @@ struct TerminalPanel: View {
                                         Button(String(localized: "重命名")) { renaming = id; title = row["title"] as? String ?? "" }
                                         Button(String(localized: "关闭终端"), role: .destructive) { closing = id }
                                     }
-                                    .swipeActions { Button(String(localized: "关闭终端"), role: .destructive) { closing = id } }
+                                    .swipeActions { Button(String(localized: "关闭终端")) { closing = id }.tint(.red) }
                                 }
                             }
                         }
@@ -466,11 +448,7 @@ struct TerminalPanel: View {
                 Task { await shell.create(host, shellPath: shellPath.isEmpty ? nil : shellPath) }
             }))
         } else if shell.writable {
-            #if os(iOS)
             keyRow
-            #else
-            EmptyView()
-            #endif
         } else if shell.state.isEmpty {
             statusBar(String(localized: "正在连接…"), action: nil)
         } else {
@@ -484,20 +462,18 @@ struct TerminalPanel: View {
             Text(label).font(.subheadline).foregroundStyle(ChatColors.muted)
             Spacer()
             if let action { Button(action.0, action: action.1).buttonStyle(.bordered) }
-        }.padding(.horizontal).padding(.vertical, 8).background(ChatColors.panel)
+        }.padding(.horizontal).padding(.vertical, 8).background(ChatColors.page)
     }
 
     /// Esc, Tab, sticky Ctrl / Alt, arrows, | ~ / -.
     private var keyRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                #if os(iOS)
                 Button {
                     enteringCommand = false; composing = false
                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                 } label: { Image(systemName: "keyboard.chevron.compact.down").frame(width: 44, height: 44) }
                     .accessibilityLabel("收起键盘")
-                #endif
                 key("Esc") { shell.typed("\u{1B}") }
                 key("Tab") { shell.typed("\t") }
                 modifier("Ctrl", state: shell.ctrl) { shell.ctrl = $0 }
@@ -508,7 +484,7 @@ struct TerminalPanel: View {
                 key("→") { shell.cursor("C") }
                 ForEach(["|", "~", "/", "-"], id: \.self) { text in key(text) { shell.typed(text) } }
             }.padding(.horizontal, 10).padding(.vertical, 6)
-        }.background(ChatColors.panel)
+        }.background(ChatColors.page)
     }
 
     private func key(_ label: String, action: @escaping () -> Void) -> some View {

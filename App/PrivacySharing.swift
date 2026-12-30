@@ -3,7 +3,6 @@ import UniformTypeIdentifiers
 
 struct PrivacySettingsPage: View {
     @ObservedObject private var sharedLinks = HostedLibrary.shared
-    @AppStorage(ConversationIndex.searchableKey) private var searchable = ConversationIndex.searchableByDefault
     var host: Harness? = nil
     var hostLabel: String? = nil
 
@@ -20,12 +19,6 @@ struct PrivacySettingsPage: View {
                     SettingsRowLabel(title: String(localized: "我的分享链接"),
                                      value: "\(sharedLinks.entries.filter { $0.removalDeadline == nil }.count)", chevron: false)
                 }.accessibilityIdentifier("settingsSharedLinks")
-            }.listRowBackground(ChatColors.chip)
-            Section("搜索") {
-                Toggle("在搜索中显示对话", isOn: Binding(get: { searchable }, set: {
-                    searchable = $0
-                    ConversationIndex.shared.setSearchable($0)
-                })).accessibilityIdentifier("settingsSpotlightConversations")
             }.listRowBackground(ChatColors.chip)
             PrivacyHostSections(host: host, hostLabel: hostLabel)
         }.settingsPage(String(localized: "隐私与分享"))
@@ -190,10 +183,6 @@ struct ProfileSharePreview: View {
     @State private var file: URL?
     @State private var issue: String?
     @State private var copied = false
-    #if os(macOS)
-    @State private var saving = false
-    @State private var savedName: String?
-    #endif
 
     private var preview: String {
         (try? JSONSerialization.data(withJSONObject: payload.json, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]))
@@ -218,14 +207,6 @@ struct ProfileSharePreview: View {
                 if let file {
                     ShareLink(item: file) { Label("分享 .dshlocal 文件", systemImage: "square.and.arrow.up") }
                         .accessibilityIdentifier("shareProfileFile")
-                    #if os(macOS)
-                    Button("存储到文件", systemImage: "square.and.arrow.down") { save(file) }
-                        .disabled(saving).accessibilityIdentifier("saveProfileFile")
-                    if let savedName {
-                        Text(String(localized: "已存到「") + savedName + String(localized: "」"))
-                            .accessibilityIdentifier("profileFileSaved")
-                    }
-                    #endif
                 }
             }.listRowBackground(ChatColors.chip)
             if let issue { Text(issue).font(.footnote).foregroundStyle(DrawerPalette.danger).listRowBackground(Color.clear) }
@@ -244,19 +225,6 @@ struct ProfileSharePreview: View {
             } catch { issue = HostError.explain(error) }
         }
     }
-
-    #if os(macOS)
-    private func save(_ file: URL) {
-        saving = true
-        issue = nil
-        savedName = nil
-        Task {
-            defer { saving = false }
-            do { savedName = try await MacFileExport.save(file)?.lastPathComponent }
-            catch { issue = HostError.explain(error) }
-        }
-    }
-    #endif
 }
 
 // MARK: - 导入配置
@@ -283,9 +251,6 @@ struct ProfileImportPage: View {
     var body: some View {
         SettingsList {
             Section {
-                #if os(macOS)
-                if let hostLabel { LabeledContent("目标设备", value: hostLabel) }
-                #endif
                 TextField("粘贴分享码、.dshlocal 文件内容或分享链接", text: $text, axis: .vertical).lineLimit(2...5).font(.caption.monospaced())
                     .focused($typing).accessibilityIdentifier("importProfileText")
                 HStack {
@@ -296,21 +261,14 @@ struct ProfileImportPage: View {
                     Button("读取") { read() }.bold().disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || host == nil)
                         .accessibilityIdentifier("importProfileRead")
                 }.buttonStyle(.borderless)
-                #if os(macOS)
-                if host == nil { Text("连接设备后才能导入。").foregroundStyle(ChatColors.muted) }
-                #endif
             } footer: {
-                #if os(iOS)
                 if host == nil { Text("连接设备后才能导入。") }
-                #endif
             }.listRowBackground(ChatColors.chip)
             if let preview, preview.input == text, host.map(ObjectIdentifier.init) == preview.host {
                 let payload = preview.payload
                 let plan = preview.plan
                 Section {
-                    #if os(iOS)
                     LabeledContent("目标设备") { Text(hostLabel ?? String(localized: "当前设备")) }
-                    #endif
                     if let name = payload.name { LabeledContent("配置名称") { Text(name) } }
                     if let created = payload.created { LabeledContent("导出时间") { Text(created.formatted(date: .abbreviated, time: .shortened)) } }
                     LabeledContent("内容") { Text(payload.summary) }
@@ -353,10 +311,8 @@ struct ProfileImportPage: View {
             if let issue { Text(issue).font(.footnote).foregroundStyle(DrawerPalette.danger).textSelection(.enabled).listRowBackground(Color.clear) }
         }
         .disabled(busy)
-        #if os(iOS)
         .scrollDismissesKeyboard(.interactively)
         .toolbar { ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("完成") { typing = false } } }
-        #endif
         .settingsPage(String(localized: "导入配置"))
         .fileImporter(isPresented: $importing, allowedContentTypes: [.json, .plainText, .data, .item]) { result in
             guard let url = try? result.get() else { return }
@@ -499,12 +455,15 @@ struct ProfileRestorePointsPage: View {
 @MainActor
 enum StoreDataConsent {
     static let grantsKey = "storeModelSharingOrigins.v1"
-    static let policyURL = URL(string: "https://pallas-agent.pages.dev/privacy")!
+    static let policyURL = URL(string: "https://pallas-agent.com/privacy")!
     private static var pending: [String: Task<Bool, Never>] = [:]
+    /// The alert is on screen: a device group's turn waiting on it tells the group it waits for the person here.
+    @MainActor private(set) static var isAsking = false
 
-    static func model(_ recipient: String) async -> Bool {
+    static func model(_ recipient: String, allowPrompt: Bool = true) async -> Bool {
         let defaults = UserDefaults.standard
         if defaults.stringArray(forKey: grantsKey)?.contains(recipient) == true { return true }
+        guard allowPrompt else { return false }
         if let task = pending[recipient] { return await task.value }
         let task = Task { @MainActor in
             let allowed = await ask(title: recipient, message: String(localized: "允许向此服务发送对话、附件、图片和工具结果以生成回复？"))
@@ -523,12 +482,20 @@ enum StoreDataConsent {
     static func ask(title: String, message: String) async -> Bool {
         guard !Task.isCancelled, let presenter = await AppleData.settledPresenter(),
               !(presenter is UIAlertController), presenter.viewIfLoaded?.window != nil else { return false }
-        return await withCheckedContinuation { answer in
+        await setAsking(true)
+        let allowed = await withCheckedContinuation { answer in
             let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: String(localized: "取消"), style: .cancel) { _ in answer.resume(returning: false) })
             alert.addAction(UIAlertAction(title: String(localized: "允许"), style: .default) { _ in answer.resume(returning: true) })
             presenter.present(alert, animated: true)
         }
+        await setAsking(false)
+        return allowed
+    }
+
+    @MainActor private static func setAsking(_ on: Bool) {
+        isAsking = on
+        NotificationCenter.default.post(name: PhoneConfirmation.changed, object: nil)
     }
 }
 #endif

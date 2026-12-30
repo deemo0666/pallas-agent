@@ -28,7 +28,7 @@ struct ChatCardShell<Content: View>: View {
 /// (under its tool row when the host named the call).
 struct HostInteractionView: View {
     let event: Object
-    @ObservedObject var chat: Conversation
+    let chat: Conversation
     var step: ChatStep? = nil
     var workspace = ""
     @State private var choices: [String: Set<String>] = [:]
@@ -63,6 +63,13 @@ struct HostInteractionView: View {
         case "edit", "str_replace_editor": return String(localized: "允许修改这个文件？")
         case "web_fetch": return String(localized: "允许打开这个网页？")
         case "web_search": return String(localized: "允许联网搜索？")
+        case "mcp_and_skills":
+            // A helper's call is not among this conversation's steps: the engine's own words say it, title first.
+            guard let tool else { return reason?.split(separator: "\n").first.map(String.init) ?? String(localized: "允许这一步？") }
+            let subject = tool.arg("name") ?? "", skill = tool.arg("kind") == "skill"
+            guard tool.arg("action") != "remove" else { return skill ? String(localized: "移除技能「\(subject)」？") : String(localized: "移除 MCP「\(subject)」？") }
+            guard skill else { return String(localized: "添加 MCP「\(subject)」？") }
+            return subject.isEmpty ? String(localized: "添加这个技能？") : String(localized: "添加技能「\(subject)」？")
         default:
             let step = tool ?? ChatStep(id: "", name: name, arguments: "", result: "", state: "running")
             if step.isKnownTool { return String(localized: "允许「") + step.verb + String(localized: "」？") }
@@ -98,13 +105,18 @@ struct HostInteractionView: View {
         let step = tool
         let root = workspace.isEmpty ? chat.workspace : workspace
         let isCommand = step?.command != nil
-        let details = step?.arguments.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // Where a server or a skill comes from is all there is to look at, and the card says it itself; one that Pallas
+        // wrote is there to be read.
+        let addition = (step?.name ?? request["toolName"] as? String) == "mcp_and_skills"
+        let details = addition ? step?.arg("text") ?? "" : step?.arguments.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let code = step?.command ?? (details.isEmpty || details == "{}" ? step?.path : ShareText.redacted(details)) ?? ""
         let showCode = expandedOverride ?? Self.expandDetails(for: step, request: request)
         // What this step is for, in the model's or the engine's words; then what the tool row would say.
         let said = step?.arg("description")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let summary = step.map { $0.summaryIsCode ? "" : $0.summary(in: root) } ?? ""
-        let purpose = [said, reason ?? "", summary].first { !$0.isEmpty } ?? ""
+        let source: String? = step.map { ($0.arg("url") ?? "").isEmpty ? $0.arg("path") ?? "" : $0.arg("url") ?? "" }
+        let told: String = source ?? reason?.split(separator: "\n").dropFirst().joined(separator: "\n") ?? ""
+        let purpose: String = addition ? told : [said, reason ?? "", summary].first { !$0.isEmpty } ?? ""
         let note = !said.isEmpty ? reason : nil
         return ChatCardShell(icon: "checkmark.shield", title: approvalTitle, tone: .orange) {
             if !purpose.isEmpty {
@@ -117,7 +129,7 @@ struct HostInteractionView: View {
             if !code.isEmpty {
                 if !purpose.isEmpty {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.2)) { expandedOverride = !showCode }
+                        withAnimation(Motion.std(Motion.standard)) { expandedOverride = !showCode }
                     } label: {
                         HStack(spacing: 4) {
                             Text(isCommand ? "查看命令" : "查看详情")
@@ -129,11 +141,11 @@ struct HostInteractionView: View {
                 if purpose.isEmpty || showCode {
                     ScrollView {
                         (isCommand ? Text(verbatim: "$ ").foregroundStyle(ChatColors.muted) + Text(verbatim: code) : Text(verbatim: code))
-                            .font(.system(size: 13, design: .monospaced)).foregroundStyle(ChatColors.ink)
+                            .scaledFont(13, design: .monospaced).foregroundStyle(ChatColors.ink)
                             .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 12).padding(.vertical, 8)
                     }.frame(maxHeight: 148).fixedSize(horizontal: false, vertical: true)
-                        .background(ChatColors.panel, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .background(ChatColors.page, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(ChatColors.line, lineWidth: 0.5))
                 }
             }
@@ -145,7 +157,7 @@ struct HostInteractionView: View {
                     busyLabel(String(localized: "允许这一次"), busy: busy == "allowed-once").frame(maxWidth: .infinity, minHeight: 32)
                 }.prominentButton()
             }.padding(.top, 6)
-            Button("这个对话都跳过权限") { confirmAll = true }
+            Button("以后都跳过权限") { confirmAll = true }
                 .font(.footnote).foregroundStyle(ChatColors.muted)
                 .frame(maxWidth: .infinity, minHeight: 36)
         }
@@ -197,7 +209,7 @@ struct HostInteractionView: View {
         let showField = allowsCustom && (options.isEmpty || customOpen[id] == true)
         VStack(alignment: .leading, spacing: 4) {
             if !eyebrow.isEmpty {
-                Text(eyebrow.joined(separator: " · ")).font(.system(size: 11, weight: .semibold)).kerning(0.4).foregroundStyle(ChatColors.muted)
+                Text(eyebrow.joined(separator: " · ")).scaledFont(11, weight: .semibold).kerning(0.4).foregroundStyle(ChatColors.muted)
             }
             Text(verbatim: q["question"] as? String ?? id).font(.body).foregroundStyle(ChatColors.ink)
             if let detail = (q["detail"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
@@ -230,7 +242,7 @@ struct HostInteractionView: View {
             }
             if allowsCustom && !options.isEmpty {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                    withAnimation(Motion.std(Motion.standard)) {
                         customOpen[id] = !(customOpen[id] ?? false)
                         if customOpen[id] != true { custom.removeValue(forKey: id) }
                     }
@@ -245,7 +257,7 @@ struct HostInteractionView: View {
                 }), axis: .vertical)
                 .lineLimit(1...4)
                 .padding(.horizontal, 12).padding(.vertical, 10)
-                .background(ChatColors.panel, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(ChatColors.page, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ChatColors.line, lineWidth: 0.6))
                 .padding(.top, 6)
             }

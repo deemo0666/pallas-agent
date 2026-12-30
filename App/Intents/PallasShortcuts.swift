@@ -24,12 +24,6 @@ struct PallasShortcuts: AppShortcutsProvider {
             "\(.applicationName)办得怎么样了",
             "\(.applicationName)的结果",
         ], shortTitle: "最新结果", systemImageName: "checkmark.circle")
-        #if os(macOS)
-        AppShortcut(intent: StopMacControlIntent(), phrases: [
-            "\(.applicationName)停止操控电脑",
-            "让\(.applicationName)停下",
-        ], shortTitle: "停止操控 Mac", systemImageName: "stop.circle")
-        #endif
     }
 
     static let shortcutTileColor = ShortcutTileColor.grayBlue

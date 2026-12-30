@@ -47,7 +47,7 @@ struct ReplayPicture {
         guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
               let raster = RasterFrames.frame(source, 0, pixels: 1600) else { throw HostError(String(localized: "无法生成分享图片。")) }
         width = raster.width; height = raster.height
-        let transparent = [.first, .last, .premultipliedFirst, .premultipliedLast, .alphaOnly].contains(raster.alphaInfo)
+        let transparent = RasterFrames.hasAlpha(source) && [.first, .last, .premultipliedFirst, .premultipliedLast, .alphaOnly].contains(raster.alphaInfo)
         guard let encoded = RasterFrames.encode(raster, as: transparent ? .png : .jpeg, quality: transparent ? nil : 0.82)
         else { throw HostError(String(localized: "无法编码分享图片。")) }
         data = encoded; mediaType = transparent ? "image/png" : "image/jpeg"

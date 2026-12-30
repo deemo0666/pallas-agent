@@ -7,10 +7,8 @@
 
 import Foundation
 import os
-#if os(iOS)
 import ImageIO
 import UIKit
-#endif
 
 enum UITrace {
     private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "dsh-local", category: "ui")
@@ -18,11 +16,7 @@ enum UITrace {
     private static let limit = 256 * 1024
     static let file: URL = {
         let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
-        #if os(macOS)
-        let folder = library.appendingPathComponent("Logs/Pallas Agent", isDirectory: true)
-        #else
         let folder = library.appendingPathComponent("Logs", isDirectory: true)
-        #endif
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         return folder.appendingPathComponent("ui.log")
     }()
@@ -145,7 +139,7 @@ enum ImageTiming {
     }
 }
 
-#if DEBUG && os(iOS)
+#if DEBUG
 /// UI 测试用：收到 Darwin 通知 `io.dsh.bench.photos` 时，造 `-benchPhotoCount` 张 24MP HEIC
 /// （默认 3），走和相册选图同一条路加进输入框。只在 `-imageTiming YES` 时监听。
 enum PhotoBench {
@@ -199,4 +193,176 @@ enum PhotoBench {
         return out as Data
     }
 }
+
+#if DEBUG
+/// The soft blur behind the chat's top bar and composer is drawn by UIKit inside each scroll view as one
+/// `ScrollEdgeEffectView` per edge, as tall as the bars handed to it plus a feather. Once a second, in front, this
+/// notes the heights and whose collector the list was handed to when they change (line `edge`). The 12-04/12-05 fault
+/// on the test iPhone: `pocket=nav`, top down to the status bar's 102, no bottom; with FloatingBarsList the heights now hold.
+@MainActor enum EdgeEffectProbe {
+    private static var timer: Timer?
+    private static var last = ""
+
+    static func start() {
+        guard timer == nil else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            MainActor.assumeIsolated { check() }
+        }
+    }
+
+    static func check() {
+        guard UIApplication.shared.applicationState == .active else { return }
+        let state = describe()
+        guard state != last else { return }
+        last = state
+        UITrace.note("edge \(state)")
+    }
+
+    /// Every full-height scroll view on screen with its edge effects, e.g. `0+402x874 top=154 bottom=126`.
+    static func describe() -> String {
+        var lists: [String] = []
+        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+        for window in windows where !window.isHidden {
+            var queue: [UIView] = [window]
+            while !queue.isEmpty {
+                let view = queue.removeFirst()
+                guard let scroll = view as? UIScrollView else { queue.append(contentsOf: view.subviews); continue }
+                let frame = scroll.convert(scroll.bounds, to: window)
+                guard frame.height > window.bounds.height * 0.6, scroll.window != nil else { continue }
+                // UIKit fades an edge's view out (alpha 0) while nothing is scrolled under it: shown as `~`.
+                var top = "0", bottom = "0"
+                for layer in scroll.subviews {
+                    for effect in layer.subviews where String(describing: type(of: effect)).hasSuffix("ScrollEdgeEffectView") {
+                        guard !effect.isHidden else { continue }
+                        let rect = effect.convert(effect.bounds, to: window)
+                        let value = "\(Int(rect.height))" + (effect.alpha < 0.01 ? "~" : "")
+                        if rect.minY <= frame.minY + 1 { top = value } else { bottom = value }
+                    }
+                }
+                lists.append("\(Int(frame.minX))+\(Int(frame.width))x\(Int(frame.height)) top=\(top) bottom=\(bottom) pocket=\(pocket(scroll))")
+            }
+        }
+        return lists.isEmpty ? "none" : lists.joined(separator: " | ")
+    }
+
+    /// Whose scroll-edge collector the list was handed to, read from UIKit's debug descriptions: `swiftui` (this
+    /// screen's, with its floating bars) when healthy; `nav` or `window` is the fault the bars' own binding
+    /// (FloatingBarsList) covers.
+    private static func pocket(_ scroll: UIScrollView) -> String {
+        guard let registration = scroll.interactions.first(where: { NSStringFromClass(type(of: $0)).contains("ScrollPocketRegistration") })
+        else { return "-" }
+        guard let model = pointer(after: "collectorModel: <UIKit.ScrollPocketCollectorModel: ", in: (registration as AnyObject).description)
+        else { return "nil" }
+        let describe = NSSelectorFromString("_recursiveModelDescription")
+        var view = scroll.superview
+        while let current = view {
+            for collector in current.interactions where NSStringFromClass(type(of: collector)) == "_UIScrollPocketCollectorInteraction" {
+                let object = collector as AnyObject
+                guard object.responds(to: describe), let text = object.perform(describe)?.takeUnretainedValue() as? String,
+                      pointer(after: "ScrollPocketCollectorModel: ", in: text) == model else { continue }
+                let name = NSStringFromClass(type(of: current))
+                return name.contains("SwiftUI") ? "swiftui" : current is UIWindow ? "window" : name.contains("UILayoutContainerView") ? "nav" : name
+            }
+            view = current.superview
+        }
+        return "other"
+    }
+
+    private static func pointer(after prefix: String, in text: String) -> String? {
+        guard let start = text.range(of: prefix)?.upperBound else { return nil }
+        return String(text[start...].prefix { $0 != ";" && $0 != ">" })
+    }
+}
 #endif
+#endif
+
+/// 掉帧记录，写进 ui.log（行首 `frame`）。启动参数 `-frameTiming YES` 打开。
+/// 两帧之间主线程上数到的事（列表重算、文字视图新建…）跟着晚到的那一帧一起记下，每秒再记一行合计。
+enum FrameTiming {
+    /// Tests turn it on to count what a change draws again.
+    static var enabled = UserDefaults.standard.bool(forKey: "frameTiming")
+    static var counts: [String: Int] = [:]
+    private static var spent: [String: Double] = [:]
+
+    static func count(_ label: String) {
+        guard enabled, Thread.isMainThread else { return }
+        counts[label, default: 0] += 1
+    }
+
+    @discardableResult
+    static func measure<T>(_ label: String, _ work: () throws -> T) rethrows -> T {
+        guard enabled, Thread.isMainThread else { return try work() }
+        let start = DispatchTime.now().uptimeNanoseconds
+        defer {
+            spent[label, default: 0] += Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+            counts[label, default: 0] += 1
+        }
+        return try work()
+    }
+
+    /// A moment worth finding in the log (sent, echoed, the scroll began …). With [frames], that many frames after it
+    /// are written down too, late or not (`frame next`), with what ran in each: what one event costs, also when it
+    /// stays under a frame.
+    static func mark(_ what: @autoclosure () -> String, frames: Int = 0) {
+        guard enabled else { return }
+        UITrace.note("frame mark " + what())
+        if frames > 0, Thread.isMainThread { follow = max(follow, frames) }
+    }
+    private static var follow = 0
+
+    private static var ticker: Ticker?
+
+    static func start() {
+        guard enabled, ticker == nil else { return }
+        ticker = Ticker()
+    }
+
+    private static func summary(_ counts: [String: Int], _ spent: [String: Double]) -> String {
+        counts.keys.sorted().map { key in
+            spent[key].map { String(format: "%@=%d/%.1fms", key, counts[key] ?? 0, $0) } ?? "\(key)=\(counts[key] ?? 0)"
+        }.joined(separator: " ")
+    }
+
+    private final class Ticker: NSObject {
+        private var last: CFTimeInterval = 0
+        private var windowStart: CFTimeInterval = 0
+        private var frames = 0, dropped = 0
+        private var worst = 0.0
+        private var windowCounts: [String: Int] = [:], windowSpent: [String: Double] = [:]
+
+        override init() {
+            super.init()
+            let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+            link.add(to: .main, forMode: .common)
+        }
+
+        @objc private func tick(_ link: CADisplayLink) {
+            let counts = FrameTiming.counts, spent = FrameTiming.spent
+            FrameTiming.counts = [:]; FrameTiming.spent = [:]
+            defer { last = link.timestamp }
+            guard last > 0 else { windowStart = link.timestamp; return }
+            let expected = max(link.targetTimestamp - link.timestamp, 1.0 / 120)
+            let gap = link.timestamp - last
+            let missed = max(0, Int((gap / expected).rounded()) - 1)
+            frames += 1; dropped += missed; worst = max(worst, gap)
+            windowCounts.merge(counts) { $0 + $1 }; windowSpent.merge(spent) { $0 + $1 }
+            if FrameTiming.follow > 0 {
+                FrameTiming.follow -= 1
+                UITrace.note(String(format: "frame next %.0f ms (missed %d) ", gap * 1000, missed) + FrameTiming.summary(counts, spent))
+            } else if missed > 0, gap >= 0.033 {
+                // One line per frame that came 25 ms or more late.
+                UITrace.note(String(format: "frame late %.0f ms (missed %d) ", gap * 1000, missed) + FrameTiming.summary(counts, spent))
+            }
+            if link.timestamp - windowStart >= 1 {
+                if dropped > 0 || !windowCounts.isEmpty {
+                    UITrace.note(String(format: "frame second frames=%d missed=%d worst=%.0fms ", frames, dropped, worst * 1000)
+                                 + FrameTiming.summary(windowCounts, windowSpent))
+                }
+                windowStart = link.timestamp
+                frames = 0; dropped = 0; worst = 0
+                windowCounts = [:]; windowSpent = [:]
+            }
+        }
+    }
+}

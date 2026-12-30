@@ -80,9 +80,8 @@ final class DueTasks {
     /// Every task the on-phone engine keeps, in the shape `schedule/catalog` answers with. Read from
     /// its store so that this works before the engine has started and while no conversation is connected.
     static func stored() -> [ScheduleItem] {
-        guard EmbeddedEngine.enabled,
-              let home = try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false) else { return [] }
-        return (try? ScheduleItem.stored(in: home.appending(path: "DSH"))) ?? []
+        guard EmbeddedEngine.enabled else { return [] }
+        return (try? ScheduleItem.stored(in: AppProfile.engineHome)) ?? []
     }
 
     private static func overdue(_ tasks: [ScheduleItem], now: Date = .now) -> [ScheduleItem] {
@@ -98,6 +97,8 @@ final class DueTasks {
     // MARK: - Notifications
 
     private func sync() async {
+        // The reminders on this device are the owner's tasks': a demo run neither clears them nor adds its own.
+        guard !AppProfile.demo else { return }
         let center = UNUserNotificationCenter.current()
         let tasks = Self.stored()
         let now = Date()
@@ -110,7 +111,7 @@ final class DueTasks {
         let pending = await center.pendingNotificationRequests().map(\.identifier).filter { $0.hasPrefix(Self.prefix) }
         center.removePendingNotificationRequests(withIdentifiers: pending)
         submitRefresh(tasks, now: now)
-        guard UserDefaults.standard.object(forKey: "notifyEnabled") as? Bool != false else { return }
+        guard NotificationChoice.allowed else { return }
         let runs = tasks.flatMap { Self.runs($0, now: now) }.sorted { $0.at < $1.at }.prefix(Self.limit)
         guard !runs.isEmpty else { return }
         if here { await NotificationOffer.shared.offer() } else { await NotificationOffer.shared.quietIfUnasked() }
@@ -146,7 +147,7 @@ final class DueTasks {
     /// After a run nobody was here for: what happened, in place of 「到点了」.
     private func report(_ task: ScheduleItem, finished: Bool) async {
         let center = UNUserNotificationCenter.current()
-        guard UserDefaults.standard.object(forKey: "notifyEnabled") as? Bool != false,
+        guard (finished ? NotificationChoice.done : .failed).allowed,
               [.authorized, .provisional, .ephemeral].contains(await center.notificationSettings().authorizationStatus) else { return }
         let content = UNMutableNotificationContent()
         content.title = task.title
@@ -165,10 +166,10 @@ final class DueTasks {
         Task {
             let center = UNUserNotificationCenter.current()
             guard UIApplication.shared.applicationState != .active,
-                  UserDefaults.standard.object(forKey: "notifyEnabled") as? Bool != false,
+                  NotificationChoice.allowed,
                   [.authorized, .provisional, .ephemeral].contains(await center.notificationSettings().authorizationStatus) else { return }
             let content = UNMutableNotificationContent()
-            content.title = Self.stored().first { $0.id == id }?.title ?? String(localized: "自动化任务")
+            content.title = Self.stored().first { $0.id == id }?.title ?? String(localized: "自动化")
             content.body = String(localized: "要操作手机，打开 Pallas Agent 继续")
             content.sound = .default
             content.interruptionLevel = .timeSensitive
@@ -220,7 +221,7 @@ final class DueTasks {
         let stored = item ?? Self.stored().first { $0.id == id }
         let delivery = item?.raw["lastDelivery"] as? Object
         TurnKeepAlive.shared.holdOffScreen(.init(
-            task: id, title: stored?.title ?? String(localized: "自动化任务"),
+            task: id, title: stored?.title ?? String(localized: "自动化"),
             session: (delivery?["targetSessionId"] as? String) ?? stored?.sessionId,
             deliveredAt: item?.lastDeliveredAt))
         var started = false, quiet = 0
@@ -256,8 +257,7 @@ final class DueTasks {
     /// in this file (Embedded/engine/schedule-hold.cjs); any other task runs and waits only at its first
     /// phone step. A background run is only worth asking iOS for when a task would actually go.
     private static func usedScreen() -> Set<String> {
-        guard let home = try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false),
-              let data = try? Data(contentsOf: home.appendingPathComponent("DSH/ios-task-screen.json")),
+        guard let data = try? Data(contentsOf: AppProfile.engineHome.appending(path: "ios-task-screen.json")),
               let runs = try? JSONSerialization.jsonObject(with: data) as? [String: [Bool]] else { return [] }
         return Set(runs.filter { $0.value.contains(true) }.keys)
     }
@@ -307,7 +307,9 @@ final class DueTasks {
                 for item in due {
                     guard let after = now.first(where: { $0.id == item.id }), let at = item.scheduledAt,
                           let done = after.lastScheduledDelivery, done >= at.addingTimeInterval(-1), !waitingTasks.contains(item.id) else { continue }
-                    if !finished { await report(after, finished: false) }
+                    // A run that found no model (device locked, offline) has not run: it goes once Pallas Agent is opened.
+                    let held = false
+                    if !finished || held { await report(after, finished: false) }
                 }
             }
             if !Task.isCancelled { await sync() }

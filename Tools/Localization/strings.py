@@ -7,6 +7,8 @@
                                   值是 {one: …, other: …} 时写成复数变体；含 ${applicationName} 的键进 AppShortcuts.xcstrings
   strings.py missing 语言 [文件]   把这种语言还没译的键导出成 {中文键: 英文参考}，交给翻译后再 merge
   strings.py check [语言…]         每个中文键在每种语言（默认 LANGS 全部）都要有译文，且格式占位符一致；有缺失时退出码为 1
+  strings.py prune [--check]       删掉代码里已经找不到的键（sync 只加不删）；--check 只检查，有这样的键时退出码为 1；
+                                  --staged 检查马上要提交的内容（.githooks/pre-commit 用）
 
 支持的语言见 LANGS（都是从左往右的语言）；加一种语言要同时改 LANGS、工程 knownRegions 和 App/Localization.swift 的 AppLanguageChoice。
 
@@ -16,7 +18,7 @@ AppShortcuts.xcstrings 每个 App Shortcut 一个键（代码里的第一条短�
 sync 读取 Xcode 编译时生成的 *.stringsdata（需 SWIFT_EMIT_LOC_STRINGS=YES，工程已开启），
 默认 DerivedData 为 /tmp/native-parity-build。中文 rawValue 枚举和 Embedded/engine 里的中文报错在运行时取译文，也会一并收录。
 """
-import glob, json, os, re, sys
+import glob, json, os, re, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CATALOG = os.path.join(ROOT, 'App', 'Localizable.xcstrings')
@@ -24,10 +26,13 @@ SHORTCUTS = os.path.join(ROOT, 'App', 'AppShortcuts.xcstrings')
 APP_NAME = '${applicationName}'
 # 含汉字或中文标点（「」，。：（）、 等）的键需要翻译。
 HAN = re.compile(r'[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]')
-# 存成中文、显示时用 `.localized` 翻译的选项名（启动画面背景、文件夹颜色）。
-RUNTIME_KEYS = {'自动', '取自图片', '白色', '黑色', '默认', '蓝色', '绿色', '橙色', '紫色', '红色'}
+# 存成中文、显示时用 `.localized` 翻译的选项名（文件夹颜色）。
+RUNTIME_KEYS = {'默认', '蓝色', '绿色', '橙色', '紫色', '红色'}
 SPEC = re.compile(r'%(?:\d+\$)?(?:lld|ld|d|lf|f|@|u|llu)|%%|\$\{\w+\}')
 PARAM = re.compile(r'\$\{\w+\}')
+# prune 认作代码的文件，和不算的地方。
+NOT_CODE = ('Tests/', 'Embedded/tests/', 'Design/', 'Strategy/', 'Website/')
+CODE = ('.swift', '.m', '.h', '.rs', '.js', '.cjs', '.mjs', '.py', '.sh', '.yml', '.plist', '.json', '.diff', '.html')
 LANGS = ['en', 'zh-Hant', 'ja', 'ko', 'es', 'fr', 'de', 'pt-BR', 'it', 'ru']
 # 这些语言的译文里本来就有汉字，不查「译文里还有中文」。
 HAN_LANGS = {'zh-Hant', 'ja'}
@@ -40,15 +45,17 @@ def load(path=CATALOG):
 
 
 def save(doc, path=CATALOG):
+    # 保持文件原来的写法：store-review 的目录冒号前没有空格，键也不按编码排序，换个写法整份文件都会变。
+    plain = os.path.exists(path) and '": {' in open(path, encoding='utf-8').read(400)
     with open(path, 'w', encoding='utf-8') as f:
-        json.dump(doc, f, ensure_ascii=False, indent=2, sort_keys=True, separators=(',', ' : '))
+        json.dump(doc, f, ensure_ascii=False, indent=2, sort_keys=not plain, separators=(',', ': ' if plain else ' : '))
         f.write('\n')
 
 
 # Both apps and their WidgetKit extensions share this catalog.
 def stringsdata(derived):
     pattern = os.path.join(derived, 'Build/Intermediates.noindex/DSHLocal.build/*/DSHLocal.build/Objects-normal/*/*.stringsdata')
-    files = glob.glob(pattern) + [f for t in ('PallasWidgets', 'PallasObserve', 'PallasMac', 'PallasMacWidgets')
+    files = glob.glob(pattern) + [f for t in ('PallasWidgets', 'PallasObserve', 'PallasNotify', 'PallasMac', 'PallasMacWidgets')
                                   for f in glob.glob(pattern.replace('/DSHLocal.build/Objects', '/' + t + '.build/Objects'))]
     if not files:
         sys.exit('没有找到 stringsdata，请先编译：' + pattern)
@@ -79,6 +86,38 @@ def source_keys(derived, root=ROOT, files=None):
         text = open(path, encoding='utf-8').read()
         keys.update(k for k in re.findall(r"(?:Error\(|message:\s*)'([^'\n]*)'", text) if HAN.search(k))
     return keys | RUNTIME_KEYS
+
+
+def code_files(root, staged):
+    """(路径, 内容)：工作区里的代码；staged 时是马上要提交的那一份，别的会话还没提交的改动不算。"""
+    def git(*args, **more):
+        return subprocess.run(['git', '-C', root, *args], capture_output=True, check=True, **more).stdout
+    def wanted(name):
+        return name.endswith(CODE) and not name.startswith(NOT_CODE)
+    if not staged:
+        for name in git('ls-files', '-z', '--cached', '--others', '--exclude-standard').decode().split('\0'):
+            path = os.path.join(root, name)
+            if wanted(name) and os.path.isfile(path):
+                yield open(path, encoding='utf-8', errors='replace').read()
+        return
+    entries = [row.split('\t', 1) for row in git('ls-files', '-s', '-z').decode().split('\0') if row]
+    ids = [meta.split()[1] for meta, name in entries if wanted(name)]
+    data, at = git('cat-file', '--batch', input='\n'.join(ids).encode()), 0
+    for _ in ids:
+        end = data.index(b'\n', at)
+        size = int(data[at:end].split()[2])
+        yield data[end + 1:end + 1 + size].decode('utf-8', 'replace')
+        at = end + size + 2
+
+
+def unused(strings, root=ROOT, staged=False):
+    """目录里有、代码里却找不到的键：按占位符切开，有一段在源码、引擎、插件和工具里都没出现过，就没有地方会显示它。
+    测试、文档不算出处。写法不同的条件编译也都在源码里，所以各个版本的 App 一起算。"""
+    lines = [line for text in code_files(root, staged) for line in text.split('\n') if HAN.search(line) or '\\u{' in line]
+    text = re.sub(r'\\u\{([0-9A-Fa-f]+)\}', lambda m: chr(int(m.group(1), 16)), '\n'.join(lines))
+    text = text.replace('\\"', '"').replace("\\'", "'").replace('\\n', '\n')
+    return sorted(key for key in strings if HAN.search(key) and
+                  not all(part.strip() in text for part in SPEC.split(key) if HAN.search(part)))
 
 
 def translated(entry, lang='en'):
@@ -183,6 +222,20 @@ def main():
             print(lang, '待翻译', len(todo), '个键')
         else:
             print(text)
+    elif cmd == 'prune':
+        staged = '--staged' in sys.argv
+        if staged:
+            raw = subprocess.run(['git', '-C', ROOT, 'show', ':App/Localizable.xcstrings'], capture_output=True, check=True).stdout
+            strings = json.loads(raw)['strings']
+        dead = unused(strings, staged=staged)
+        if staged or '--check' in sys.argv:
+            print('\n'.join('没有地方用：' + key for key in dead) or '没有多余的键')
+            sys.exit(1 if dead else 0)
+        for key in dead:
+            del strings[key]
+        if dead:
+            save(doc)
+        print('删除', len(dead), '个没有地方用的键，还剩', len(strings), '个')
     elif cmd == 'check':
         problems = [p for lang in (sys.argv[2:] or LANGS)
                     for p in problems_in(strings, lang) + problems_in(shortcuts, lang, shortcuts=True)]

@@ -46,9 +46,11 @@ napi_value image_codec(napi_env env, napi_callback_info info) {
             if (thumbnail && CGImageSourceGetStatusAtIndex(source, 0) == kCGImageStatusComplete) {
                 w = (unsigned)CGImageGetWidth(thumbnail);
                 h = (unsigned)CGImageGetHeight(thumbnail);
+                // The file's own HasAlpha decides: ImageIO decodes an opaque HEIC photo into a bitmap with
+                // alpha, which made every such photo a large PNG instead of a JPEG.
                 CGImageAlphaInfo a = CGImageGetAlphaInfo(thumbnail);
-                alpha = a == kCGImageAlphaPremultipliedFirst || a == kCGImageAlphaPremultipliedLast ||
-                        a == kCGImageAlphaFirst || a == kCGImageAlphaLast || a == kCGImageAlphaOnly;
+                alpha = alpha && (a == kCGImageAlphaPremultipliedFirst || a == kCGImageAlphaPremultipliedLast ||
+                        a == kCGImageAlphaFirst || a == kCGImageAlphaLast || a == kCGImageAlphaOnly);
             } else {
                 if (thumbnail) CGImageRelease(thumbnail);
                 CFRelease(source);

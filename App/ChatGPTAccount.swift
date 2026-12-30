@@ -8,9 +8,6 @@
 // `https://api.openai.com/v1`（pi-ai 据此去掉这条路线不接受的请求字段）。
 
 import AuthenticationServices
-#if os(macOS)
-import AppKit
-#endif
 import CryptoKit
 import Network
 import SwiftUI
@@ -28,11 +25,7 @@ final class ChatGPTAccount: NSObject, ObservableObject {
     private static let planScope = "chatgpt.tokens.use.direct"
     private static let scope = "openid profile email offline_access resource.invoke " + planScope
     private static let agentName = "Pallas Agent"
-    #if os(macOS)
-    private static let callbackScheme = "dshlocal-mac"
-    #else
     private static let callbackScheme = "dshlocal"
-    #endif
     /// Refresh this long before the access token runs out, so no request starts on one about to expire.
     private static let margin: TimeInterval = 5 * 60
 
@@ -62,6 +55,9 @@ final class ChatGPTAccount: NSObject, ObservableObject {
     struct Model: Codable, Hashable { let id: String; let name: String }
 
     @Published private(set) var signedIn = false
+    /// The keychain could not say whether there is a sign-in: iOS started the app in the background while the
+    /// device was locked. The account is then neither signed in nor signed out, and nothing is removed on its word.
+    private(set) var unresolved = false
     @Published private(set) var busy = false
     @Published private(set) var email: String?
     @Published private(set) var models: [Model] = []
@@ -83,13 +79,29 @@ final class ChatGPTAccount: NSObject, ObservableObject {
 
     override init() {
         super.init()
-        let credential = Self.load(Credential.self, Self.credentialKey)
-        signedIn = credential != nil
+        resolve()
+        // Unlocking is not always told to an app that was suspended at the time; coming to the front is.
+        for name in [UIApplication.protectedDataDidBecomeAvailableNotification, UIApplication.didBecomeActiveNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { if self?.unresolved == true { self?.resolve() } }
+            }
+        }
+    }
+
+    /// Reads the sign-in from the keychain: at start, and again once the device is unlocked when the first
+    /// read had no answer. Until there is one the account stays `unresolved`.
+    private func resolve() {
+        guard !signedIn else { return }
+        let wasUnresolved = unresolved
+        if Vault.stored(Self.credentialKey) == .unreadable { unresolved = true; return }
+        unresolved = false
+        signedIn = Self.load(Credential.self, Self.credentialKey) != nil
         email = Self.load(Registration.self, Self.registrationKey)?.email
         if signedIn {
             models = (UserDefaults.standard.data(forKey: Self.modelsKey)).flatMap { try? JSONDecoder().decode([Model].self, from: $0) } ?? []
             scheduleRefresh()
         }
+        if wasUnresolved { revision += 1 }
     }
 
     var pendingActivation: Bool {
@@ -218,7 +230,7 @@ final class ChatGPTAccount: NSObject, ObservableObject {
         try Self.store(Registration(clientID: clientID, subject: subject, email: mail), Self.registrationKey)
         try Self.store(credential, Self.credentialKey)
         email = mail
-        signedIn = true; status = ""
+        signedIn = true; unresolved = false; status = ""
         try? await loadModels(credential.access)
         pendingActivation = true
         if !UserDefaults.standard.bool(forKey: Self.welcomedKey) {
@@ -573,13 +585,9 @@ final class ChatGPTAccount: NSObject, ObservableObject {
 extension ChatGPTAccount: ASWebAuthenticationPresentationContextProviding {
     nonisolated func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         MainActor.assumeIsolated {
-            #if os(macOS)
-            return NSApp.keyWindow ?? NSApp.mainWindow ?? ASPresentationAnchor()
-            #else
             let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
             return scene?.keyWindow ?? scene?.windows.first ?? ASPresentationAnchor()
-            #endif
         }
     }
 }
@@ -611,6 +619,8 @@ enum ChatGPTChannel {
     @discardableResult
     static func sync(to host: Harness, refreshModels: Bool = false, described cachedDescribed: Object? = nil) async throws -> Bool {
         let account = ChatGPTAccount.shared
+        // The keychain gave no answer (device locked): the route and its token stay as the engine has them.
+        guard !account.unresolved else { return false }
         if account.signedIn && (refreshModels || account.models.isEmpty) { try await account.loadModels() }
         let described: Object
         if let cachedDescribed { described = cachedDescribed }

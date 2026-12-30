@@ -7,9 +7,12 @@ final class IntentRouter: ObservableObject {
     static let shared = IntentRouter()
 
     enum Action: Codable, Equatable {
-        /// Send `text`; into `session` when given and free, else into a new conversation.
+        /// Send `text` into `session` when it is free, else into a new conversation; with none given, into the main
+        /// conversation, which takes it also while it works.
         case ask(String, session: String?, scope: String?, waitForReply: Bool)
         case newConversation
+        /// The main conversation of the device the chat is on; a new one where there is none.
+        case mainConversation
         case open(String, scope: String)
     }
 

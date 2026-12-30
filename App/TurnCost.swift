@@ -130,7 +130,7 @@ struct ModelPricingPage: View {
                 PriceEditor(key: model.key, name: model.name, stored: $stored)
             }
         }
-        .scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
+        .scrollContentBackground(.hidden).background(ChatColors.page.ignoresSafeArea())
         .navigationTitle("单价").inlineNavigationTitle()
     }
 }
@@ -182,9 +182,7 @@ private struct PriceEditor: View {
     private func field(_ title: String, _ value: Binding<String>, _ id: String) -> some View {
         LabeledContent(title) {
             TextField("每百万 tokens", text: value)
-                #if os(iOS)
                 .keyboardType(.decimalPad)
-                #endif
                 .multilineTextAlignment(.trailing)
                 .accessibilityIdentifier(id)
         }

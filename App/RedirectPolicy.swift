@@ -17,28 +17,8 @@ final class RedirectPolicy: NSObject, URLSessionTaskDelegate {
     }
 }
 
-/// Follows HTTPS redirects only, stripping Authorization headers across hosts.
-final class SafeHTTPSRedirectPolicy: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest,
-                    completionHandler: @escaping (URLRequest?) -> Void) {
-        guard let nextURL = request.url, nextURL.scheme?.lowercased() == "https" else {
-            completionHandler(nil)
-            return
-        }
-        var sanitized = request
-        if task.originalRequest?.url?.host?.lowercased() != nextURL.host?.lowercased() {
-            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
-            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
-        }
-        completionHandler(sanitized)
-    }
-}
-
 enum BoundedTransferError: Error {
     case tooLarge
-    case cancelled
 }
 
 /// Chunked URLSession transfer that aborts immediately if the response exceeds `maxBytes`,

@@ -2,13 +2,6 @@ import Foundation
 import Security
 
 enum Vault {
-    #if os(macOS)
-    private static func query(_ account: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: Bundle.main.bundleIdentifier ?? "dsh-local.mac",
-         kSecAttrAccount as String: account]
-    }
-    #else
     private static let service = "dsh-local"
     /// Where items were kept before the rename; moved over once, on first use.
     private static let formerService = "dsh-go-local"
@@ -65,7 +58,6 @@ enum Vault {
         migrateIfNeeded()
         return [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
     }
-    #endif
 
     static func delete(_ account: String) {
         SecItemDelete(query(account) as CFDictionary)
@@ -76,6 +68,16 @@ enum Vault {
         if status == errSecItemNotFound { return false }
         guard status == errSecSuccess else { throw HostError(String(localized: "无法读取钥匙串（\(status)）。")) }
         return true
+    }
+
+    /// What the keychain says about one item. `unreadable` is no answer at all: the device is locked (or
+    /// has not been unlocked since it started) and iOS started the app in the background. Never take it
+    /// for `absent`: an account is not signed out, and its model route is not removed, on this word.
+    enum Stored: Equatable { case value(String), absent, unreadable }
+
+    static func stored(_ account: String) -> Stored {
+        guard let value = try? read(account) else { return .unreadable }
+        return value.isEmpty ? .absent : .value(value)
     }
 
     static func read(_ account: String) throws -> String {
@@ -96,11 +98,7 @@ enum Vault {
             status = SecItemDelete(lookup as CFDictionary)
             if status == errSecItemNotFound { return }
         } else {
-            #if os(macOS)
-            let update: [String: Any] = [kSecValueData as String: Data(value.utf8)]
-            #else
             let update: [String: Any] = [kSecValueData as String: Data(value.utf8), kSecAttrAccessible as String: accessible(account)]
-            #endif
             let changed = SecItemUpdate(lookup as CFDictionary, update as CFDictionary)
             if changed == errSecItemNotFound {
                 lookup.merge(update) { _, new in new }

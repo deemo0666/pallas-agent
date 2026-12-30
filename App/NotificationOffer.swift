@@ -16,7 +16,7 @@ final class NotificationOffer: ObservableObject {
 
     private var answered: Bool { UserDefaults.standard.bool(forKey: Self.answeredKey) }
     /// 设置 › 通知 switched off: never offered.
-    private var wanted: Bool { UserDefaults.standard.object(forKey: "notifyEnabled") as? Bool != false }
+    private var wanted: Bool { NotificationChoice.allowed }
 
     /// Shows the card when iOS has not been asked for banners yet and the person hasn't answered it.
     func offer() async {

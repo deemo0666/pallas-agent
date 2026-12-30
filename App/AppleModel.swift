@@ -1,13 +1,11 @@
 import Foundation
 import SwiftUI
-#if os(iOS)
 import CoreGraphics
-#endif
 #if canImport(FoundationModels)
 import FoundationModels
 #endif
 
-/// The on-device Apple model for conversation titles, notification replies, and iPhone step checks.
+/// The on-device Apple model for conversation titles and notification replies.
 /// Callers fall back when the system model is unavailable or gives no usable answer.
 enum AppleModel {
     /// `appleModelTitles` = NO in the defaults turns every use off.
@@ -34,10 +32,8 @@ enum AppleModel {
     /// An answer with how long the model took.
     struct Timed: Sendable, Equatable {
         let value: String
-        var reason: String?
         let seconds: Double
     }
-
 
     static var switchedOff: Bool { off(enabledKey) }
 
@@ -50,7 +46,7 @@ enum AppleModel {
     static func answer(system: String, input: String, maxTokens: Int = 64) async -> Answer {
         if switchedOff { return .none }
         #if canImport(FoundationModels)
-        guard #available(iOS 26.0, macOS 26.0, *) else { return .absent }
+        guard #available(iOS 26.0, *) else { return .absent }
         let model = SystemLanguageModel.default
         switch model.availability {
         case .available: break
@@ -97,7 +93,7 @@ enum AppleModel {
 
 
     #if canImport(FoundationModels)
-    @available(iOS 26.0, macOS 26.0, *)
+    @available(iOS 26.0, *)
     static var model: SystemLanguageModel? {
         guard !switchedOff else { return nil }
         let model = SystemLanguageModel.default
@@ -108,16 +104,15 @@ enum AppleModel {
     /// The model can be asked right now.
     static var available: Bool {
         #if canImport(FoundationModels)
-        if #available(iOS 26.0, macOS 26.0, *) { return model != nil }
+        if #available(iOS 26.0, *) { return model != nil }
         #endif
         return false
     }
 
-
     /// The reply in one line for a notification or a Live Activity, or nil.
     static func summarize(_ reply: String, limit: Double = 8) async -> Timed? {
         #if canImport(FoundationModels)
-        guard #available(iOS 26.0, macOS 26.0, *), !off(summaryKey), let model else { return nil }
+        guard #available(iOS 26.0, *), !off(summaryKey), let model else { return nil }
         let text = String(reply.prefix(3000)).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         let begin = ContinuousClock.now
@@ -165,7 +160,6 @@ enum AppleModel {
     }
 }
 
-#if os(iOS)
 /// The one-line summaries the engine had the Apple model write as turns ended, newest last. The
 /// "replied" notification shows one, and a Live Activity can later.
 @MainActor
@@ -194,7 +188,6 @@ final class AppleModelSummaries {
         }
     }
 }
-#endif
 
 /// The new conversation's four examples, written for this moment: the on-device model first, the
 /// default chat model on this phone's engine when there is none. Only the hour, the weekday, the
@@ -222,9 +215,7 @@ final class StarterIdeas: ObservableObject {
 
     @Published private(set) var examples: [Example]?
     private var making: String?
-    #if os(iOS)
     private var waiting: [String: CheckedContinuation<String, Never>] = [:]
-    #endif
 
     private init() {
         if let data = UserDefaults.standard.data(forKey: Self.savedKey),
@@ -253,11 +244,9 @@ final class StarterIdeas: ObservableObject {
         let input = Self.input()
         var list: [Example]?
         #if canImport(FoundationModels)
-        if #available(iOS 26.0, macOS 26.0, *) { list = await Self.onDevice(input) }
+        if #available(iOS 26.0, *) { list = await Self.onDevice(input) }
         #endif
-        #if os(iOS)
         if list == nil { list = Self.parse(await askEngine(input)) }
-        #endif
         guard let list, Self.slot() == slot else { return }
         withAnimation(Motion.reduced ? nil : Motion.std(Motion.standard)) { examples = list }
         if let data = try? JSONEncoder().encode(Saved(slot: slot, examples: list)) {
@@ -267,7 +256,7 @@ final class StarterIdeas: ObservableObject {
 
     #if canImport(FoundationModels)
     /// Structured output: the small model keeps the shape, the checks in `accept` keep the content.
-    @available(iOS 26.0, macOS 26.0, *)
+    @available(iOS 26.0, *)
     private static func onDevice(_ input: String) async -> [Example]? {
         guard let model = AppleModel.model else { return nil }
         let instructions = system
@@ -281,7 +270,6 @@ final class StarterIdeas: ObservableObject {
     }
     #endif
 
-    #if os(iOS)
     private func askEngine(_ input: String) async -> String {
         let id = UUID().uuidString.lowercased()
         return await withCheckedContinuation { reply in
@@ -300,7 +288,6 @@ final class StarterIdeas: ObservableObject {
     func engineAnswered(_ id: String, _ value: String) {
         waiting.removeValue(forKey: id)?.resume(returning: value)
     }
-    #endif
 
     private static let symbols = ["calendar": "calendar", "reminder": "alarm", "folder": "folder", "app": "iphone",
                                   "web": "magnifyingglass", "weather": "cloud.sun", "computer": "desktopcomputer"]

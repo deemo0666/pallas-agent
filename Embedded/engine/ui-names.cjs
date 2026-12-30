@@ -4,10 +4,12 @@
 const names = {
   remoteHost: 'My Devices',
   authorizedFolders: 'Authorized Folders',
-  pluginMarket: 'Library → Capabilities → Plugins → Plugin Market',
-  importPlugin: 'Library → Capabilities → Plugins → Add Plugin',
-  phoneControl: 'Settings → Phone Control',
-  // Not a page: the conversation title menu's item that stops the reply under way.
+  pluginMarket: 'Pallas’s page → Extensions → Plugins → Plugin Market',
+  importPlugin: 'Pallas’s page → Extensions → Plugins → Add Plugin',
+  phoneControl: 'Pallas’s page → Phone Control',
+  // Not a page: what the person says to have phone control set up.
+  setUpPhone: 'Set Up Phone Control',
+  // Not a page: the button that stops the reply under way, in the task panel and in a side chat's title menu.
   stopReplying: 'Stop Replying',
   // Not a page: what the device is called (iPhone, iPad), for prompts that say where they run.
   device: 'iPhone',
@@ -32,7 +34,7 @@ exports.set = function set(json) {
 /** The on-screen label for `key`, quoted for a prompt. */
 exports.label = key => '"' + names[key] + '"';
 
-/** The feature a page is for, by the last part of its label ("Phone Control" of "Settings → Phone Control"), unquoted. */
+/** The feature a page is for, by the last part of its label ("Phone Control" of "Pallas’s page → Phone Control"), unquoted. */
 exports.feature = key => names[key].split(' → ').pop();
 
 /** What this device is called ("iPhone", "iPad"), unquoted. */

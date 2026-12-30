@@ -17,18 +17,18 @@ private struct WorkspaceHit: Identifiable {
 
 /// 文件 on its own page.
 struct WorkspaceBrowserPage: View {
-    @ObservedObject var chat: Conversation
+    let chat: Conversation
     let host: Harness
     var body: some View {
         List { WorkspaceBrowserRows(chat: chat, host: host) }
-            .groupedList().scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
+            .groupedList().scrollContentBackground(.hidden).background(ChatColors.page.ignoresSafeArea())
     }
 }
 
 /// The workspace one folder at a time: a name search, path capsules, rows with
 /// size and time, folder and file counts; a file opens its preview.
 struct WorkspaceBrowserRows: View {
-    @ObservedObject var chat: Conversation
+    let chat: Conversation
     let host: Harness
     @State private var path = ""
     @State private var entries: [WorkspaceEntry]?
@@ -187,11 +187,7 @@ struct WorkspaceBrowserRows: View {
 
     private func copy(_ text: String) {
         PlatformPasteboard.copy(text)
-        #if os(iOS)
         ActionNotice.show(String(localized: "已复制"))
-        #else
-        copied = (text as NSString).lastPathComponent
-        #endif
     }
 
     private func list() async {

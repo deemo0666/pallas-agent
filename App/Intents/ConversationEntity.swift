@@ -24,7 +24,7 @@ struct ConversationEntity: AppEntity {
     }
 
     init(_ record: ConversationIndex.Record) {
-        self.init(id: record.id, scope: record.scope, title: record.title, updatedAt: record.updated, lastResult: record.result)
+        self.init(id: record.id, scope: record.scope, title: record.name, updatedAt: record.updated, lastResult: record.result)
     }
 
     var displayRepresentation: DisplayRepresentation {
@@ -45,7 +45,7 @@ struct ConversationEntity: AppEntity {
     }
 }
 
-@available(iOS 18, macOS 15, *)
+@available(iOS 18, *)
 extension ConversationEntity: IndexedEntity {
     var attributeSet: CSSearchableItemAttributeSet {
         let set = defaultAttributeSet
@@ -59,7 +59,7 @@ extension ConversationEntity: IndexedEntity {
 struct ConversationQuery: EntityStringQuery {
     func entities(for identifiers: [ConversationEntity.ID]) async throws -> [ConversationEntity] {
         await MainActor.run {
-            identifiers.compactMap { ConversationIndex.shared.records[$0].map(ConversationEntity.init) }
+            identifiers.compactMap { $0 == ConversationIndex.newID ? RequestPlaces.new : ConversationIndex.shared.records[$0].map(ConversationEntity.init) }
         }
     }
 
@@ -68,11 +68,31 @@ struct ConversationQuery: EntityStringQuery {
     }
 
     func suggestedEntities() async throws -> [ConversationEntity] {
-        await MainActor.run { ConversationIndex.shared.recent.prefix(15).map(ConversationEntity.init) }
+        await MainActor.run { ConversationIndex.shared.choices.prefix(15).map(ConversationEntity.init) }
     }
 }
 
-@available(iOS 27, macOS 27, *)
+/// Where a request can go: the main conversation (what it goes to with nothing chosen), a conversation of its own, or
+/// one there is.
+struct RequestPlaces: DynamicOptionsProvider {
+    static var new: ConversationEntity {
+        ConversationEntity(id: ConversationIndex.newID, scope: "embedded", title: String(localized: "新对话"), updatedAt: .now, lastResult: nil)
+    }
+
+    func results() async throws -> [ConversationEntity] {
+        await MainActor.run {
+            let known = ConversationIndex.shared.choices.prefix(30).map(ConversationEntity.init)
+            let main = known.first?.id == ConversationIndex.mainID ? 1 : 0
+            return known.prefix(main) + [Self.new] + known.dropFirst(main)
+        }
+    }
+
+    func defaultResult() async -> ConversationEntity? {
+        await MainActor.run { ConversationIndex.shared.records[ConversationIndex.mainID].map(ConversationEntity.init) }
+    }
+}
+
+@available(iOS 27, *)
 extension ConversationQuery: IndexedEntityQuery {
     func reindexEntities(for identifiers: [String], indexDescription: CSSearchableIndexDescription) async throws {
         await ConversationIndex.shared.reindex(identifiers)
@@ -103,7 +123,7 @@ struct TaskResultEntity: AppEntity {
 
     init?(_ record: ConversationIndex.Record) {
         guard let text = record.result, !text.isEmpty else { return nil }
-        self.init(id: record.id, text: text, conversationTitle: record.title, finishedAt: record.resultAt ?? record.updated)
+        self.init(id: record.id, text: text, conversationTitle: record.name, finishedAt: record.resultAt ?? record.updated)
     }
 
     var displayRepresentation: DisplayRepresentation {
@@ -129,8 +149,8 @@ struct ConversationAnnotation: ViewModifier {
     let session: String?
 
     func body(content: Content) -> some View {
-        if #available(iOS 18.4, macOS 15.4, *) {
-            content.appEntityIdentifier(session.map { EntityIdentifier(for: ConversationEntity.self, identifier: $0) })
+        if #available(iOS 18.4, *) {
+            content.appEntityIdentifier(session.map { EntityIdentifier(for: ConversationEntity.self, identifier: ConversationIndex.entityID($0)) })
         } else {
             content
         }

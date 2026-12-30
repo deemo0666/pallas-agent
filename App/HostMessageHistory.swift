@@ -8,6 +8,27 @@ private struct FirstMessageFrame: PreferenceKey {
     }
 }
 
+/// Where the held message and the list's end stand in the list's own space, from the same layout pass. Measured
+/// against the scroll view instead, every scroll moved them, and a blank room kept under the message to hold it at the
+/// top answered its own layout every frame (12-05: a reply that was only 👌 froze the app at full CPU).
+private struct PinGeometry: PreferenceKey {
+    struct Value: Equatable {
+        var top: CGFloat?
+        var end: CGFloat?
+    }
+    static let defaultValue = Value()
+    static func reduce(value: inout Value, nextValue: () -> Value) {
+        let next = nextValue()
+        value.top = next.top ?? value.top
+        value.end = next.end ?? value.end
+    }
+}
+
+/// The latest of those, kept outside SwiftUI's state: measuring draws nothing.
+private final class PinMeasure {
+    var geometry = PinGeometry.Value()
+}
+
 private struct HistoryEnd: PreferenceKey {
     static let defaultValue: CGFloat? = nil
     static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
@@ -60,6 +81,14 @@ private indirect enum StreamItem: Identifiable {
     }
 
     var isUser: Bool { if case .user = self { return true }; return false }
+
+    /// When the words of this row were said; nil for rows that are not a message.
+    var saidAt: Date? {
+        switch self {
+        case .user(let m), .assistant(let m, _, true, _, _): m.time ?? (m.sequence == nil ? .now : nil)
+        default: nil
+        }
+    }
 
     /// Quiet process rows sit flush against each other.
     var isProcess: Bool {
@@ -169,18 +198,142 @@ struct TurnFileChange: Identifiable {
 private struct SheetTarget: Identifiable { let id: Int }
 
 /// Where a failed turn's button leads: the DeepSeek account (top up, sign in) or the saved API keys.
-#if os(iOS)
 private enum NoticeDestination: String, Identifiable {
     case account, chatGPT, apiKeys
     var id: String { rawValue }
 }
-#endif
 
-struct HostMessageHistory: View {
-    @ObservedObject var chat: Conversation
+/// What a message row is drawn from. Two rows with equal stamps look the same and do the same, so the second one is
+/// not built again. Everything `userRow` and `assistantRow` read belongs here: a new input there needs a field here.
+private struct RowStamp: Equatable {
+    /// What the row shows of its message.
+    let said: Said
+    /// An answer's parts: its thinking, its words, the actions under it.
+    var parts: [Bool] = []
+    /// This row is the reply being written: it draws itself as the words arrive (`LiveRow`).
+    var live = false
+    /// What the conversation is doing, for a reply not yet saved only (its thinking and its words read it); the saved
+    /// rows stay as they are when a reply starts or ends.
+    var phase: Conversation.Phase?
+    var reaction: String?
+    /// What its menu offers (edit, forget, another answer …), which depends on the messages around it.
+    var offers: [Bool] = []
+    /// What every message row reads from the conversation and the page besides its own message.
+    let page: Page
+
+    struct Said: Equatable {
+        let message: Message
+        init(_ message: Message) { self.message = message }
+        static func == (a: Self, b: Self) -> Bool { a.message.sameWords(as: b.message) }
+    }
+
+    struct Page: Equatable {
+        let forking: Bool
+        let switching: Bool
+        let held: UUID?
+        let host: ObjectIdentifier?
+        let generation: UUID?
+        let session: String?
+        let main: Bool
+        let bot: Bool
+        let previewing: Bool
+        let font: Font
+    }
+}
+
+/// Where the answer begins, under the last row: the dot under the message just sent here, then what Pallas is at.
+private struct LiveSeat: View {
+    let chat: Conversation
     let font: Font
-    let share: (UUID) -> Void
-    let quote: (String) -> Void
+    /// Sent from here a moment ago: its dot flies over. Opened half way, the seat is there at once.
+    @State private var sent = SendFlight.shared.sentHere
+    @State private var patient = false
+
+    var body: some View {
+        let state = state
+        AnswerSeat(state: state, font: font, flies: sent)
+            .padding(.top, 8)
+            .overlay(alignment: .topTrailing) {
+                if state == .waiting { BeatDot(delay: Motion.sendResponse * 1.6).offset(x: ChatStage.hang.width + 5, y: ChatStage.hang.height - 5) }
+            }
+            .task {
+                try? await Task.sleep(for: .seconds(Motion.patience))
+                if !Task.isCancelled { patient = true }
+            }
+    }
+
+    private var state: SeatState {
+        guard let activity = RunActivity.of(chat) else { return .thinking }
+        let words = activity.plain ?? [activity.title, activity.detail].filter { !$0.isEmpty }.joined(separator: " ")
+        switch activity.kind {
+        case .tool: return .step(symbol: activity.symbol ?? "wrench.and.screwdriver", words: words)
+        case .stopping: return .between(words: words)
+        default:
+            if activity.noted { return .between(words: words) }
+            if let step = Self.lastStep(of: chat) { return .between(words: step.plainLine(in: chat.workspace)) }
+            return activity.kind == .waiting && sent && !patient ? .waiting : .thinking
+        }
+    }
+
+    /// The step this turn was at last, when nothing has been said since.
+    static func lastStep(of chat: Conversation) -> ChatStep? {
+        for message in chat.messages.reversed() {
+            if message.outgoing { return nil }
+            if let step = message.tool { return step }
+            if message.notice == nil, message.text.contains(where: { !$0.isWhitespace }) { return nil }
+        }
+        return nil
+    }
+}
+
+/// The row of the reply being written: drawn again each time more of it has arrived, and nothing else is.
+private struct LiveRow<Content: View>: View {
+    @ObservedObject var live: LiveReply
+    /// After the new words are in the row: the list follows them.
+    let landed: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let _ = FrameTiming.count("live.body")
+        content().onChange(of: live.landed) { _, _ in landed() }
+    }
+}
+
+/// A message row that is built again only when its stamp changed. The list's body runs for each change of what it
+/// reads (each step of a turn): without this every bubble on screen was built, handed to its text view and measured
+/// again on each of them, which is what made scrolling older messages stutter after a message was sent.
+/// Rows without a stamp (cards, steps, notices) are built each time, as before.
+/// The content is made where the row is listed, not in this body: what it reads of the conversation (the messages
+/// around it, for its menu) is then the list's to watch, and the row is not drawn again for it past its stamp.
+private struct StampedRow<Content: View>: View, Equatable {
+    let stamp: RowStamp?
+    let content: Content
+
+    static func == (a: Self, b: Self) -> Bool {
+        guard let a = a.stamp, let b = b.stamp else { return false }
+        return a == b
+    }
+
+    var body: some View { content }
+}
+
+/// What the rows of the message list call that belongs to the screen around it. One object for the screen's life,
+/// updated on each of its passes: the list compares equal across them and is not drawn again for them.
+final class HistoryActions {
+    var share: (UUID) -> Void = { _ in }
+    /// What is answered, and whether the person said it themselves.
+    var quote: (_ text: String, _ mine: Bool) -> Void = { _, _ in }
+}
+
+struct HostMessageHistory: View, Equatable {
+    let chat: Conversation
+    let font: Font
+    let actions: HistoryActions
+
+    /// Drawn again for its own reasons (what it reads of the conversation, its own state), not because the screen was.
+    static func == (a: Self, b: Self) -> Bool {
+        a.chat === b.chat && a.actions === b.actions && a.font == b.font
+    }
     @AppStorage("collapseChatSteps") private var foldTurns = true
 
     @State private var anchor: (id: String, point: UnitPoint)?
@@ -190,9 +343,7 @@ struct HostMessageHistory: View {
     @State private var unseen = false
     @State private var topVisible = false
     @State private var trajectory: SheetTarget?
-    #if os(iOS)
     @State private var destination: NoticeDestination?
-    #endif
     /// 哪些行是打开后才来的：只有它们播进场动画。
     @State private var ledger = EntranceLedger()
     @State private var projection = Projection()
@@ -206,21 +357,56 @@ struct HostMessageHistory: View {
         var placed: [Placed] = []
         var ids: [String] = []
         var pending: Set<String> = []
+        /// Pallas's reactions by the person's message: replies that were one emoji, shown on that message instead.
+        var answered: [UUID: String] = [:]
     }
     @State private var probe = ScrollProbe()
-    /// 哪些行真画出来了；回到前台时列表空着就换一个 epoch，让懒加载列表整个重建。
+    /// Refresh the rows first so the lazy stack keeps its measured heights while reading older messages.
     @State private var presence = RowPresence()
     @State private var listEpoch = 0
+    @State private var layoutEpoch = 0
     /// 前台的空白检查：行变了之后等布局稳下来再看，连续两次都空才重建。
-    @State private var blankCheck: Task<Void, Never>?
+    /// What runs later (the blank check, the glides, the pin's scroll) and when the pin was set. Read only from
+    /// actions: a reference, so starting one does not draw the list again (a new `Task` in `@State` did, in the same
+    /// frame as the change that started it).
+    private final class Pending {
+        var blankCheck: Task<Void, Never>?
+        var landing: Task<Void, Never>?
+        var pinScroll: Task<Void, Never>?
+        var jump: Task<Void, Never>?
+        var pinArmedAt = Date.distantPast
+    }
+    @State private var pending = Pending()
+    /// 回到底部 is offered: away from the end for a moment already. A message just sent grows the list before it has
+    /// scrolled, and the button flickered twice on the way.
+    @State private var jumpOffered = false
+    private var awayFromEnd: Bool { (!following || pinHeld) && !nearEnd }
     /// What takes 回到底部 the rest of the way after its glide.
-    @State private var landing: Task<Void, Never>?
     @Environment(\.scenePhase) private var scenePhase
-    /// 逐字显现推进时跟随到底部用。
+    @Environment(\.chatCovered) private var covered
     @State private var proxy: ScrollViewProxy?
+    /// The person's message just sent from here. The list keeps its end in view while the reply grows, as any chat
+    /// does, until what follows the message fills the screen; then the message is `parked` at the top and the rest
+    /// grows below it. Never blank space under the end to hold it there. `held` ends for good when the person
+    /// touches the list or jumps elsewhere.
+    private struct Pin: Equatable { let id: String; var held: Bool; var landed = false; var parked = false }
+    @State private var pin: Pin?
+    /// The message 「回的是哪句」 led to, lit for a moment.
+    @State private var lit: String?
+    @State private var pinMeasure = PinMeasure()
+    @State private var scrollHandle = ScrollHandle()
 
+    /// Follows new words to the end: not while a sent message is held at the top.
+    private var tracksEnd: Bool { following && pin?.held != true }
+    private var pinHeld: Bool { pin?.held == true }
+    /// What the list leaves free below its last row.
+    fileprivate static let endMargin: CGFloat = 17
+    private var available: CGFloat { probe.visible - probe.insets }
+
+    /// The row keeps the action while a reply runs (its menu asks whether it can be done when it opens; `branch` asks
+    /// again), so a reply starting or ending does not draw every message again.
     private func action(_ kind: Conversation.BranchAction, _ row: Message) -> (() -> Void)? {
-        guard chat.canBranch(kind, at: row) else { return nil }
+        guard chat.mayBranch(kind, at: row) else { return nil }
         return { Task { await chat.branch(kind, at: row) } }
     }
 
@@ -229,10 +415,21 @@ struct HostMessageHistory: View {
         return nil
     }
 
-    /// The emoji the person put on [row].
+    /// Where a reaction to [row] is kept; nil when it cannot have one.
+    private func reactTarget(_ row: Message) -> (session: String, sequence: Int)? {
+        return nil
+    }
+
+    /// The emoji the person put on [row]; on the person's own message with none, Pallas's reaction to it.
     private func reaction(_ row: Message) -> String? {
         return nil
     }
+
+    /// The badge on [row] is Pallas's reaction, not the person's.
+    private func reactedByPallas(_ row: Message) -> Bool {
+        return false
+    }
+
 
     /// 带回主对话: a finished reply of a side conversation on 本机.
     private func bringBack(_ row: Message) -> (() -> Void)? {
@@ -246,6 +443,7 @@ struct HostMessageHistory: View {
     /// thinking, changes, the turn's time) is in the pill under the title while it works and in 对话详情 › 过程.
     /// Every conversation now, side chats and another device's too (the AI team's bots keep their old rows).
     private var showsWorkElsewhere: Bool { !chat.botSession }
+
 
     /// What the main conversation keeps of a row: every word Pallas says (also between steps, so nothing it said
     /// disappears when the turn ends), the cards that need you or show a result, errors, segment lines.
@@ -460,6 +658,10 @@ struct HostMessageHistory: View {
                 }
                 rows.append(.user(m))
                 pieceEnd = rows.count
+            } else if m.isProgressReply {
+                close(cut: m.sequence)
+                rows.append(.assistant(m, thinking: false, text: true, actions: false, footnote: nil))
+                pieceEnd = rows.count
             } else if let notice = m.notice {
                 flushTools()
                 // Stands where the person's message would: before the turn, outside what folds.
@@ -529,7 +731,7 @@ struct HostMessageHistory: View {
     private func projectedRows() -> [StreamItem] {
         if projection.revision != chat.historyRevision || projection.fold != foldTurns || projection.main != showsWorkElsewhere
             || projection.locale != locale.identifier {
-            let rows = derive()
+            let rows = FrameTiming.measure("derive") { derive() }
             projection.rows = rows
             projection.placed = Self.positioned(rows)
             projection.ids = rows.map(\.id)
@@ -545,31 +747,42 @@ struct HostMessageHistory: View {
         return projection.rows
     }
 
-    /// 回复还没来第一个字：最后一行是刚发出的提问。
+    /// The answer has a place to begin at the end: nothing is said yet, or Pallas is at a step after it spoke.
     private func waiting(_ rows: [StreamItem]) -> Bool {
-        guard chat.phase == .replying, !chat.preparingPhoneCommand, case .user? = rows.last else { return false }
-        return true
+        guard chat.phase == .replying, !rows.isEmpty, let activity = RunActivity.of(chat), !activity.waitingOnUser, activity.kind != .writing else { return false }
+        if case .user? = rows.last { return true }
+        // Conversations that show their steps show them as rows.
+        return showsWorkElsewhere && LiveSeat.lastStep(of: chat) != nil
     }
 
-    /// To the end of the list, unless it all fits on screen: scrolling short content to the bottom pulls it
-    /// past the top bar and it springs back, so every streamed word made a new conversation shake.
+    /// No row is drawn where some should be. Under a page pushed over the chat the list is out of the window and none of
+    /// its rows is drawn, as it should be: a turn that went on there was taken for a blank list (2026-12-23).
     private func isBlank() -> Bool {
-        presence.blank(derive().map { "\(listEpoch):\($0.id)" }, atEnd: following || nearEnd)
+        if let scroll = scrollHandle.scroll, scroll.window == nil { return false }
+        return presence.blank(derive().map { "\(listEpoch):\($0.id)" }, atEnd: following || nearEnd)
     }
 
-    /// Gives the list a new identity so every row is built again, and lands at the end when following.
+    /// Rebuild the lazy rows inside the same scroll view, keeping the system bars attached and the reading position.
     private func rebuild(_ reader: ScrollViewProxy, why: String) async {
         UITrace.note("history blank \(why): rows=\(derive().count) drawn=\(presence.onScreen.count) \(probe.summary); rebuilt")
         listEpoch += 1
+        let epoch = listEpoch
         try? await Task.sleep(for: .milliseconds(150))
-        if following { toLatest(reader) }
+        guard !Task.isCancelled, epoch == listEpoch else { return }
+        // If SwiftUI still hasn't mounted a single refreshed row, invalidate the lazy layout too.
+        if !projection.ids.isEmpty, !presence.onScreen.contains(where: { $0.hasPrefix("\(epoch):") }) {
+            UITrace.note("history still blank after row refresh; rebuilding lazy layout")
+            layoutEpoch += 1
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+        if !Task.isCancelled, epoch == listEpoch, tracksEnd { toLatest(reader) }
     }
 
     /// In front: once rows settle, a list with rows but none drawn is rebuilt (two looks 0.5 s apart, so a row
     /// that is only about to appear does not count).
     private func checkBlankSoon(_ reader: ScrollViewProxy, why: String) {
-        blankCheck?.cancel()
-        blankCheck = Task { @MainActor in
+        pending.blankCheck?.cancel()
+        pending.blankCheck = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(800))
             guard !Task.isCancelled, scenePhase == .active, isBlank() else { return }
             try? await Task.sleep(for: .milliseconds(500))
@@ -578,8 +791,18 @@ struct HostMessageHistory: View {
         }
     }
 
+    /// To the end of the list, unless it all fits on screen: scrolling short content to the bottom pulls it
+    /// past the top bar and it springs back, so every streamed word made a new conversation shake.
     private func toLatest(_ reader: ScrollViewProxy) {
         guard !probe.fits else { return }
+        FrameTiming.count("scroll.toLatest")
+        holdEnd(reader)
+    }
+
+    /// The end into view, at once.
+    private func holdEnd(_ reader: ScrollViewProxy) {
+        if scrollHandle.keepEnd() { return }
+        defer { scrollHandle.checkSoon() }
         reader.scrollTo("latest", anchor: .bottom)
     }
 
@@ -590,8 +813,8 @@ struct HostMessageHistory: View {
         unseen = false
         if Motion.reduced { reader.scrollTo("latest", anchor: .bottom) }
         else { withAnimation(Motion.std(Motion.emphasized)) { reader.scrollTo("latest", anchor: .bottom) } }
-        landing?.cancel()
-        landing = Task { @MainActor in
+        pending.landing?.cancel()
+        pending.landing = Task { @MainActor in
             try? await Task.sleep(for: .seconds(Motion.emphasized + 0.1))
             guard !Task.isCancelled else { return }
             UITrace.note("history jump landed toEnd=\(Int(probe.toEnd)) \(probe.summary)")
@@ -606,15 +829,106 @@ struct HostMessageHistory: View {
     }
 
     private func follow(animated: Bool) {
-        guard following, let proxy, !probe.fits else { return }
+        guard tracksEnd, let proxy, !probe.fits else { return }
+        FrameTiming.count("scroll.follow")
         if animated && !Motion.reduced {
+            if scrollHandle.glideToEnd(Motion.standard) { return }
             withAnimation(Motion.std(Motion.standard)) { proxy.scrollTo("latest", anchor: .bottom) }
         } else {
-            proxy.scrollTo("latest", anchor: .bottom)
+            holdEnd(proxy)
+        }
+    }
+
+    /// A message sent from here: the list takes it up to its place on the send curve, then keeps it in view.
+    private func armPin(_ id: String, _ reader: ScrollViewProxy) {
+        pin = Pin(id: id, held: true)
+        pending.pinArmedAt = .now
+        unseen = false
+        pending.pinScroll?.cancel()
+        pending.pinScroll = Task { @MainActor in
+            // One pass for the new row to be laid out.
+            try? await Task.sleep(for: .milliseconds(20))
+            guard !Task.isCancelled, pin?.id == id else { return }
+            FrameTiming.mark("pin scroll")
+            // Asked for the message at the top, SwiftUI goes past the end by the composer's height, sometimes much later.
+            if Motion.reduced { holdEnd(reader) }
+            else {
+                let gliding = scrollHandle.send()
+                // Sent from far up: the end is not laid out yet, so SwiftUI finds the way there. Before iOS 26 it loses
+                // its way among the guessed heights when it glides, so there the list goes at once.
+                if !gliding {
+                    if #available(iOS 26, *) { withAnimation(Motion.sendFlight) { reader.scrollTo(id, anchor: .top) } }
+                    else { holdEnd(reader) }
+                }
+                // A scroll's animation reports no end of its own: landed once the send curve has run.
+                try? await Task.sleep(for: .milliseconds(300))
+            }
+            if pin?.id == id { FrameTiming.mark("pin landed"); SendFlight.shared.land(); pin?.landed = true }
+            // The keyboard goes down as the message leaves: once both are done, set the list exactly.
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, pin?.id == id, pin?.held == true else { return }
+            keepPinned(reader)
+            FrameTiming.mark("pin settled \(probe.summary)")
+        }
+    }
+
+    /// The end stays in view until what follows the held message is taller than the screen, then the message stays
+    /// at the top. Scrolling changes nothing this measures, so it cannot answer itself.
+    private func keepPinned(_ reader: ScrollViewProxy) {
+        guard let pin, pin.held, pin.landed else { return }
+        if pin.parked { park(pin, reader); return }
+        guard let top = pinMeasure.geometry.top, let end = pinMeasure.geometry.end else { return }
+        if end - top > available + 1 {
+            self.pin?.parked = true
+            FrameTiming.mark("pin parked \(Int(end - top)) over \(Int(available))")
+            park(pin, reader)
+        } else if !probe.fits {
+            holdEnd(reader)
+        }
+    }
+
+    /// The message stands at the top and stays: the list only stops following. It is scrolled there when it is not.
+    private func park(_ pin: Pin, _ reader: ScrollViewProxy) {
+        scrollHandle.letGo()
+        if let top = pinMeasure.geometry.top, let end = pinMeasure.geometry.end,
+           scrollHandle.stands(end - top - available, aboveEndWithin: 60) { return }
+        reader.scrollTo(pin.id, anchor: .top)
+    }
+
+    private func releasePin() {
+        guard pin?.held == true else { return }
+        pin?.held = false
+        pending.pinScroll?.cancel()
+        SendFlight.shared.land()
+        FrameTiming.mark("pin released")
+    }
+
+    private var pageStamp: RowStamp.Page {
+        RowStamp.Page(forking: chat.forking, switching: chat.switchingSession,
+                      held: chat.heldForModel?.requestID, host: chat.connection.map(ObjectIdentifier.init),
+                      generation: chat.connection?.sessionGeneration, session: chat.connection?.sessionID,
+                      main: chat.isMain, bot: chat.botSession, previewing: chat.previewing, font: font)
+    }
+
+    /// The stamp of a row of the person's or of Pallas's words; nil for the other rows, which are built each time.
+    private func stamp(_ row: StreamItem, page: RowStamp.Page, liveReply: Message?) -> RowStamp? {
+        switch row {
+        case .user(let m):
+            return RowStamp(said: .init(m), reaction: reaction(m),
+                            offers: [chat.mayBranch(.edit, at: m), chat.mayForget(m), reactTarget(m) != nil], page: page)
+        case .assistant(let m, let thinking, let text, let actions, let footnote):
+            // A footnote (the AI team's rows) carries a whole turn record: built each time.
+            guard footnote == nil else { return nil }
+            return RowStamp(said: .init(m), parts: [thinking, text, actions], live: liveReply?.id == m.id,
+                            phase: m.sequence == nil ? chat.phase : nil, reaction: reaction(m),
+                            offers: [chat.mayBranch(.fork, at: m), chat.mayBranch(.retry, at: m), chat.canBringBack(m),
+                                     reactTarget(m) != nil], page: page)
+        default: return nil
         }
     }
 
     var body: some View {
+        let _ = FrameTiming.count("history.body")
         let rows = projectedRows()
         // A reload (reconnect, back from the background) rebuilds every row with new ids: count it as a fresh open.
         let reloaded = ledger.prime(projection.ids, pending: projection.pending,
@@ -622,131 +936,211 @@ struct HostMessageHistory: View {
         let _ = reloaded ? UITrace.note("history baseline rows=\(rows.count) messages=\(chat.messages.count) session=\(Log.session(chat.connection?.sessionID)) generation=\(chat.connection?.sessionGeneration.uuidString.prefix(8) ?? "-")") : ()
         let waitingForReply = waiting(rows)
         let liveReply = chat.streamingReply
+        let page = pageStamp
+        let epoch = listEpoch
+        // Read here: the lazy rows below do not make the list watch it.
+        let lit = lit
         GeometryReader { viewport in
+            let visible = scenePhase == .active && !covered && viewport.size.width > 0 && viewport.size.height > 0
             ScrollViewReader { reader in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        if chat.hasOlder || chat.loadingOlder {
-                            Group {
-                                if chat.loadingOlder { ProgressView().controlSize(.small) }
-                                else if chat.olderLoadFailed { Button("重试") { autoLoad(rows, viewport: viewport.size, retry: true) } }
-                                // Another device: its older messages come only when asked for, a page at a time.
-                                else if chat.olderOnRequest {
-                                    Button("加载更早的") { autoLoad(rows, viewport: viewport.size, retry: true) }
-                                        .font(.footnote.weight(.semibold)).foregroundStyle(ChatColors.muted)
-                                        .accessibilityIdentifier("loadOlderMessages")
-                                }
-                                else { Color.clear }
-                            }
-                            .frame(maxWidth: .infinity, minHeight: 48)
-                            .onAppear { topVisible = true; if !chat.olderOnRequest { autoLoad(rows, viewport: viewport.size) } }
-                            .onDisappear { topVisible = false }
-                            .accessibilityLabel(chat.loadingOlder ? "正在加载更早消息" : "")
+                        // Always there, of no height when nothing is older. Where the first thing in the list came and
+                        // went, a long reply lost its measured height as the engine's rows took the kept ones' place,
+                        // and the page stood empty for a second and a half (3 launches in 4, 2026-12-23).
+                        let older = chat.hasOlder || chat.loadingOlder
+                        Group {
+                            if chat.loadingOlder { ProgressView().controlSize(.small) }
+                            else if older, chat.olderLoadFailed { Button("重试") { autoLoad(rows, viewport: viewport.size, retry: true) } }
+                            else { Color.clear }
                         }
+                        .frame(maxWidth: .infinity, minHeight: older ? 48 : 0, maxHeight: older ? nil : 0)
+                        .onAppear { topVisible = true; autoLoad(rows, viewport: viewport.size) }
+                        .onDisappear { topVisible = false }
+                        .onChange(of: older) { _, older in if older { autoLoad(rows, viewport: viewport.size) } }
+                        .accessibilityLabel(chat.loadingOlder ? "正在加载更早消息" : "")
+                        .accessibilityHidden(!older)
                         // 无痕旁聊: said once at the top, where the conversation begins.
                         if !chat.hasOlder, PAKernel.isIncognito(chat.connection?.sessionID) {
                             IncognitoNote().frame(maxWidth: .infinity).padding(.bottom, 16)
                         }
                         ForEach(projection.placed) { placed in
-                            rowView(placed.item, liveReply: liveReply)
-                                .modifier(StreamEntrance(play: ledger.play(placed.id, index: placed.index, count: rows.count),
-                                                         rise: placed.item.isUser))
-                                .padding(.top, placed.gap)
-                                .background {
-                                    if placed.first {
-                                        GeometryReader { geometry in
-                                            Color.clear.preference(key: FirstMessageFrame.self, value: geometry.frame(in: .named("hostHistory")))
+                            let appearanceID = "\(epoch):\(placed.id)"
+                            let last = placed.index == rows.count - 1
+                            VStack(alignment: .leading, spacing: 0) {
+                                StampedRow(stamp: stamp(placed.item, page: page, liveReply: liveReply),
+                                           content: rowView(placed.item, liveReply: liveReply))
+                                    .equatable()
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.tint).opacity(lit == placed.id ? 0.14 : 0)
+                                            .padding(.horizontal, -6).padding(.vertical, -3).allowsHitTesting(false)
+                                    }
+                                    .overlay(alignment: .trailing) { if let at = placed.item.saidAt { MessageTime(at: at) } }
+                                    .modifier(StreamEntrance(play: ledger.play(placed.id, index: placed.index, count: rows.count),
+                                                             rise: placed.item.isUser))
+                                    .padding(.top, placed.gap)
+                                    .background {
+                                        if placed.first {
+                                            GeometryReader { geometry in
+                                                Color.clear.preference(key: FirstMessageFrame.self, value: geometry.frame(in: .named("hostHistory")))
+                                            }
                                         }
                                     }
+                                    .background {
+                                        if placed.id == pin?.id {
+                                            GeometryReader { geometry in
+                                                Color.clear.preference(key: PinGeometry.self, value: .init(top: geometry.frame(in: .named("pinContent")).minY))
+                                            }
+                                        }
+                                    }
+                                // Part of the last row, as is the mark of the list's end: the lazy list lays a message
+                                // just sent out together with what follows it, so where the end is is known at once.
+                                if last && waitingForReply {
+                                    // As far from the message as the reply's bubble, and as tall as its first line: the
+                                    // words take the dots' place without moving anything.
+                                    LiveSeat(chat: chat, font: font)
+                                        .transition(.asymmetric(insertion: .opacity.animation(Motion.std(Motion.quick)),
+                                                                removal: .opacity.animation(.linear(duration: 0.09))))
                                 }
+                            }
+                                .background {
+                                    if last {
+                                        GeometryReader { geometry in
+                                            Color.clear.preference(key: PinGeometry.self, value: .init(end: geometry.frame(in: .named("pinContent")).maxY + Self.endMargin))
+                                        }
+                                        ScrollEndMark(handle: scrollHandle)
+                                    }
+                                }
+                                .onAppear { FrameTiming.count("row.appear"); presence.appeared(appearanceID) }
+                                .onDisappear { presence.disappeared(appearanceID) }
+                                .id(appearanceID)
                                 .id(placed.id)
-                                .onAppear { [listEpoch] in presence.appeared("\(listEpoch):\(placed.id)") }
-                                .onDisappear { [listEpoch] in presence.disappeared("\(listEpoch):\(placed.id)") }
-                        }
-                        if waitingForReply {
-                            TypingDots().padding(.top, 14).frame(maxWidth: .infinity, alignment: .leading)
-                                .transition(.asymmetric(insertion: .opacity.animation(Motion.std(Motion.quick)),
-                                                        removal: .opacity.animation(.linear(duration: 0.09))))
                         }
                         // The list's very end, its bottom margin included: scrolled to, nothing is left below.
-                        Color.clear.frame(height: 1).padding(.bottom).id("latest")
+                        Color.clear.frame(height: Self.endMargin)
+                            .id("latest")
                     }
+                    // The held message is measured in the list's own space: where it is scrolled to never enters it.
+                    .coordinateSpace(name: "pinContent")
                     .animation(.linear(duration: 0.09), value: waitingForReply)
                     .padding(.horizontal).padding(.top)
                     // One readable column on a wide iPad, the composer's width.
                     .frame(maxWidth: 692).frame(maxWidth: .infinity)
+                    .modifier(TimesShift())
                     .background {
                         GeometryReader { geometry in
                             Color.clear.preference(key: HistoryEnd.self, value: geometry.frame(in: .named("hostHistory")).maxY)
                         }
                     }
+                    .background { FloatingBarsListMark() }
+                    .background { ScrollHandleMark(handle: scrollHandle) }
+                    .id(layoutEpoch)
                 }
-                // A new identity builds the whole list again and, like opening the conversation, starts at the end.
-                .id(listEpoch)
                 .coordinateSpace(name: "hostHistory")
-                #if os(iOS)
                 .environment(\.chatHistoryFollowing, $following)
-                #endif
                 .accessibilityIdentifier("hostHistory")
                 .modifier(StartAtEnd())
+                .modifier(ScrollMoving(handle: scrollHandle, bars: viewport.safeAreaInsets.bottom))
                 .onAppear {
                     proxy = reader
+                    // Only the end is seen to: a message whose reply no longer fits above the keyboard is not taken to the
+                    // top for that, the last words stay in view.
+                    scrollHandle.settled = {
+                        if tracksEnd || pinHeld && pin?.parked != true, !probe.fits { holdEnd(reader) }
+                    }
                     // A lazy list settles its row heights after the first scroll: follow once more.
                     Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(350))
-                        if following { toLatest(reader) }
+                        if tracksEnd { toLatest(reader) }
                     }
                 }
-                .modifier(HistoryTracking(following: $following, nearEnd: $nearEnd, height: viewport.size.height) { anchor = nil })
-                .modifier(ScrollProbing(probe: probe) {
-                    if following, anchor == nil, !chat.loadingOlder { toLatest(reader) }
+                .modifier(HistoryTracking(following: $following, nearEnd: $nearEnd, height: viewport.size.height) {
+                    anchor = nil
+                    releasePin()
+                    scrollHandle.letGo()
                 })
-                .onChange(of: scenePhase) { _, phase in
-                    guard phase == .active else { return }
-                    Task { @MainActor in
-                        // Rows replaced in the background can leave the lazy list laid out but with no row drawn:
-                        // give it a new identity so every row is built again.
-                        try? await Task.sleep(for: .milliseconds(400))
-                        if scenePhase == .active, isBlank() {
-                            await rebuild(reader, why: "on return")
-                        }
-                        // Once layout has settled after coming back: what the list holds and where it is scrolled.
-                        try? await Task.sleep(for: .milliseconds(600))
-                        UITrace.note("history on return rows=\(derive().count) drawn=\(presence.onScreen.count) messages=\(chat.messages.count) chat=\(chat.phase) following=\(following) nearEnd=\(nearEnd) \(probe.summary) viewport \(Int(viewport.size.height))")
+                .modifier(ScrollProbing(probe: probe, grew: {
+                    if tracksEnd, anchor == nil, !chat.loadingOlder { toLatest(reader) }
+                }, changed: {
+                    scrollHandle.changed()
+                }))
+                .onPreferenceChange(PinGeometry.self) { geometry in
+                    if geometry.top != pinMeasure.geometry.top {
+                        FrameTiming.mark("pin top \(Int(geometry.top ?? -1)) end \(Int(geometry.end ?? -1)) held \(pinHeld)")
                     }
+                    pinMeasure.geometry = geometry
+                    // Parked, the reply grows below the message: nothing to move.
+                    if pin?.parked != true { keepPinned(reader) }
+                }
+                .task(id: visible) {
+                    guard visible else { pending.blankCheck?.cancel(); return }
+                    try? await Task.sleep(for: .milliseconds(400))
+                    guard !Task.isCancelled else { return }
+                    if isBlank() {
+                        pending.blankCheck?.cancel()
+                        await rebuild(reader, why: "on return")
+                    }
+                    try? await Task.sleep(for: .milliseconds(600))
+                    guard !Task.isCancelled else { return }
+                    UITrace.note("history on return rows=\(derive().count) drawn=\(presence.onScreen.count) messages=\(chat.messages.count) chat=\(chat.phase) following=\(following) nearEnd=\(nearEnd) \(probe.summary) viewport \(Int(viewport.size.height))")
+                }
+                .onDisappear {
+                    pending.blankCheck?.cancel()
+                    scrollHandle.settled = nil
                 }
                 .onPreferenceChange(FirstMessageFrame.self) { probe.firstFrame = $0 }
                 .onChange(of: rows.first?.id) { _, _ in
                     if let anchor {
                         reader.scrollTo(anchor.id, anchor: anchor.point)
                         self.anchor = nil
-                    } else if following { toLatest(reader) }
+                    } else if tracksEnd {
+                        // Older rows came in above (the engine's, at a launch, are more than the kept ones): the end is
+                        // further down now, and its mark does not know yet.
+                        scrollHandle.doubtEnd()
+                        toLatest(reader)
+                    }
                 }
                 .onChange(of: chat.messages.last?.id, initial: true) { old, id in
+                    // Sent from here: held at the top while the reply grows below it.
+                    if let last = chat.messages.last, last.outgoing, last.sequence == nil, !last.carried,
+                       derive().contains(where: { $0.id == "u" + last.id.uuidString }) {
+                        following = true
+                        armPin("u" + last.id.uuidString, reader)
+                        return
+                    }
                     // A new row glides into view; the first layout just lands at the end.
                     if old != nil, chat.messages.last?.outgoing == true { following = true; unseen = false }
-                    if following && id != nil {
+                    if tracksEnd && id != nil {
                         if old == nil { toLatest(reader) } else { follow(animated: true) }
                     } else if id != nil { unseen = true }
                 }
+                .onChange(of: chat.connection?.sessionID) { _, _ in
+                    pin = nil
+                    pending.pinScroll?.cancel()
+                    SendFlight.shared.land()
+                }
                 .onChange(of: chat.messages.last?.text) { _, _ in
-                    if following { toLatest(reader) } else { unseen = true }
+                    if tracksEnd { toLatest(reader) } else { unseen = true }
                 }
                 .onChange(of: chat.phase) { _, _ in
-                    if following { toLatest(reader) }
-                    checkBlankSoon(reader, why: "after phase \(chat.phase)")
+                    if tracksEnd { toLatest(reader) }
+                    if visible { checkBlankSoon(reader, why: "after phase \(chat.phase)") }
                 }
                 // The list can also lose every drawn row in front, e.g. when a finished turn reshapes its rows.
-                .onChange(of: rows.count) { _, _ in checkBlankSoon(reader, why: "after rows changed") }
-                .onChange(of: chat.interactions.count) { _, _ in
-                    if following { toLatest(reader) }
+                .onChange(of: rows.count) { _, _ in
+                    if visible { checkBlankSoon(reader, why: "after rows changed") }
                 }
-                // Rotation and the keyboard resize the list; the latest reply must not end up behind the composer.
-                .onChange(of: viewport.size) { _, _ in
-                    guard following || nearEnd else { return }
+                .onChange(of: chat.interactions.count) { _, _ in
+                    if tracksEnd { toLatest(reader) }
+                }
+                // Rotation and window sizes take the list to its end. The keyboard is not this: it changes the
+                // list's bottom inset, and ScrollHandle moves the list with it on the keyboard's own curve.
+                .onChange(of: viewport.size) { old, new in
+                    guard old.width != new.width, following || nearEnd || pinHeld else { return }
                     Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(120))
-                        if following { toLatest(reader) }
+                        // Not while it is being sent there (the send's own scroll settles it).
+                        if pinHeld { keepPinned(reader) } else if following { toLatest(reader) }
                     }
                 }
                 .onChange(of: following) { _, value in
@@ -758,26 +1152,33 @@ struct HostMessageHistory: View {
                 .overlay(alignment: .bottomTrailing) {
                     // Pops in from 0.6× on a spring, leaves in 160ms.
                     ZStack {
-                        if !following && !nearEnd {
-                            JumpToBottom(waiting: chat.interactions.count, unseen: unseen) { jumpToEnd(reader) }.padding(12)
+                        if jumpOffered {
+                            JumpToBottom(waiting: chat.interactions.count, unseen: unseen) { releasePin(); jumpToEnd(reader) }.padding(12)
                             .transition(.asymmetric(insertion: .scale(scale: 0.6).combined(with: .opacity),
                                                     removal: .scale(scale: 0.8).combined(with: .opacity).animation(Motion.enter(Motion.quick))))
                         }
-                    }.animation(Motion.popSpring, value: !following && !nearEnd)
+                    }.animation(Motion.popSpring, value: jumpOffered)
+                }
+                .onChange(of: awayFromEnd, initial: true) { _, away in
+                    pending.jump?.cancel()
+                    guard away else { jumpOffered = false; return }
+                    pending.jump = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(250))
+                        if !Task.isCancelled { jumpOffered = true }
+                    }
                 }
                 .overlay(alignment: .bottom) {
                     if let toast = chat.forkToast {
-                        ForkToast(text: toast, parent: chat.forkParent, chat: chat).padding(.bottom, !following && !nearEnd ? 64 : 12).padding(.horizontal, 16)
+                        ForkToast(text: toast, parent: chat.forkParent, chat: chat).padding(.bottom, jumpOffered ? 64 : 12).padding(.horizontal, 16)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
-                .animation(.easeInOut(duration: 0.25), value: chat.forkToast)
+                .animation(Motion.arrive, value: chat.forkToast)
                 .sheet(item: $trajectory) { target in
                     TrajectorySheet(chat: chat, startSeq: target.id)
                         .presentationDetents([.medium, .large])
                         .desktopSheet(width: 540, height: 460)
                 }
-                #if os(iOS)
                 .sheet(item: $destination) { target in
                     NavigationStack {
                         Group {
@@ -791,7 +1192,6 @@ struct HostMessageHistory: View {
                         .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { destination = nil } } }
                     }
                 }
-                #endif
             }
         }
     }
@@ -819,8 +1219,19 @@ struct HostMessageHistory: View {
         switch row {
         case .user(let m): userRow(m)
         case .assistant(let m, let thinking, let text, let actions, let footnote):
-            let current = liveReply.flatMap { $0.id == m.id ? $0 : nil } ?? m
-            assistantRow(current, thinking: thinking, text: text, actions: actions, footnote: footnote)
+            // One view for a reply being written and a written one. Two branches made the bubble anew when the reply was
+            // saved or another message was sent below it, and words already on screen were typed out again.
+            let writing = liveReply?.id == m.id
+            // A written reply is made here, with the list. Made inside the row, each one on screen watched all the row
+            // reads of the conversation (the messages, the turn), and every change of those drew them all again.
+            let written = writing ? nil : assistantRow(m, thinking: thinking, text: text, actions: actions, footnote: footnote)
+            LiveRow(live: writing ? chat.live : .still, landed: {
+                if following { follow(animated: false) } else if !unseen { unseen = true }
+            }) {
+                // The words are read when the row is drawn, not when the list was: the list is not drawn again for them.
+                written ?? assistantRow(chat.streamingReply.flatMap { $0.id == m.id ? $0 : nil } ?? m,
+                                        thinking: thinking, text: text, actions: actions, footnote: footnote)
+            }
         case .tool(let entry):
             ToolRowView(step: entry.step, status: entry.status, workspace: chat.workspace, host: chat.connection, chat: chat, approval: entry.approval, disclosure: entry.disclosure(in: $openedTools))
         case .group(let entries, let live):
@@ -862,8 +1273,8 @@ struct HostMessageHistory: View {
     }
 
     @ViewBuilder private func userRow(_ m: Message) -> some View {
-        // A message sent while Pallas works is delivered and read before its next step: no 「插话中」, no dimming.
-        let pending = m.sequence == nil && !m.carried && !chat.botSession && !m.steering
+        // A message is said the moment it is sent, as in any messenger: no 「发送中」, no 「插话中」, no dimming while the
+        // engine takes it in. Only one that did not go through says so.
         VStack(alignment: .trailing, spacing: 6) {
             if let host = chat.connection, !m.images.isEmpty {
                 if m.images.count > 1 {
@@ -880,12 +1291,17 @@ struct HostMessageHistory: View {
                                    source: m.fileSources.indices.contains(index) ? m.fileSources[index] : nil, host: chat.connection)
             }
             if !m.bubbleText.isEmpty {
-                MessageBubble(text: m.bubbleText, outgoing: true, font: font,
-                              share: { share(m.id) }, quote: quote,
+                let answer = AppPrompts.replyParts(in: m.bubbleText)
+                MessageBubble(text: answer?.words ?? m.bubbleText, outgoing: true, font: font,
+                              share: { [actions] in actions.share(m.id) }, quote: { [actions] in actions.quote($0, true) },
                               edit: action(.edit, m),
-                              forget: chat.canForget(m) ? { Task { await chat.forget(m) } } : nil,
+                              forget: chat.mayForget(m) ? { Task { await chat.forget(m) } } : nil,
+                              offered: { [chat] offer in offer == .edit ? chat.canBranch(.edit, at: m) : chat.canForget(m) },
                               broughtFrom: AppPrompts.sideChatNote(in: m.prompt ?? m.text)?.title,
+                              answers: answer.map { Self.firstLine($0.quote) },
+                              openAnswered: answer.map { answer in { showAnswered(answer.quote, before: m.id) } },
                               reaction: reaction(m),
+                              reactionByPallas: reactedByPallas(m),
                               react: reactAction(m))
             }
             if m.failed {
@@ -895,17 +1311,67 @@ struct HostMessageHistory: View {
                         Button("选择模型") { chat.askForModel() }.font(.caption.weight(.semibold))
                             .accessibilityIdentifier("heldPickModel")
                     }
-                    Button("编辑后重发") { chat.editFailed(m.id) }.font(.caption.weight(.semibold))
+                    if chat.sendsAgainAsIs(m) { Button("重试") { chat.sendAgain(m.id) }.font(.caption.weight(.semibold)).accessibilityIdentifier("cardSendAgain") }
+                    else { Button("编辑后重发") { chat.editFailed(m.id) }.font(.caption.weight(.semibold)) }
                 }.padding(.trailing, 8)
-            } else if pending {
-                Label("发送中", systemImage: "clock").font(.caption).foregroundStyle(ChatColors.muted)
-                    .padding(.trailing, 8)
-                    .transition(.reveal(Motion.standard))
             }
         }
-        .opacity(pending && !m.failed ? 0.72 : 1)
-        .animation(Motion.std(Motion.quick), value: pending)
         .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    /// What stands for a quoted message in one line, without its Markdown marks.
+    private static func firstLine(_ quote: String) -> String {
+        let words = quote
+        let plain = ChatAnswer.plainText(words.isEmpty ? quote : words)
+        return plain.split(whereSeparator: \.isNewline).first { $0.contains { !$0.isWhitespace } }.map(String.init) ?? plain
+    }
+
+    /// The nearest message before [id] that says what [quote] quotes: the whole of it, or the words picked out of it.
+    private func answered(_ quote: String, before id: UUID) -> String? {
+        let messages = chat.messages
+        guard let at = messages.firstIndex(where: { $0.id == id }) else { return nil }
+        let wanted = quote.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !wanted.isEmpty else { return nil }
+        let found = messages[..<at].last { m in
+            guard m.tool == nil, m.notice == nil else { return false }
+            let said = m.outgoing ? AppPrompts.replyParts(in: m.bubbleText)?.words ?? m.bubbleText : m.text
+            return said.contains(wanted) || !m.outgoing && ChatAnswer.plainText(said).contains(wanted)
+        }
+        return found.map { ($0.outgoing ? "u" : "a") + $0.id.uuidString }
+    }
+
+    /// A tap on the line over a reply: to the message it answers, reading older pages until it is there.
+    private func showAnswered(_ quote: String, before id: UUID) {
+        Task { @MainActor in
+            var target = answered(quote, before: id)
+            for _ in 0..<6 where target == nil {
+                guard chat.hasOlder, !chat.loadingOlder else { break }
+                await chat.loadOlder()
+                target = answered(quote, before: id)
+            }
+            guard let target, let proxy else { return UINotificationFeedbackGenerator().notificationOccurred(.warning) }
+            releasePin()
+            scrollHandle.letGo()
+            following = false
+            withAnimation(Motion.reduced ? nil : Motion.std(Motion.emphasized)) { proxy.scrollTo(target, anchor: .center) }
+            try? await Task.sleep(for: .seconds(Motion.emphasized))
+            withAnimation(Motion.arrive) { lit = target }
+            try? await Task.sleep(for: .milliseconds(700))
+            withAnimation(.easeOut(duration: 0.5)) { if lit == target { lit = nil } }
+        }
+    }
+
+    /// Where the files [row] names are: the conversation it was said in. Before the engine answers, this phone's
+    /// workspace, so its pictures draw with the rows.
+    private func replyFiles(_ row: Message) -> ReplyFiles? {
+        guard let host = chat.connection, !host.sessionID.isEmpty else {
+            return chat.embeddedRowsSession.map { session in
+                ReplyFiles(host: nil, session: session, folder: ReplyFiles.workspace(PAKernel.isSegment(session) ? "/Documents/workspace" : chat.workspace))
+            }
+        }
+        return chat.session(of: row).map { session in
+            ReplyFiles(host: host, session: session, folder: EmbeddedEngine.shared.owns(host) ? ReplyFiles.workspace(chat.workspace) : nil)
+        }
     }
 
     @ViewBuilder private func assistantRow(_ m: Message, thinking: Bool, text: Bool, actions: Bool, footnote: TurnTrace?) -> some View {
@@ -920,16 +1386,17 @@ struct HostMessageHistory: View {
                 // Only line breaks or spaces so far (the streaming reply before its first word): no bubble, so no lone ⋯.
                 if m.text.contains(where: { !$0.isWhitespace }) {
                     MessageBubble(text: m.text, outgoing: false, font: font,
-                                  share: { share(m.id) }, quote: quote,
+                                  share: { [handlers = self.actions] in handlers.share(m.id) }, quote: { [handlers = self.actions] in handlers.quote($0, false) },
                                   fork: action(.fork, m), retry: action(.retry, m),
-                                  bring: bringBack(m), retryInPlace: chat.isMainThread,
+                                  bring: bringBack(m), retryInPlace: chat.isMain,
+                                  offered: { [chat] offer in chat.canBranch(offer == .retry ? .retry : .fork, at: m) },
                                   showActions: actions,
                                   footnote: footnote.map { trace in AnyView(TurnFootnote(trace: trace) { trajectory = SheetTarget(id: trace.startSeq) }) },
                                   interrupted: m.interrupted, busy: chat.forking,
                                   live: m.sequence == nil && !m.carried && chat.phase == .replying,
                                   reaction: reaction(m),
-                                  react: reactAction(m),
-                                  onReveal: { follow(animated: false) })
+                                  react: reactAction(m))
+                        .environment(\.replyFiles, replyFiles(m))
                 }
             }
         }
@@ -947,7 +1414,9 @@ struct HostMessageHistory: View {
             switch code {
             case "CONTEXT_WINDOW_EXCEEDED":
                 return (String(localized: "压缩对话"), { compact() })
-            #if os(iOS)
+            case "APPLE_CLOUD_QUOTA":
+                if let raise = AppleCloudModel.raiseLimit { return (String(localized: "提高额度"), raise) }
+                return nil
             case "QUOTA", "ACCOUNT_QUOTA":
                 guard let host = chat.connection, EmbeddedEngine.shared.owns(host), DeepSeekAccount.shared.signedIn else { return nil }
                 return (String(localized: "去充值"), { destination = .account })
@@ -960,14 +1429,13 @@ struct HostMessageHistory: View {
                     || (!DeepSeekAccount.shared.signedIn && !ThirdPartyProviders.load().isEmpty)
                 if ownKey { return (String(localized: "去设置"), { destination = .apiKeys }) }
                 return (DeepSeekAccount.shared.signedIn ? String(localized: "去设置") : String(localized: "去登录"), { destination = .account })
-            #endif
             default: break
             }
         }
         let repeatable: Bool
         switch kind {
         case "error":
-            repeatable = !["AUTH", "INVALID_CREDENTIAL", "QUOTA", "CLIENT_UPGRADE_REQUIRED", "MODEL_UNSUPPORTED", "UNSUPPORTED_REASONING_EFFORT", "MISSING_CREDENTIAL"].contains(code)
+            repeatable = !["AUTH", "INVALID_CREDENTIAL", "QUOTA", "CLIENT_UPGRADE_REQUIRED", "MODEL_UNSUPPORTED", "UNSUPPORTED_REASONING_EFFORT", "MISSING_CREDENTIAL", "APPLE_CLOUD_UNAVAILABLE", "CONTENT_REFUSED"].contains(code)
                 && !code.hasPrefix("ACCOUNT_")
         case "interrupted", "max-tokens": repeatable = true
         default: repeatable = false
@@ -1021,7 +1489,7 @@ private struct JumpToBottom: View {
                     Image(systemName: "checkmark.shield").foregroundStyle(Color.orange)
                     Text("\(waiting) 项待确认").font(.subheadline.weight(.medium)).monospacedDigit().foregroundStyle(ChatColors.ink)
                     Image(systemName: "arrow.down").font(.system(size: 14, weight: .semibold)).foregroundStyle(ChatColors.muted)
-                }.padding(.horizontal, 16).frame(height: 44).chatCapsule()
+                }.padding(.horizontal, 16).padding(.vertical, 6).frame(minHeight: 44).chatCapsule()
             } else {
                 Image(systemName: "arrow.down").font(.system(size: 18, weight: .semibold)).foregroundStyle(ChatColors.ink)
                     .frame(width: 44, height: 44).chatCapsule()
@@ -1046,7 +1514,7 @@ private struct JumpToBottom: View {
 private struct ForkToast: View {
     let text: String
     let parent: String?
-    @ObservedObject var chat: Conversation
+    let chat: Conversation
     var body: some View {
         HStack(spacing: 10) {
             Text(text).font(.subheadline).foregroundStyle(ChatColors.ink).lineLimit(1)
@@ -1074,35 +1542,13 @@ private struct NoticeRowView: View {
     let action: (label: String, run: () -> Void)?
     @State private var expanded = false
 
-    private static func failureText(_ code: String?) -> String {
-        switch code {
-        case "AUTH", "INVALID_CREDENTIAL": return String(localized: "API Key 无效或已过期")
-        case "QUOTA": return String(localized: "余额不足，充值后再试")
-        case "ACCOUNT_QUOTA": return String(localized: "账号额度已用完，充值后再试")
-        case "RATE_LIMIT": return String(localized: "请求太频繁，稍后再试")
-        case "CONTEXT_WINDOW_EXCEEDED": return String(localized: "对话太长，压缩后再试")
-        case "SERVER": return String(localized: "模型服务暂时不可用，稍后再试")
-        case "TIMEOUT": return String(localized: "模型太久没有回应，稍后再试")
-        case "TRANSPORT": return String(localized: "没能连上模型服务，检查网络后再试")
-        case "EMPTY_RESPONSE": return String(localized: "模型没有返回内容")
-        case "CLIENT_UPGRADE_REQUIRED": return String(localized: "这个模型需要更新后才能用")
-        case "MODEL_UNSUPPORTED": return String(localized: "当前模型不可用，换一个模型再试")
-        case "UNSUPPORTED_REASONING_EFFORT": return String(localized: "当前模型不支持这个思考深度，调低一档或换个模型")
-        // 手机操控 stopped the turn itself: say why.
-        case "PHONE_REPEATED_INVALID_OPEN": return String(localized: "两次都没认出要打开哪个 App，已停止操作手机。说出 App 的名字再试")
-        case "PHONE_INVALID_ARGUMENT_STREAM": return String(localized: "这一步手机操作没有生成好，没有执行。再试一次")
-        case let value? where value.range(of: #"^HTTP_5\d\d$"#, options: .regularExpression) != nil: return String(localized: "模型服务暂时不可用，稍后再试")
-        default: return String(localized: "出错了，没有完成")
-        }
-    }
-
     private var content: (icon: String, text: String) {
         switch notice.kind {
         case "error":
             if notice.code == "MISSING_CREDENTIAL" {
                 return ("key", notice.message?.hasPrefix("llm-pi-ai") == true ? String(localized: "这个模型服务还没有填 API Key") : String(localized: "还没有登录 DeepSeek 账号"))
             }
-            return ("exclamationmark.triangle", Self.failureText(notice.code))
+            return ("exclamationmark.triangle", TurnNotice.failureText(notice.code))
         case "aborted": return ("stop.circle", String(localized: "已停止"))
         case "max-tokens": return ("text.badge.xmark", String(localized: "一次写不完，已停在这里"))
         case "blocked": return ("hand.raised", String(localized: "被安全规则或插件拦下，没有继续。换个说法再试"))
@@ -1131,14 +1577,14 @@ private struct NoticeRowView: View {
                     .padding(.top, 3).frame(maxWidth: .infinity, alignment: .leading)
                 if let action {
                     Button(action.label, action: action.run).font(.footnote.weight(.semibold))
-                        .padding(.horizontal, 10).frame(height: 24)
+                        .padding(.horizontal, 10).padding(.vertical, 2).frame(minHeight: 24)
                         .background(Color.accentColor.opacity(0.12), in: Capsule())
                         .buttonStyle(.plain).foregroundStyle(Color.accentColor)
                 }
             }
             .padding(.vertical, 4).frame(minHeight: StreamRow.minHeight)
             .contentShape(Rectangle())
-            .onTapGesture { if !details.isEmpty { withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() } } }
+            .onTapGesture { if !details.isEmpty { withAnimation(Motion.std(Motion.standard)) { expanded.toggle() } } }
             if expanded && !details.isEmpty {
                 Text(verbatim: details).font(.footnote).foregroundStyle(ChatColors.muted).textSelection(.enabled)
                     .padding(.leading, StreamRow.indent).padding(.bottom, 8)
@@ -1248,7 +1694,7 @@ private struct ChangeDiffPage: View {
                                             Text(verbatim: files[i].fileName(workspace)).lineLimit(1)
                                             if !files[i].whole { DiffCountsText(added: files[i].added, removed: files[i].removed) }
                                         }
-                                        .font(.footnote).padding(.horizontal, 12).frame(height: 32)
+                                        .font(.footnote).padding(.horizontal, 12).padding(.vertical, 4).frame(minHeight: 32)
                                         .background(i == index ? Color.accentColor.opacity(0.14) : ChatColors.chip, in: Capsule())
                                         .overlay(Capsule().strokeBorder(i == index ? Color.accentColor.opacity(0.5) : ChatColors.line, lineWidth: 0.6))
                                         .foregroundStyle(ChatColors.ink)
@@ -1258,20 +1704,13 @@ private struct ChangeDiffPage: View {
                         }.onChange(of: index) { _, value in withAnimation { chips.scrollTo(value, anchor: .center) } }
                     }
                 }
-                #if os(macOS)
-                if files.indices.contains(index) {
-                    FileDiffPane(file: files[index], workspace: workspace, wrap: wrap) { copied in show(copied) }
-                        .id(index)
-                }
-                #else
                 TabView(selection: $index) {
                     ForEach(files.indices, id: \.self) { i in
                         FileDiffPane(file: files[i], workspace: workspace, wrap: wrap) { copied in show(copied) }.tag(i)
                     }
                 }.tabViewStyle(.page(indexDisplayMode: .never))
-                #endif
             }
-            .background(ChatColors.canvas.ignoresSafeArea())
+            .background(ChatColors.page.ignoresSafeArea())
             .inlineNavigationTitle()
             .toolbar {
                 ToolbarItem(placement: .screenLeading) {
@@ -1298,7 +1737,7 @@ private struct ChangeDiffPage: View {
             }
             .overlay(alignment: .bottom) {
                 if let toast {
-                    Text(toast).font(.subheadline).padding(.horizontal, 16).frame(height: 40).chatCapsule().padding(.bottom, 24)
+                    Text(toast).font(.subheadline).padding(.horizontal, 16).padding(.vertical, 6).frame(minHeight: 40).chatCapsule().padding(.bottom, 24)
                         .transition(.opacity)
                 }
             }
@@ -1334,7 +1773,7 @@ private struct FileDiffPane: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(verbatim: file.fileName(workspace)).font(.headline)
                         if !directory.isEmpty {
-                            Text(verbatim: directory).font(.system(size: 12, design: .monospaced)).foregroundStyle(ChatColors.muted)
+                            Text(verbatim: directory).scaledFont(12, design: .monospaced).foregroundStyle(ChatColors.muted)
                         }
                         HStack(spacing: 8) {
                             if !file.whole { DiffCountsText(added: file.added, removed: file.removed) }
@@ -1359,7 +1798,7 @@ private struct FileDiffPane: View {
                             ScrollView(.horizontal) { diff }
                         }
                     }
-                    .background(ChatColors.panel, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(ChatColors.chip, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
             }.padding(16)
@@ -1370,10 +1809,10 @@ private struct FileDiffPane: View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(file.changes.indices, id: \.self) { i in
                 if file.changes.count > 1 {
-                    Text("第 \(i + 1) 次修改（共 \(file.changes.count) 次）").font(.system(size: 11.5, design: .monospaced))
+                    Text("第 \(i + 1) 次修改（共 \(file.changes.count) 次）").scaledFont(11.5, design: .monospaced)
                         .foregroundStyle(ChatColors.muted).padding(.horizontal, 10).padding(.vertical, 5)
                         .frame(maxWidth: wrap ? .infinity : nil, alignment: .leading)
-                        .background(ChatColors.muted.opacity(0.08))
+                        .background(ChatColors.wash.opacity(0.08))
                 }
                 DiffLinesView(changes: [file.changes[i]], wrap: wrap).padding(.vertical, 6)
             }
@@ -1427,7 +1866,7 @@ private struct SpanGlyph: View {
 
 /// 「本轮过程」: every span of the turn on a real-time axis, then the turn's token use.
 private struct TrajectorySheet: View {
-    @ObservedObject var chat: Conversation
+    let chat: Conversation
     let startSeq: Int
     @Environment(\.dismiss) private var dismiss
     @AppStorage(ModelPricing.storageKey) private var prices = Data()
@@ -1447,7 +1886,7 @@ private struct TrajectorySheet: View {
                     Text("本轮记录尚未加载").foregroundStyle(ChatColors.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .background(ChatColors.canvas.ignoresSafeArea())
+            .background(ChatColors.page.ignoresSafeArea())
             .toolbar { Button { dismiss() } label: { Image(systemName: "xmark") }.accessibilityLabel("关闭") }
         }
     }
@@ -1571,7 +2010,7 @@ private struct TrajectorySheet: View {
                         Text(label.title).font(.subheadline).foregroundStyle(span.waiting ? Color.orange : ChatColors.ink)
                         if !label.detail.isEmpty {
                             Text(verbatim: "· " + label.detail)
-                                .font(label.code ? .system(size: 12, design: .monospaced) : .caption)
+                                .font(.system(.caption, design: label.code ? .monospaced : .default))
                                 .foregroundStyle(failed ? Color.red : ChatColors.muted).lineLimit(1)
                         }
                         Spacer(minLength: 6)
@@ -1582,7 +2021,7 @@ private struct TrajectorySheet: View {
                         let x = geometry.size.width * max(0, span.start.timeIntervalSince(trace.start)) / total
                         let width = max(3, geometry.size.width * duration / total)
                         ZStack(alignment: .leading) {
-                            Capsule().fill(ChatColors.muted.opacity(0.1))
+                            Capsule().fill(ChatColors.wash.opacity(0.1))
                             Capsule().fill(color.opacity(span.open ? 0.5 : 0.85)).frame(width: min(width, geometry.size.width - x)).offset(x: min(x, geometry.size.width - 3))
                         }
                     }.frame(height: 4)
@@ -1616,18 +2055,21 @@ private struct TrajectorySheet: View {
                 Text(String(localized: "输出里思考占 ") + ChatFormat.tokens(usage.reasoning))
                     .font(.caption).foregroundStyle(ChatColors.muted)
             }
-            Divider().overlay(ChatColors.line)
-            NavigationLink {
-                ModelPricingPage(models: Self.models(trace, chat: chat))
-            } label: {
-                HStack {
-                    Text("花费").foregroundStyle(ChatColors.ink)
-                    Spacer()
-                    Text(trace.cost(ModelPricing.decode(prices)).map { ModelPricing.label($0.amount, currency: $0.currency) } ?? String(localized: "填单价后显示"))
-                        .foregroundStyle(ChatColors.muted).monospacedDigit()
-                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(ChatColors.muted)
-                }.font(.subheadline).contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityIdentifier("turnCost")
+            let pricedModels = Self.models(trace, chat: chat)
+            if !pricedModels.isEmpty {
+                Divider().overlay(ChatColors.line)
+                NavigationLink {
+                    ModelPricingPage(models: pricedModels)
+                } label: {
+                    HStack {
+                        Text("花费").foregroundStyle(ChatColors.ink)
+                        Spacer()
+                        Text(trace.cost(ModelPricing.decode(prices)).map { ModelPricing.label($0.amount, currency: $0.currency) } ?? String(localized: "填单价后显示"))
+                            .foregroundStyle(ChatColors.muted).monospacedDigit()
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(ChatColors.muted)
+                    }.font(.subheadline).contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityIdentifier("turnCost")
+            }
         }.padding(14).background(ChatColors.chip.opacity(0.92), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }
@@ -1638,7 +2080,7 @@ private extension Array where Element == String {
 
 private struct SpanGroupTile<Tile: View>: View {
     let spans: [TraceSpan]
-    @ObservedObject var chat: Conversation
+    let chat: Conversation
     @ViewBuilder let tile: (TraceSpan) -> Tile
     @State private var expanded = false
 
@@ -1648,7 +2090,7 @@ private struct SpanGroupTile<Tile: View>: View {
         }
         let duration = (spans.compactMap(\.end).max() ?? spans[0].start).timeIntervalSince(spans[0].start)
         VStack(spacing: 0) {
-            Button { withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() } } label: {
+            Button { withAnimation(Motion.std(Motion.standard)) { expanded.toggle() } } label: {
                 HStack(spacing: 8) {
                     ToolGlyph(name: ToolSummary.leadingTool(entries))
                     Text(ToolSummary.label(entries).label).font(.subheadline).foregroundStyle(ChatColors.ink).lineLimit(1)
@@ -1664,7 +2106,7 @@ private struct SpanGroupTile<Tile: View>: View {
 
 /// 「步骤详情」: one model request or tool call of a turn.
 private struct StepDetailView: View {
-    @ObservedObject var chat: Conversation
+    let chat: Conversation
     let startSeq: Int
     let spanID: String
 
@@ -1685,7 +2127,7 @@ private struct StepDetailView: View {
             }
         }
         .scrollContentBackground(.hidden)
-        .background(ChatColors.canvas.ignoresSafeArea())
+        .background(ChatColors.page.ignoresSafeArea())
         .navigationTitle("步骤详情").inlineNavigationTitle()
     }
 
@@ -1715,7 +2157,7 @@ private struct StepDetailView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(span.kind == .question ? String(localized: "提问") : step.verb).font(.title3.weight(.semibold))
                     if !summary.isEmpty {
-                        Text(verbatim: summary).font(step.summaryIsCode ? .system(size: 13, design: .monospaced) : .subheadline)
+                        Text(verbatim: summary).font(step.summaryIsCode ? .system(.footnote, design: .monospaced) : .subheadline)
                             .foregroundStyle(ChatColors.muted).lineLimit(3)
                     }
                 }.listRowBackground(Color.clear)
@@ -1753,7 +2195,7 @@ private struct StepDetailView: View {
             Section("计时") {
                 fact(String(localized: "开始"), Self.clock.string(from: span.start))
                 fact(String(localized: "用时"), span.duration.map(ChatFormat.span) ?? String(localized: "进行中"))
-                if let model = span.model { fact(String(localized: "模型"), model, mono: true) }
+                if let model = span.model { fact(String(localized: "模型"), ModelName.display(model, provider: span.provider), mono: true) }
                 fact(String(localized: "所在"), String(localized: "第 \(trace.turn) 轮 · 第 \(span.step) 步"))
             }.listRowBackground(ChatColors.chip)
             if let usage = span.usage {
@@ -1810,7 +2252,7 @@ enum HistoryEdge {
         content + bottomInset - (offset + visible)
     }
 
-    @available(iOS 18, macOS 15, *)
+    @available(iOS 18, *)
     static func toEnd(_ geometry: ScrollGeometry) -> CGFloat {
         toEnd(content: geometry.contentSize.height, offset: geometry.contentOffset.y,
               visible: geometry.visibleRect.height, bottomInset: geometry.contentInsets.bottom)
@@ -1821,9 +2263,10 @@ enum HistoryEdge {
 private struct ScrollProbing: ViewModifier {
     let probe: ScrollProbe
     let grew: () -> Void
+    let changed: () -> Void
 
     @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 18, macOS 15, *) {
+        if #available(iOS 18, *) {
             content.onScrollGeometryChange(for: [Int].self) { geometry in
                 [Int(geometry.contentSize.height), Int(geometry.contentOffset.y), Int(geometry.visibleRect.height),
                  Int(geometry.contentInsets.top + geometry.contentInsets.bottom), Int(geometry.contentInsets.bottom)]
@@ -1831,9 +2274,393 @@ private struct ScrollProbing: ViewModifier {
                 probe.content = CGFloat(value[0]); probe.top = CGFloat(value[1]); probe.visible = CGFloat(value[2]); probe.insets = CGFloat(value[3])
                 probe.bottomInset = CGFloat(value[4])
                 if value[0] > old[0] && !probe.fits { grew() }
+                changed()
             }
         } else {
             content
+        }
+    }
+}
+
+/// The list's scroll view, for what SwiftUI cannot say: the list rides with its bottom edge while the bottom inset
+/// moves, as Telegram's chat list does. When the keyboard comes up everything rises with it, on the keyboard's own
+/// curve and time; when it goes down everything comes back to where it was. SwiftUI only moves the inset and keeps the
+/// offset, so the last lines went under the keyboard.
+///
+/// The list moves by exactly what the inset moved, never by a distance to the end worked out from the content height:
+/// a lazy list only guesses that height, and right after a message was sent the guess is off by thousands of points
+/// for a frame. Taken for a distance, it threw the list to the top of the conversation as the keyboard opened
+/// (iPhone 15, 2026-12-21). Where the end really is, the list's last row says (`endMark`).
+///
+/// While this moves the list nothing else may (`moving`): a SwiftUI scroll in the middle cut the motion short, and the
+/// list jumped the rest of the way in one frame.
+@MainActor
+private final class ScrollHandle {
+    weak var scroll: UIScrollView?
+    /// Behind the list's last row. Out of the window when the list is far from its end.
+    weak var endMark: UIView?
+    /// After a move that did not leave the list at its end: whatever asked to scroll meanwhile gets its turn.
+    var settled: (() -> Void)?
+
+    private static var keyboard: (duration: Double, curve: UInt, at: TimeInterval)?
+    private static let watching: NSObjectProtocol = NotificationCenter.default.addObserver(
+        forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main) { note in
+        let info = note.userInfo ?? [:]
+        let duration = (info[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
+        let curve = (info[UIResponder.keyboardAnimationCurveUserInfoKey] as? UInt) ?? 7
+        MainActor.assumeIsolated {
+            ScrollHandle.keyboard = (duration, curve, ProcessInfo.processInfo.systemUptime)
+            // The keyboard's spring goes on a little after the time it gives.
+            MotionPace.shared.hold(duration + 0.35)
+        }
+    }
+
+    private var inset: CGFloat?
+    /// The list's offset when its geometry last changed. From iOS 26 on the scroll view may have moved the list part of
+    /// the way itself by the time it says that its inset changed.
+    private var stood: CGFloat = 0
+    private var movingUntil: TimeInterval = 0
+    /// Until when a UIKit animation carries the list, which a frame-by-frame one would fight.
+    private var glidingUntil: TimeInterval = 0
+    private var gliding: Bool { ProcessInfo.processInfo.systemUptime < glidingUntil }
+    private var glideGoal: CGFloat?
+    private var checks = 0
+    private var settling: Task<Void, Never>?
+
+    init() { _ = Self.watching }
+
+    /// Closer than this the list is where it should be. Before iOS 26 a correction of less can show another place for
+    /// a frame.
+    private static let slack: CGFloat = 1
+
+    var moving: Bool { ProcessInfo.processInfo.systemUptime < movingUntil }
+
+    /// The rows above the end were replaced: its mark may still stand where the end was. The lazy list leaves the row it
+    /// is behind in the window, at its old place, though it is far below the screen now. Every way to the end took the
+    /// list to be there, and it showed older messages for 1.4 s after a launch, until it was taken for blank (2026-12-23).
+    func doubtEnd() {
+        doubted = ProcessInfo.processInfo.systemUptime
+        landing = nil
+        glidingUntil = 0
+        movingUntil = 0
+    }
+    private var doubted: TimeInterval?
+
+    /// The offset that shows the list's end, from where its last row is; nil while that row is not there.
+    private var endOffset: CGFloat? {
+        guard let scroll, let endMark, endMark.window != nil, endMark.isDescendant(of: scroll) else { return nil }
+        let end = endMark.convert(endMark.bounds, to: scroll).maxY + HostMessageHistory.endMargin
+        if let doubted {
+            // Right again once the new rows are laid out and the content ends where the mark says.
+            guard ProcessInfo.processInfo.systemUptime - doubted > 0.05, abs(end - scroll.contentSize.height) < 2 else { return nil }
+            self.doubted = nil
+        }
+        return max(-scroll.adjustedContentInset.top, end - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+    }
+
+    private var atEnd: Bool {
+        guard let scroll, let endOffset else { return false }
+        return abs(endOffset - scroll.contentOffset.y) <= Self.slack
+    }
+
+    /// The bars around the list changed. Before iOS 26 the scroll geometry tells of that with the next update only: a
+    /// composer that grew by several lines at once (pasted, dictated) stood over the last words until something else
+    /// happened.
+    func barsMoved() {
+        if #available(iOS 26.0, *) { return }
+        guard move != nil else { return }
+        if landing == nil, atEnd { landing = Landing(from: 0, duration: 0.2) }
+        ride()
+    }
+
+    /// The list's geometry changed.
+    func changed() {
+        guard let scroll else { return }
+        let now = scroll.adjustedContentInset.bottom
+        defer { stood = scroll.contentOffset.y }
+        guard let old = inset, abs(now - old) > 0.5 else { inset = inset ?? now; return }
+        // Before iOS 26 the inset moves with the keyboard, a step a frame; from iOS 26 on it jumps to where it will be.
+        guard #available(iOS 26.0, *) else {
+            // At the end it stays there; anywhere else it goes along.
+            if landing == nil, let endOffset, abs(endOffset - (now - old) - scroll.contentOffset.y) < 2 { landing = Landing(from: 0, duration: 0.2) }
+            ride()
+            return
+        }
+        inset = now
+        guard !scroll.isTracking else { return }
+        let keyboard = Self.keyboard.flatMap { ProcessInfo.processInfo.systemUptime - $0.at < 0.6 ? $0 : nil }
+        glide(to: target(from: old, to: now, at: stood, in: scroll), duration: keyboard?.duration ?? 0.25, curve: keyboard?.curve ?? 7)
+    }
+
+    /// Where the list goes from [offset] when its bottom inset goes from [old] to [new].
+    private func target(from old: CGFloat, to new: CGFloat, at offset: CGFloat, in scroll: UIScrollView) -> CGFloat {
+        var target = max(-scroll.adjustedContentInset.top, offset + new - old)
+        // A conversation shorter than the screen rises only as far as it has to.
+        if new > old, let endOffset { target = min(target, max(offset, endOffset)) }
+        FrameTiming.mark("inset \(Int(old)) -> \(Int(new)): offset \(Int(offset)) -> \(Int(target))")
+        return target
+    }
+
+    /// To the message just sent, at the pace it flies up from the composer. Asked for by everything that notices the
+    /// message, the first of them starts it. False when it is not there yet.
+    @discardableResult
+    func send() -> Bool {
+        if let landing, landing.sending { return true }
+        if gliding, let endOffset, let glideGoal, abs(endOffset - glideGoal) < 1 { return true }
+        return glideToEnd(0.3, sending: true)
+    }
+
+    /// Glides to the end of the list. False when its end is not in sight: the caller scrolls there its own way.
+    @discardableResult
+    func glideToEnd(_ duration: Double, sending: Bool = false) -> Bool {
+        guard let scroll, !scroll.isTracking, let endOffset else { return false }
+        guard #available(iOS 26.0, *) else {
+            guard move != nil else { return false }
+            landing = Landing(from: endOffset - scroll.contentOffset.y, duration: duration, sending: sending,
+                              end: endOffset - scroll.adjustedContentInset.bottom)
+            hold(duration)
+            ride()
+            return true
+        }
+        glide(to: endOffset, duration: duration, curve: 7)
+        return true
+    }
+
+    /// The list is to stay at its end, whose place just changed. True when this sees to it, frame by frame; false when
+    /// the end is not in sight and SwiftUI has to scroll there. SwiftUI's scroll is only for that: it goes by guessed
+    /// heights, so even from the end itself it can show another part of the conversation for a frame or two, and it cuts
+    /// short whatever motion is under way.
+    func keepEnd() -> Bool {
+        // The message just sent takes the list along, at the pace it flies.
+        if SendFlight.shared.inAir { return send() || moving }
+        guard let scroll, let endOffset else { return moving }
+        if #unavailable(iOS 26.0), move == nil { return false }
+        if gliding {
+            // Within the motion under way, not on and on: words come faster than a glide ends.
+            glide(to: endOffset, duration: max(0.06, glidingUntil - ProcessInfo.processInfo.systemUptime), curve: 7, bending: true)
+        } else {
+            if landing == nil {
+                landing = Landing(from: moving ? endOffset - scroll.contentOffset.y : 0, duration: 0.2)
+            }
+            ride()
+        }
+        return true
+    }
+
+    /// Whether the list stands [distance] above its end, give or take [slack].
+    func stands(_ distance: CGFloat, aboveEndWithin slack: CGFloat) -> Bool {
+        guard let scroll, let endOffset else { return false }
+        return abs(endOffset - distance - scroll.contentOffset.y) < slack
+    }
+
+    /// SwiftUI has just been asked to scroll to the end from afar: see whether it got there.
+    func checkSoon() {
+        guard checks < 4 else { return }
+        checks += 1
+        hold(0.1)
+    }
+
+    /// Something else is to be kept in view now.
+    func letGo() { landing = nil }
+
+    /// [bending]: a new target for the motion under way, which ends when it would have.
+    private func glide(to target: CGFloat, duration: Double, curve: UInt, bending: Bool = false) {
+        hold(duration)
+        if !bending {
+            MotionPace.shared.hold(duration + 0.1)
+            glidingUntil = max(glidingUntil, ProcessInfo.processInfo.systemUptime + duration)
+        }
+        glideGoal = target
+        guard let scroll, abs(target - scroll.contentOffset.y) > 0.5 else { return }
+        // Each glide adds to the ones still running, so a new target bends the motion instead of restarting it.
+        UIView.animate(withDuration: duration, delay: 0,
+                       options: [UIView.AnimationOptions(rawValue: curve << 16), .beginFromCurrentState, .allowUserInteraction]) {
+            scroll.contentOffset.y = target
+        }
+    }
+
+    // MARK: Frame by frame
+
+    // Staying at the end while words arrive, and everything before iOS 26, where the inset moves a step a frame.
+
+    /// Puts the list at an offset, counted from under the top bar, before iOS 26 (`ScrollMover`). There SwiftUI does not
+    /// hear of an offset set on the scroll view alone: it goes on drawing the rows for the offset it knows and writes
+    /// that one back, which sent the list to another part of the conversation, or left it blank.
+    var move: ((CGFloat) -> Void)?
+    private var rider: CADisplayLink?
+    /// On its way to the end, or staying there.
+    private struct Landing {
+        /// How far from the end it was, and when.
+        var from: CGFloat
+        var start = CACurrentMediaTime()
+        let duration: Double
+        /// To a message just sent. Its row may come after the way there began: the end moves on, and the way begins
+        /// again from where the list is.
+        var sending = false
+        var end: CGFloat?
+    }
+    private var landing: Landing?
+
+    private final class Tick: NSObject {
+        weak var handle: ScrollHandle?
+        @MainActor @objc func step(_ link: CADisplayLink) {
+            if let handle { handle.step() } else { link.invalidate() }
+        }
+    }
+
+    private func ride() {
+        hold(0.1)
+        guard rider == nil else { return }
+        let tick = Tick()
+        tick.handle = self
+        let link = CADisplayLink(target: tick, selector: #selector(Tick.step(_:)))
+        link.add(to: .main, forMode: .common)
+        rider = link
+        if #available(iOS 26.0, *) { return }
+        // Just before Core Animation commits the frame (2,000,000).
+        let guardian = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, true, 1_999_999) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.check() }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), guardian, .commonModes)
+        self.guardian = guardian
+    }
+
+    private func step() {
+        guard let scroll, moving, !scroll.isTracking else {
+            rider?.invalidate()
+            rider = nil
+            if let guardian { CFRunLoopRemoveObserver(CFRunLoopGetMain(), guardian, .commonModes) }
+            guardian = nil
+            landing = nil
+            inset = scroll?.adjustedContentInset.bottom
+            return
+        }
+        if gliding { return }
+        let now = scroll.adjustedContentInset.bottom, old = inset ?? now
+        // From iOS 26 on a jump of the inset is glided over (`changed`), not followed here.
+        if #available(iOS 26.0, *), abs(now - old) > 0.5 { return }
+        inset = now
+        if now != old { hold(0.1) }
+        let offset = scroll.contentOffset.y
+        var target = offset
+        if var landing, let endOffset {
+            let end = endOffset - now
+            if landing.sending, let last = landing.end, abs(end - last) > 1 {
+                landing.from = endOffset - offset
+                landing.start = CACurrentMediaTime()
+            }
+            landing.end = end
+            self.landing = landing
+            // Counted from the end each time, so the keyboard and new words move the goal, not the list.
+            let left = 1 - min(1, (CACurrentMediaTime() - landing.start) / landing.duration)
+            target = endOffset - landing.from * left * left * left
+        } else if now != old {
+            target = self.target(from: old, to: now, at: offset, in: scroll)
+        }
+        if #available(iOS 26.0, *) {
+            if abs(target - offset) > 0.3 { UIView.performWithoutAnimation { scroll.contentOffset.y = target } }
+        } else {
+            guard abs(target - offset) > Self.slack || now != old && landing == nil else { return }
+            // Both: SwiftUI then finds the list where it is asked to put it.
+            UIView.performWithoutAnimation { scroll.contentOffset.y = target }
+            move?(target + scroll.adjustedContentInset.top)
+        }
+    }
+
+    /// Before iOS 26, as a frame is about to show: SwiftUI, asked for an offset, now and then shows another one for a
+    /// frame before it gets there. The end is where it is; the list is put against it.
+    private var guardian: CFRunLoopObserver?
+    private func check() {
+        guard let scroll, let landing, moving, !scroll.isTracking, let endOffset else { return }
+        // The message just sent has come in below: the way to it starts with the next step.
+        if landing.sending, let last = landing.end, abs(endOffset - scroll.adjustedContentInset.bottom - last) > 1 { return }
+        let left = 1 - min(1, (CACurrentMediaTime() - landing.start) / landing.duration)
+        let target = endOffset - landing.from * left * left * left
+        guard abs(target - scroll.contentOffset.y) > 60 else { return }
+        UIView.performWithoutAnimation { scroll.contentOffset.y = target }
+    }
+
+    private func hold(_ duration: Double) {
+        movingUntil = max(movingUntil, ProcessInfo.processInfo.systemUptime + duration)
+        settling?.cancel()
+        let wait = movingUntil - ProcessInfo.processInfo.systemUptime
+        settling = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(wait + 0.02))
+            // At the end already: nothing to ask for, and asking would only start this over.
+            guard !Task.isCancelled, let self else { return }
+            if atEnd { checks = 0 } else { settled?() }
+        }
+    }
+}
+
+private struct ScrollMoving: ViewModifier {
+    let handle: ScrollHandle
+    /// How high the bars and the keyboard stand at the bottom.
+    let bars: CGFloat
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) { content }
+        else if #available(iOS 18.0, *) {
+            content.modifier(ScrollMover(handle: handle)).onChange(of: bars) { _, _ in handle.barsMoved() }
+        }
+        else { content }
+    }
+}
+
+/// Moves the list from iOS 18 up to iOS 26, in a way SwiftUI knows of. A view of its own: the position is its state, and
+/// changing it draws nothing else again.
+@available(iOS 18.0, *)
+private struct ScrollMover: ViewModifier {
+    let handle: ScrollHandle
+    @State private var position = ScrollPosition()
+
+    func body(content: Content) -> some View {
+        content.scrollPosition($position).onAppear {
+            handle.move = { offset in
+                var still = Transaction()
+                still.disablesAnimations = true
+                withTransaction(still) { position.scrollTo(y: offset) }
+            }
+        }
+    }
+}
+
+/// Stands behind the list's last row, to say where the list really ends. The lazy list makes and drops the row as it
+/// comes and goes, so this reports for itself whenever it is there.
+private struct ScrollEndMark: UIViewRepresentable {
+    let handle: ScrollHandle
+    func makeUIView(context: Context) -> Mark { Mark() }
+    func updateUIView(_ mark: Mark, context: Context) { mark.handle = handle; mark.report() }
+
+    final class Mark: UIView {
+        weak var handle: ScrollHandle?
+        override init(frame: CGRect) { super.init(frame: frame); isUserInteractionEnabled = false }
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+        override func didMoveToWindow() { super.didMoveToWindow(); report() }
+        func report() { if window != nil { handle?.endMark = self } }
+        /// The message just sent has its place: the list goes there at once.
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if handle?.endMark === self, SendFlight.shared.inAir { handle?.send() }
+        }
+    }
+}
+
+private struct ScrollHandleMark: UIViewRepresentable {
+    let handle: ScrollHandle
+    func makeUIView(context: Context) -> Mark { Mark() }
+    func updateUIView(_ mark: Mark, context: Context) { mark.handle = handle; mark.find() }
+
+    final class Mark: UIView {
+        weak var handle: ScrollHandle?
+        override init(frame: CGRect) { super.init(frame: frame); isUserInteractionEnabled = false }
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+        override func didMoveToWindow() { super.didMoveToWindow(); find() }
+        func find() {
+            var view = superview
+            while let current = view, !(current is UIScrollView) { view = current.superview }
+            // Between two places in the view tree there is none above it: the one known stays.
+            if let scroll = view as? UIScrollView { handle?.scroll = scroll }
         }
     }
 }
@@ -1846,7 +2673,7 @@ private struct HistoryTracking: ViewModifier {
     @State private var scrolling = false
 
     @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 18, macOS 15, *) {
+        if #available(iOS 18, *) {
             content.onScrollGeometryChange(for: Bool.self) { geometry in
                 HistoryEdge.toEnd(geometry) <= 30
             } action: { _, close in
@@ -1854,6 +2681,7 @@ private struct HistoryTracking: ViewModifier {
                 if scrolling { following = close }
             }
             .onScrollPhaseChange { _, phase, context in
+                FrameTiming.mark("scroll \(phase) following=\(following) toEnd=\(Int(HistoryEdge.toEnd(context.geometry)))")
                 if !scrolling && (phase == .interacting || phase == .decelerating) {
                     started()
                     scrolling = true

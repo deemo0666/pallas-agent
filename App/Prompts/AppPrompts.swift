@@ -22,12 +22,23 @@ enum AppPrompts {
         return text.isEmpty ? quoted : quoted + "\n\n" + text
     }
 
+    /// A message `reply(_:quoting:)` wrote, taken apart: what it quotes and the person's own words. Nil for any other.
+    static func replyParts(in text: String) -> (quote: String, words: String)? {
+        guard text.hasPrefix(">") else { return nil }
+        let lines = text.components(separatedBy: "\n")
+        let quoted = lines.prefix { $0.hasPrefix("> ") || $0 == ">" }
+        guard !quoted.isEmpty, lines.count > quoted.count + 1, lines[quoted.count].isEmpty else { return nil }
+        let words = lines[(quoted.count + 1)...].joined(separator: "\n")
+        guard words.contains(where: { !$0.isWhitespace }) else { return nil }
+        return (quoted.map { String($0.dropFirst($0 == ">" ? 1 : 2)) }.joined(separator: "\n"), words)
+    }
+
 
     /// 带回主对话: a side conversation's reply, put into the main conversation as the person's message.
     /// Marked like an interactive app's message, so the chat can show it as a card (`sideChatNote(in:)`).
     static func bringBack(title: String, reply: String) -> String {
         sideChatOpen + title.replacingOccurrences(of: "\"", with: "'") + "\">\n"
-            + String(localized: "从旁聊「\(title)」带回：") + "\n\n" + reply + "\n" + sideChatClose
+            + String(localized: "从对话「\(title)」带回：") + "\n\n" + reply + "\n" + sideChatClose
     }
     static let sideChatOpen = "<side-chat title=\"", sideChatClose = "</side-chat>"
 
@@ -45,9 +56,6 @@ enum AppPrompts {
     /// A conversation picked up again in a new chat, with its transcript attached (conversation.md).
     static var continueFromAttachment: String { String(localized: "接着附件里这段对话聊：") }
 
-    /// Starts the phone-control setup; the setup skill of the 手机操控 plugin answers to it.
-    static var setUpPhoneControl: String { String(localized: "开通手机操控") }
-
 
     // MARK: The image check of a 第三方接入 model
 
@@ -60,9 +68,7 @@ enum AppPrompts {
 // The Bonjour service catalog is returned by lan_services.types.
 extension BonjourCatalog {
     static let entries: [Entry] = {
-        var entries: [Entry] = [
-            .init(type: "_pallas-host._tcp", category: "pallas", summary: "Computers running DSH with the Pallas Agent pairing plugin", browseOnly: false),
-        ]
+        var entries: [Entry] = []
         entries.append(.init(type: "_ictrl._tcp", category: "remote-control", summary: "Remote-control services (iControl and similar)", browseOnly: false))
         return entries + rest
     }()

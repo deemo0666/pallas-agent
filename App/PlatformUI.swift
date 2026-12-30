@@ -1,29 +1,16 @@
 import SwiftUI
 
-#if os(macOS)
-import AppKit
-typealias PlatformImage = NSImage
-#else
 import UIKit
 typealias PlatformImage = UIImage
-#endif
 
 /// What kind of device this app is running on, accounting for iOS apps running on Apple Silicon Macs.
 enum DeviceKind {
     static var isMac: Bool {
-        #if os(macOS)
-        true
-        #else
         ProcessInfo.processInfo.isiOSAppOnMac
-        #endif
     }
 
     static var isPad: Bool {
-        #if os(iOS)
         !isMac && UIDevice.current.userInterfaceIdiom == .pad
-        #else
-        false
-        #endif
     }
 
     static var name: String {
@@ -35,54 +22,65 @@ enum DeviceKind {
     }
 }
 
+/// A size the system's text styles do not have: [points] at the usual text size, growing and shrinking with the person's
+/// text size as the system style nearest to it does. `.font(.system(size:))` stays as it is whatever they chose.
+private struct ScaledFont: ViewModifier {
+    @ScaledMetric private var points: CGFloat
+    private let weight: Font.Weight?
+    private let design: Font.Design?
+
+    init(points: CGFloat, weight: Font.Weight?, design: Font.Design?) {
+        let near: Font.TextStyle = switch points {
+        case ..<11.75: .caption2
+        case ..<12.75: .caption
+        case ..<14: .footnote
+        case ..<15.5: .subheadline
+        case ..<16.5: .callout
+        case ..<18.5: .body
+        case ..<21: .title3
+        case ..<25: .title2
+        case ..<31: .title
+        default: .largeTitle
+        }
+        _points = ScaledMetric(wrappedValue: points, relativeTo: near)
+        self.weight = weight
+        self.design = design
+    }
+
+    func body(content: Content) -> some View { content.font(.system(size: points, weight: weight, design: design)) }
+}
+
+extension View {
+    func scaledFont(_ points: CGFloat, weight: Font.Weight? = nil, design: Font.Design? = nil) -> some View {
+        modifier(ScaledFont(points: points, weight: weight, design: design))
+    }
+}
+
 extension Image {
     init(platformImage: PlatformImage) {
-        #if os(macOS)
-        self.init(nsImage: platformImage)
-        #else
         self.init(uiImage: platformImage)
-        #endif
     }
 }
 
 enum PlatformPasteboard {
     /// Whether there is text to paste, without reading it (reading shows the paste prompt).
     static var hasText: Bool {
-        #if os(macOS)
-        NSPasteboard.general.canReadObject(forClasses: [NSString.self], options: nil)
-        #else
         UIPasteboard.general.hasStrings
-        #endif
     }
 
     static var text: String? {
-        #if os(macOS)
-        NSPasteboard.general.string(forType: .string)
-        #else
         UIPasteboard.general.string
-        #endif
     }
 
     static func copy(_ text: String) {
-        #if os(macOS)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        #else
         UIPasteboard.general.string = text
-        #endif
     }
 
     static func copy(_ url: URL) {
-        #if os(macOS)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.writeObjects([url as NSURL])
-        #else
         UIPasteboard.general.url = url
-        #endif
     }
 }
 
-#if os(iOS)
 @MainActor enum ActionNotice {
     private static weak var current: UIButton?
 
@@ -92,9 +90,9 @@ enum PlatformPasteboard {
         current?.removeFromSuperview()
         var style = UIButton.Configuration.tinted()
         style.title = message
-        style.baseBackgroundColor = .secondarySystemBackground
+        style.baseBackgroundColor = UIColor(ChatColors.tile)
         style.baseForegroundColor = .label
-        style.background.backgroundColor = .secondarySystemBackground
+        style.background.backgroundColor = UIColor(ChatColors.tile)
         style.cornerStyle = .capsule
         let notice = UIButton(configuration: style)
         notice.isUserInteractionEnabled = false
@@ -113,22 +111,6 @@ enum PlatformPasteboard {
         } completion: { _ in notice.removeFromSuperview() }
     }
 }
-#endif
-
-#if os(macOS)
-@MainActor
-enum MacFileExport {
-    static func save(_ source: URL) async throws -> URL? {
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = source.lastPathComponent
-        guard await panel.begin() == .OK, let destination = panel.url else { return nil }
-        try await Task.detached {
-            try Data(contentsOf: source, options: .mappedIfSafe).write(to: destination, options: .atomic)
-        }.value
-        return destination
-    }
-}
-#endif
 
 private struct ConfirmFormExit: ViewModifier {
     let dirty: Bool
@@ -136,7 +118,6 @@ private struct ConfirmFormExit: ViewModifier {
     @State private var confirming = false
 
     func body(content: Content) -> some View {
-        #if os(iOS)
         content.navigationBarBackButtonHidden(dirty)
             .interactiveDismissDisabled(dirty)
             .toolbar {
@@ -150,9 +131,6 @@ private struct ConfirmFormExit: ViewModifier {
                 Button("放弃更改", role: .destructive) { dismiss() }
                 Button("取消", role: .cancel) {}
             }
-        #else
-        content
-        #endif
     }
 }
 
@@ -160,89 +138,45 @@ extension View {
     func confirmFormExit(when dirty: Bool) -> some View { modifier(ConfirmFormExit(dirty: dirty)) }
 
     @ViewBuilder func formKeyboard() -> some View {
-        #if os(iOS)
         toolbar {
             ToolbarItemGroup(placement: .keyboard) {
                 Spacer()
                 Button("完成") { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) }
             }
         }
-        #else
-        self
-        #endif
     }
 
     @ViewBuilder func inlineNavigationTitle() -> some View {
-        #if os(iOS)
         navigationBarTitleDisplayMode(.inline)
-        #else
-        self
-        #endif
     }
 
     @ViewBuilder func desktopSheet(width: CGFloat, height: CGFloat) -> some View {
-        #if os(macOS)
-        frame(minWidth: width, minHeight: height)
-        #else
         self
-        #endif
     }
 
     @ViewBuilder func numericKeyboard() -> some View {
-        #if os(iOS)
         keyboardType(.numberPad)
-        #else
-        self
-        #endif
-    }
-
-    @ViewBuilder func decimalKeyboard() -> some View {
-        #if os(iOS)
-        keyboardType(.decimalPad)
-        #else
-        self
-        #endif
     }
 
     @ViewBuilder func urlKeyboard() -> some View {
-        #if os(iOS)
         textInputAutocapitalization(.never).keyboardType(.URL)
-        #else
-        self
-        #endif
     }
 
     @ViewBuilder func noAutomaticCapitalization() -> some View {
-        #if os(iOS)
         textInputAutocapitalization(.never)
-        #else
-        self
-        #endif
     }
 
     @ViewBuilder func groupedList() -> some View {
-        #if os(iOS)
         listStyle(.insetGrouped)
-        #else
-        listStyle(.inset)
-        #endif
     }
 }
 
 extension ToolbarItemPlacement {
     static var screenLeading: Self {
-        #if os(iOS)
         .topBarLeading
-        #else
-        .cancellationAction
-        #endif
     }
 
     static var screenTrailing: Self {
-        #if os(iOS)
         .topBarTrailing
-        #else
-        .primaryAction
-        #endif
     }
 }

@@ -1,0 +1,37 @@
+--- a/node_modules/@deepseek-ai/dsh-llm-retry/lib/index.js
++++ b/node_modules/@deepseek-ai/dsh-llm-retry/lib/index.js
+@@ -65,6 +65,23 @@
+ function retryStateKey(provider, policyKey) {
+ 	return JSON.stringify([provider, policyKey]);
+ }
++
++/**
++ * A provider's adapter can be absent for a sub-second window while a
++ * configuration reload re-registers its routes. `NO_ADAPTER` is otherwise
++ * non-retryable (a missing route is normally a permanent misconfiguration), so
++ * give just this transient a short, bounded retry: long enough to outlast a
++ * reload, short enough not to mask a real misconfiguration for more than ~1.5s.
++ */
++const TRANSIENT_ADAPTER_POLICY = Object.freeze({
++	mode: "normal",
++	maxRetries: 3,
++	retryableCodes: Object.freeze(["NO_ADAPTER"]),
++	initialDelayMs: 200,
++	maxDelayMs: 2000,
++	jitterRatio: 0.1
++});
++const TRANSIENT_ADAPTER_CODES = new Set(TRANSIENT_ADAPTER_POLICY.retryableCodes);
+ function cancellableDelay(delayMs, signal) {
+ 	if (signal.aborted) return Promise.resolve(false);
+ 	return new Promise((resolve) => {
+@@ -157,6 +174,10 @@
+ 		return { kind: "retry" };
+ 	}
+ 	async function recover({ agent, turn, step, provider, failure, retryPolicy: policy, signal }, next) {
++		// A route unregistered mid-reload: retry the request briefly instead of
++		// failing the turn, even when no prepared policy reached here (the route was
++		// already gone at prepare time) or the prepared policy omits the code.
++		if (TRANSIENT_ADAPTER_CODES.has(failure.code)) policy = TRANSIENT_ADAPTER_POLICY;
+ 		if (policy === void 0) return next();
+ 		const llmRetryProjectionHandle = await projectionReady;
+ 		if (signal.aborted || ctx.fiber.uid === null || lifetime.signal.aborted) return;

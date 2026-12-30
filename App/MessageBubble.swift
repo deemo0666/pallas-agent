@@ -1,5 +1,98 @@
 import SwiftUI
 
+/// A reply cut into the messages it is shown as: one per paragraph, as a person sends a few short messages rather
+/// than one long one. Underneath it stays one message (copy, another answer, reactions act on all of it).
+/// A fenced block is never cut; the lines of a list stay together; a heading, a line that ends in a colon and a
+/// very short paragraph go with what follows them. A table stands by itself, with the heading right above it.
+enum AnswerPieces {
+    /// `live`: the reply is still being written. A table's first line, and a heading, wait for what follows them, so a
+    /// row of bars or a title is not a bubble for a moment before it is a table.
+    static func split(_ text: String, live: Bool = false) -> [String] {
+        var paragraphs: [String] = [], current: [Substring] = [], fenced = false, next = 0
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        while next < lines.count {
+            let line = lines[next]
+            if !fenced, let end = ChatTable.end(lines, at: next) {
+                var title: String?
+                if let above = current.last ?? paragraphs.last.flatMap({ isTool($0) ? nil : $0.split(separator: "\n").last }), ChatTable.title(above) != nil {
+                    title = String(above)
+                    if current.isEmpty {
+                        let rest = paragraphs.removeLast().split(separator: "\n", omittingEmptySubsequences: false).dropLast().joined(separator: "\n")
+                        if !rest.isEmpty { paragraphs.append(rest) }
+                    } else { current.removeLast() }
+                }
+                if !current.isEmpty { paragraphs.append(current.joined(separator: "\n")); current = [] }
+                paragraphs.append(((title.map { [$0] } ?? []) + lines[next..<end].map(String.init)).joined(separator: "\n"))
+                next = end
+                continue
+            }
+            next += 1
+            let trimmed = line.drop { $0 == " " || $0 == "\t" }
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") { fenced.toggle() }
+            if !fenced, trimmed.isEmpty {
+                if !current.isEmpty { paragraphs.append(current.joined(separator: "\n")); current = [] }
+            } else { current.append(line) }
+        }
+        if !current.isEmpty { paragraphs.append(current.joined(separator: "\n")) }
+        if live, !fenced { paragraphs = settled(paragraphs) }
+        var pieces: [String] = []
+        for paragraph in paragraphs {
+            if let previous = pieces.last, !alone(paragraph), !alone(previous), joins(previous, paragraph) {
+                pieces[pieces.count - 1] = previous + "\n\n" + paragraph
+            } else { pieces.append(paragraph) }
+        }
+        return pieces.isEmpty ? [text] : pieces
+    }
+
+
+    /// A card or an app: it stands by itself across the chat, not in a bubble with the words around it.
+    static func isTool(_ piece: String) -> Bool {
+        return false
+    }
+
+    /// Without what may yet be a table at the end: its first lines, and the title above them. What is there already stays
+    /// when nothing else would.
+    private static func settled(_ paragraphs: [String]) -> [String] {
+        guard let last = paragraphs.last, !alone(last) else { return paragraphs }
+        var kept = paragraphs, lines = last.components(separatedBy: "\n"), bars = 0
+        while bars < 2, let line = lines.last, line.drop(while: { $0 == " " }).hasPrefix("|") { lines.removeLast(); bars += 1 }
+        kept.removeLast()
+        if lines.isEmpty, let above = kept.last, !alone(above) { lines = above.components(separatedBy: "\n"); kept.removeLast() }
+        if let line = lines.last, ChatTable.title(line) != nil || ChatTable.titleBegins(line) { lines.removeLast() }
+        if !lines.isEmpty { kept.append(lines.joined(separator: "\n")) }
+        return kept.isEmpty ? paragraphs : kept
+    }
+
+    /// Out of the bubbles: a card, an app or a table.
+    private static func alone(_ piece: String) -> Bool { isTool(piece) || ChatTable.read(piece) != nil }
+
+    private static func joins(_ previous: String, _ next: String) -> Bool {
+        let lastLine = previous.split(separator: "\n").last.map(String.init) ?? ""
+        let firstLine = next.split(separator: "\n").first.map(String.init) ?? ""
+        let ending = lastLine.trimmingCharacters(in: .whitespaces)
+        if previous.count < 20 || ending.hasSuffix(":") || ending.hasSuffix("：") || ending.hasPrefix("#") { return true }
+        // A list with empty lines between its items, an item's indented continuation, a quote that goes on.
+        if firstLine.hasPrefix("  ") || firstLine.hasPrefix("\t") { return true }
+        if listed(lastLine) && listed(firstLine) { return true }
+        return ending.hasPrefix(">") && firstLine.hasPrefix(">")
+    }
+
+    private static func listed(_ line: String) -> Bool {
+        line.range(of: #"^\s*([-*+•]|\d+[.)、])\s"#, options: .regularExpression) != nil
+    }
+
+    /// The emoji when a whole reply is one emoji and nothing else (Pallas's reaction to the message before it).
+    static func loneEmoji(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count == 1, let first = trimmed.unicodeScalars.first else { return nil }
+        let scalars = trimmed.unicodeScalars
+        // A plain digit, # or * is an emoji scalar too; it counts only with the emoji style or a keycap after it.
+        let pictured = first.properties.isEmojiPresentation
+            || (first.properties.isEmoji && (scalars.count > 1 || first.value > 0x238C))
+        return pictured ? trimmed : nil
+    }
+}
+
 struct MessageBubble: View {
     let text: String
     let outgoing: Bool
@@ -15,7 +108,11 @@ struct MessageBubble: View {
     var forget: (() -> Void)?
     /// 重新回答 stays in this conversation (the main conversation) instead of opening a new one.
     var retryInPlace = false
-    /// No longer drawn: every message's actions are in its long-press menu (回复, 复制, 选择文字, 分享 first).
+    /// Whether 重新回答 / 另开对话 / 编辑后重发 / 别记这段 can be done right now, asked when the menu opens: the closures
+    /// above stay while a reply runs, so a reply starting or ending does not draw every message again.
+    var offered: ((Offer) -> Bool)? = nil
+    enum Offer { case retry, fork, edit, forget }
+    /// No longer drawn: every message's actions are in the edit menu of a long press (the Mac's right-click menu).
     var showActions = true
     var readOnly = false
     /// The turn footnote at the action row's right end.
@@ -26,13 +123,18 @@ struct MessageBubble: View {
     var busy = false
     /// 正在流式写出的回复：逐字显现。
     var live = false
+    /// It has just come, whole, where someone was answering (a room): it opens from the three dots.
+    var arrives = false
     /// The side conversation this message was brought back from (带回主对话): a line above its text.
     var broughtFrom: String? = nil
-    /// The emoji the person put on this message, on its corner; and how to put one on (the long-press menu's row).
+    /// What this message answers, in one line above it; a tap goes to the message it is from.
+    var answers: String? = nil
+    var openAnswered: (() -> Void)? = nil
+    /// The emoji the person put on this message, on its corner; and how to put one on (表情 in the long-press edit menu).
     var reaction: String? = nil
+    /// The reaction is Pallas's (a reply that was one emoji), not the person's own.
+    var reactionByPallas = false
     var react: ((String) -> Void)? = nil
-    /// 逐字显现推进时（列表跟随到底部）。
-    var onReveal: (() -> Void)?
     @Environment(\.showChatBrowser) private var showBrowser
     private struct SelectionPage: Identifiable {
         let id = UUID()
@@ -41,35 +143,68 @@ struct MessageBubble: View {
     @State private var selectionPage: SelectionPage?
     @State private var quoteFromPage: String?
 
+    /// What follows the last piece of an answer.
+    @ViewBuilder private var ending: some View {
+        if interrupted {
+            Label("已中断", systemImage: "stop.circle").font(.caption).foregroundStyle(ChatColors.muted)
+        }
+        // A page of this phone's own (a plugin's install page) is what the reply asks
+        // the person to open: a button they can see, not a run of digits mid-sentence.
+        if !live, let showBrowser {
+            let pages = BrowserRoute.localPages(in: text)
+            ForEach(pages.indices, id: \.self) { index in
+                Button { showBrowser(pages[index]) } label: {
+                    Label(pages.count > 1 ? String(localized: "打开页面 \(index + 1)") : String(localized: "打开页面"),
+                          systemImage: "safari")
+                        .font(.subheadline.weight(.semibold)).padding(.horizontal, 14).padding(.vertical, 6).frame(minHeight: 40)
+                        .background(ChatColors.chip, in: Capsule())
+                }.buttonStyle(.pressable).foregroundStyle(Color.accentColor)
+                    .accessibilityIdentifier("openLocalPage-\(index)")
+            }
+        }
+    }
+
     var body: some View {
+        let _ = FrameTiming.count("bubble.body")
         VStack(alignment: .leading, spacing: 3) {
             Group {
                 if outgoing {
-                    ChatQuestion(text: text, font: font, broughtFrom: broughtFrom)
+                    VStack(alignment: .trailing, spacing: 4) {
+                        if let answers { AnsweredLine(text: answers, open: openAnswered) }
+                        ChatQuestion(text: text, font: font, broughtFrom: broughtFrom, flies: true)
+                    }
                 } else {
                     // Pallas's words sit in a bubble too: the card colour, the user bubble's radius.
+                    // Each paragraph Pallas writes is a message of its own; the one being written grows in the last.
+                    let pieces = AnswerPieces.split(text, live: live)
+                    let lines = arrives ? pieces.map { max(1, $0.count / 20) } : []
+                    VStack(alignment: .leading, spacing: 4) {
+                    ForEach(pieces.indices, id: \.self) { index in
+                    let last = index == pieces.count - 1
+                    let delay = arrives ? 0.045 * Double(lines[..<index].reduce(0, +)) + (index > 0 ? 0.12 : 0) : 0
+                    if AnswerPieces.isTool(pieces[index]) {
+                        ChatAnswer(text: pieces[index], font: font).padding(.trailing, -28)
+                        if last { ending.padding(.horizontal, 14) }
+                    } else if let table = ChatTable.read(pieces[index]) {
+                        AnswerTable(title: table.title, rows: table.rows).font(font).padding(.trailing, -28)
+                            .modifier(ArrivingPiece(.bubble, plays: arrives, first: index == 0, delay: delay, lines: 1))
+                        if last { ending.padding(.horizontal, 14) }
+                    } else {
                     VStack(alignment: .leading, spacing: 6) {
-                        StreamingAnswer(text: text, font: font, live: live, onReveal: onReveal)
-                        if interrupted {
-                            Label("已中断", systemImage: "stop.circle").font(.caption).foregroundStyle(ChatColors.muted)
-                        }
-                        // A page of this phone's own (a plugin's install page) is what the reply asks
-                        // the person to open: a button they can see, not a run of digits mid-sentence.
-                        if !live, let showBrowser {
-                            let pages = BrowserRoute.localPages(in: text)
-                            ForEach(pages.indices, id: \.self) { index in
-                                Button { showBrowser(pages[index]) } label: {
-                                    Label(pages.count > 1 ? String(localized: "打开页面 \(index + 1)") : String(localized: "打开页面"),
-                                          systemImage: "safari")
-                                        .font(.subheadline.weight(.semibold)).padding(.horizontal, 14).frame(height: 40)
-                                        .background(ChatColors.chip, in: Capsule())
-                                }.buttonStyle(.pressable).foregroundStyle(Color.accentColor)
-                                    .accessibilityIdentifier("openLocalPage-\(index)")
-                            }
-                        }
+                        StreamingAnswer(text: pieces[index], font: font, live: live && last, opening: index == 0)
+                        if last { ending }
                     }
+                    .modifier(ArrivingPiece(.words, plays: arrives, first: index == 0, delay: delay, lines: arrives ? lines[index] : 1))
                     .padding(.horizontal, 14).padding(.vertical, 9)
-                    .background(ChatColors.chip, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .background(ChatColors.said, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    // The whole bubble takes the swipe, not only its words: beside them it went to the sidebar.
+                    .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .modifier(ArrivingPiece(.bubble, plays: arrives, first: index == 0, delay: delay, lines: 1))
+                    .modifier(PressShrink())
+                    .accessibilityIdentifier("answerPiece-\(index)")
+                    }
+                    }
+                    }
                     .padding(.trailing, 28)
                     .environment(\.openURL, OpenURLAction { url in
                         if InAppPluginLinks.shared.take(url) { return .handled }
@@ -80,35 +215,29 @@ struct MessageBubble: View {
                     })
                 }
             }.foregroundStyle(ChatColors.ink)
-                // A long press opens the message's menu (复制, 选择文字, 引用 …), as people expect; picking words out is
-                // 选择文字 in that menu, not the press itself.
-                .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .contextMenu { menu }
                 // The person's emoji sits on the bubble's lower corner, the outer one.
                 .overlay(alignment: outgoing ? .bottomLeading : .bottomTrailing) {
                 }
                 .padding(.bottom, reaction == nil ? 0 : 10)
                 .animation(Motion.std(Motion.quick), value: reaction)
         }
-        #if os(iOS)
-        // No in-place text selection in the bubble: it would take the long press before the menu.
-        .environment(\.chatTextActions, nil)
-        #endif
+        // As Muse's: a long press selects the words where they are and the system's edit menu opens beside them
+        // (拷贝, 全选 …); nothing lifts or zooms. What the old long-press menu held follows in that edit menu.
+        .environment(\.chatTextActions, textActions)
+        .modifier(SwipeToReply(reply: readOnly || quote == nil ? nil : { quote?(text) }))
         .frame(maxWidth: .infinity, alignment: outgoing ? .trailing : .leading)
+        // A ❤️ put on the message here and now (by the person, or Pallas's own) beats, as Telegram's does.
+        .onChange(of: reaction) { _, now in if now == "❤️" { Heartbeat.play() } }
         .sheet(item: $selectionPage, onDismiss: {
             if let excerpt = quoteFromPage { quoteFromPage = nil; quote?(excerpt) }
         }) { page in
             NavigationStack {
                 Group {
-                    #if os(iOS)
                     ChatSelectionText(lines: [.init(text: page.text, style: .literal)], scrolls: true)
                         .environment(\.chatTextActions, ChatTextActions(quote: readOnly || quote == nil ? nil : {
                             quoteFromPage = $0
                             selectionPage = nil
                         }))
-                    #else
-                    SelectableMessage(text: page.text)
-                    #endif
                 }
                 .navigationTitle("选择文字").inlineNavigationTitle()
                 .toolbar { Button("完成") { selectionPage = nil } }
@@ -118,6 +247,39 @@ struct MessageBubble: View {
 
     private func selectMessage() { selectionPage = SelectionPage(text: text) }
 
+    private var textActions: ChatTextActions {
+        ChatTextActions(quote: readOnly ? nil : quote, selectMessage: selectMessage) { context in
+            AnyView(menuCard(context))
+        }
+    }
+
+    /// The long-press menu beside the finger, as Muse's: the emoji row, then 回复 / 复制 (the whole message) /
+    /// 选择文字 (pick words out where they are) / 分享, then what only some messages have.
+    private func menuCard(_ context: ChatTextActions.MenuContext) -> MessageMenuCard {
+        typealias Item = MessageMenuCard.Item
+        let text = text
+        var first: [Item] = []
+        if !readOnly, let quote { first.append(Item(id: "messageReply", title: String(localized: "回复"), symbol: "arrowshape.turn.up.left") { context.run { quote(text) } }) }
+        let copied = outgoing ? text : ChatAnswer.plainText(text)
+        first.append(Item(id: "复制", title: String(localized: "复制"), symbol: "doc.on.doc") { context.run { PlatformPasteboard.copy(copied) } })
+        first.append(Item(id: "messageSelect", title: String(localized: "选择文字"), symbol: "selection.pin.in.out", run: context.selectHere))
+        if !outgoing && !readOnly { first.append(Item(id: "分享", title: String(localized: "分享"), symbol: "square.and.arrow.up") { context.run(share) }) }
+        var second: [Item] = []
+        if let bring, !outgoing { second.append(Item(id: "带回主对话", title: String(localized: "带回主对话"), symbol: "arrow.uturn.backward") { context.run(bring) }) }
+        let now = { (offer: Offer) in offered?(offer) ?? true }
+        if let retry, !outgoing, now(.retry) {
+            let title = retryInPlace ? String(localized: "重新回答") : String(localized: "在新对话里重新回答")
+            second.append(Item(id: title, title: title, symbol: "arrow.clockwise") { context.run(retry) })
+        }
+        if let fork, !outgoing, now(.fork) { second.append(Item(id: "从这里另开对话", title: String(localized: "从这里另开对话"), symbol: "arrow.triangle.branch") { context.run(fork) }) }
+        if let edit, outgoing, now(.edit) { second.append(Item(id: "编辑后重发", title: String(localized: "编辑后重发"), symbol: "square.and.pencil") { context.run(edit) }) }
+        if let forget, outgoing, now(.forget) { second.append(Item(id: "别记这段", title: String(localized: "别记这段"), symbol: "brain") { context.run(forget) }) }
+        var emoji: [String] = []
+        var react: ((String) -> Void)?
+        return MessageMenuCard(emoji: emoji, current: reaction, react: react, sections: [first, second].filter { !$0.isEmpty })
+    }
+
+    /// The Mac's right-click menu. On iOS the same actions are in the edit menu of a long press.
     @ViewBuilder private var menu: some View {
         // A row of emoji first, as Muse's: one tap puts it on the message's corner (again takes it off).
         // A long press is the one way to act on a message: 回复, 复制, 选择文字, 分享, then what only some messages have.
@@ -135,56 +297,144 @@ struct MessageBubble: View {
         }
         Section {
             if let bring, !outgoing { Button(action: bring) { Label("带回主对话", systemImage: "arrow.uturn.backward") } }
-            if let retry, !outgoing { Button(action: retry) { Label(retryInPlace ? "重新回答" : "在新对话里重新回答", systemImage: "arrow.clockwise") } }
-            if let fork, !outgoing { Button(action: fork) { Label("从这里另开对话", systemImage: "arrow.triangle.branch") } }
-            if let edit, outgoing { Button(action: edit) { Label("编辑后重发", systemImage: "square.and.pencil") } }
-            if let forget, outgoing { Button(action: forget) { Label("别记这段", systemImage: "brain") } }
+            if let retry, !outgoing, offered?(.retry) ?? true { Button(action: retry) { Label(retryInPlace ? "重新回答" : "在新对话里重新回答", systemImage: "arrow.clockwise") } }
+            if let fork, !outgoing, offered?(.fork) ?? true { Button(action: fork) { Label("从这里另开对话", systemImage: "arrow.triangle.branch") } }
+            if let edit, outgoing, offered?(.edit) ?? true { Button(action: edit) { Label("编辑后重发", systemImage: "square.and.pencil") } }
+            if let forget, outgoing, offered?(.forget) ?? true { Button(action: forget) { Label("别记这段", systemImage: "brain") } }
         }
     }
 }
 
-#if os(macOS)
-private struct SelectableMessage: View {
-    let text: String
-    var body: some View {
-        ScrollView {
-            Text(verbatim: text).textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading).padding()
+/// A message's long-press menu, in a popover beside the finger: nothing lifts, zooms or dims behind it.
+struct MessageMenuCard: View {
+    struct Item: Identifiable {
+        let id: String
+        let title: String
+        let symbol: String
+        let run: () -> Void
+    }
+
+    let emoji: [String]
+    let current: String?
+    let react: ((String) -> Void)?
+    let sections: [[Item]]
+    @ScaledMetric(relativeTo: .body) private var width: CGFloat = 280
+
+    private struct RowStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label.background(configuration.isPressed ? ChatColors.ink.opacity(0.08) : .clear)
         }
-        .frame(minWidth: 460, minHeight: 320)
+    }
+
+    var body: some View {
+        // Large text can make it taller than the screen: it scrolls then.
+        ScrollView { rows }.scrollBounceBehavior(.basedOnSize).frame(width: min(340, max(280, width)))
+            .foregroundStyle(ChatColors.ink)
+    }
+
+    private var rows: some View {
+        VStack(spacing: 0) {
+            if let react, !emoji.isEmpty {
+                HStack(spacing: 2) {
+                    ForEach(emoji, id: \.self) { choice in
+                        Button { react(choice) } label: {
+                            Text(verbatim: choice).font(.system(size: 26))
+                                .frame(width: 42, height: 46)
+                                .background(choice == current ? ChatColors.chip : .clear, in: Circle())
+                        }
+                        .buttonStyle(.pressable)
+                        .accessibilityLabel(choice).accessibilityIdentifier("react-" + choice)
+                    }
+                }
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                if !sections.isEmpty { Divider() }
+            }
+            ForEach(sections.indices, id: \.self) { index in
+                if index > 0 { ChatColors.ink.opacity(0.06).frame(height: 8) }
+                ForEach(sections[index]) { item in
+                    Button(action: item.run) {
+                        HStack {
+                            Text(verbatim: item.title)
+                            Spacer(minLength: 16)
+                            Image(systemName: item.symbol).frame(minWidth: 24)
+                        }
+                        .font(.body).multilineTextAlignment(.leading).padding(.horizontal, 16).padding(.vertical, 8).frame(minHeight: 46)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(RowStyle())
+                    .accessibilityIdentifier(item.id)
+                    if item.id != sections[index].last?.id { Divider().padding(.leading, 16) }
+                }
+            }
+        }
     }
 }
-#endif
+
+/// 「这句回的是哪句」: its first line, tied to the bubble under it by a small bend.
+private struct AnsweredLine: View {
+    let text: String
+    let open: (() -> Void)?
+
+    var body: some View {
+        Button { open?() } label: {
+            HStack(alignment: .bottom, spacing: 5) {
+                Text(verbatim: text).font(.footnote).foregroundStyle(ChatColors.muted).lineLimit(1)
+                Bend().stroke(ChatColors.muted.opacity(0.5), style: StrokeStyle(lineWidth: 1.8, lineCap: .round)).frame(width: 9, height: 9)
+            }
+            .frame(minHeight: 26).contentShape(Rectangle())
+        }
+        .buttonStyle(.pressable).disabled(open == nil)
+        .padding(.leading, 72).padding(.trailing, 14)
+        .accessibilityLabel("引用").accessibilityValue(Text(verbatim: text)).accessibilityIdentifier("answeredLine")
+    }
+
+    private struct Bend: Shape {
+        func path(in rect: CGRect) -> Path {
+            var path = Path()
+            path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+            path.addQuadCurve(to: CGPoint(x: rect.maxX, y: rect.maxY), control: CGPoint(x: rect.maxX, y: rect.minY))
+            return path
+        }
+    }
+}
 
 struct ChatQuestion: View {
     let text: String
     let font: Font
     var broughtFrom: String? = nil
-    #if os(iOS)
+    /// Just sent, it comes out of the composer.
+    var flies = false
     @Environment(\.chatTextActions) private var selection
-    #endif
     private var label: some View { Text(verbatim: text).font(font).lineSpacing(3).padding(.horizontal, 16).padding(.vertical, 9) }
     @ViewBuilder private var content: some View {
-        #if os(iOS)
         if selection != nil {
             ChatSelectionText(lines: [.init(text: text, style: .literal)], insets: .init(top: 9, left: 16, bottom: 9, right: 16))
         } else { label }
-        #else
-        label
-        #endif
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let broughtFrom {
-                Label(String(localized: "从旁聊「\(broughtFrom)」带回"), systemImage: "arrow.uturn.backward")
+                Label(String(localized: "从对话「\(broughtFrom)」带回"), systemImage: "arrow.uturn.backward")
                     .font(.caption.weight(.semibold)).foregroundStyle(ChatColors.muted).lineLimit(1)
                     .padding(.horizontal, 16).padding(.top, 9).padding(.bottom, -5)
             }
             content
         }
         .background(ChatColors.user.opacity(0.9), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .modifier(FlightIfSent(text: text, font: font, on: flies && broughtFrom == nil))
+        .modifier(PressShrink())
         .padding(.leading, 44)
+    }
+}
+
+private struct FlightIfSent: ViewModifier {
+    let text: String
+    let font: Font
+    let on: Bool
+    func body(content: Content) -> some View {
+        if on { content.modifier(SendFlightEffect(text: text, font: font)) } else { content }
     }
 }
 
@@ -192,10 +442,9 @@ struct ChatAnswer: View {
     let text: String
     let font: Font
     var textColor = ChatColors.ink
-    #if os(iOS)
     @Environment(\.chatTextActions) private var selection
     @Environment(\.answerTailFade) private var tailFade
-    #endif
+    @Environment(\.answerReveal) private var reveal
 
     @State private var document = ParsedDocument()
     @AppStorage("chatTypeSize") private var chatSize = ChatTypeSize.standard
@@ -241,17 +490,53 @@ struct ChatAnswer: View {
         }
     }
 
+    /// What 复制 puts on the clipboard: the words as they read, without Markdown's marks (**, #, link targets);
+    /// code as written, list markers kept, table cells split by tabs.
+    static func plainText(_ text: String) -> String {
+        func inline(_ value: String) -> String {
+            AnswerInline.parse(value).map { String($0.characters) } ?? value
+        }
+        var out = ""
+        var previousWasItem = false
+        for block in parse(text) {
+            var piece: String?
+            var isItem = false
+            switch block {
+            case .paragraph(let value), .quote(let value, _): piece = inline(value)
+            case .heading(_, let value): piece = inline(value)
+            case .item(let marker, let value, let depth):
+                piece = String(repeating: "  ", count: depth) + marker + " " + inline(value)
+                isItem = true
+            case .code(let value, _), .math(let value): piece = value
+            case .table(let rows): piece = rows.map { $0.map(inline).joined(separator: "\t") }.joined(separator: "\n")
+            case .image(_, let caption): piece = caption.isEmpty ? nil : caption
+            case .visual(let value, _), .app(_, let value, _): piece = value
+            case .card: continue
+            case .rule: piece = nil
+            }
+            guard let piece, !piece.isEmpty else { continue }
+            if !out.isEmpty { out += isItem && previousWasItem ? "\n" : "\n\n" }
+            out += piece
+            previousWasItem = isItem
+        }
+        return out.isEmpty ? text : out
+    }
+
     fileprivate enum Block {
         case paragraph(String), heading(Int, String), item(String, String, Int), code(String, String?), table([[String]])
-        case quote(String, Callout?), rule, math(String), image(URL, String)
+        case quote(String, Callout?), rule, math(String), image(ReplyPictureSource, String)
         /// A ```visual block, and whether its closing fence has arrived.
         case visual(String, Bool)
         /// A ```app block: the app's name (after the tag), its page, and whether its closing fence has arrived.
         case app(String, String, Bool)
+        /// A ```card block: its JSON, and whether its closing fence has arrived.
+        case card(String, Bool)
     }
 
-    /// `![说明](https://…)` in a line: the text around it and the pictures, in order. Nil without a web picture.
-    private static let picturePattern = try! NSRegularExpression(pattern: #"(!\[([^\]]*)\]\(<?(https?://[^\s)>]+)>?(?:\s+"[^"]*")?\))"#)
+    /// `![说明](https://…)` or `![说明](<文件夹/图 1.png>)` in a line: the text around it and the pictures, in order.
+    /// Nil without a picture that can be shown.
+    private static let picturePattern = try! NSRegularExpression(
+        pattern: #"!\[([^\]]*)\]\((?:<([^<>]+)>|((?:[^\s<>()]|\([^\s<>()]*\))+))(?:\s+"[^"]*")?\)"#)
     private static let codeSpanPattern = try! NSRegularExpression(pattern: #"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)"#)
 
     fileprivate static func pictures(in line: String) -> [Block]? {
@@ -270,20 +555,31 @@ struct ChatAnswer: View {
             if !piece.isEmpty { parts.append(.paragraph(piece)) }
         }
         for match in found {
-            guard let url = URL(string: whole.substring(with: match.range(at: 3))) else { continue }
+            let place = match.range(at: 2).location == NSNotFound ? match.range(at: 3) : match.range(at: 2)
+            guard let source = ReplyPictureSource(whole.substring(with: place)) else { continue }
             text(upTo: match.range.location)
-            parts.append(.image(url, whole.substring(with: match.range(at: 2))))
+            parts.append(.image(source, whole.substring(with: match.range(at: 1))))
             from = match.range.location + match.range.length
         }
+        guard from > 0 else { return nil }
         text(upTo: whole.length)
+        // A picture that is a list's item: its bullet or number alone says nothing.
+        if case .paragraph(let first)? = parts.first, ["-", "*", "+"].contains(first) || (first.last == "." && Int(first.dropLast()) != nil) {
+            parts.removeFirst()
+        }
         return parts
     }
 
-    /// The name after the tag of a ```app fence (`app 五子棋` → 五子棋); nil without one. Same rule as the engine's.
-    fileprivate static func appName(_ info: String) -> String? {
+    /// The name and the page of a ```app block: the name stands after the tag (`app 五子棋` → 五子棋) or on the line under the fence; nil without
+    /// either. A lone line is no name: it is the path of a page. Same rule as the engine's.
+    nonisolated static func app(_ info: String, _ body: [String]) -> (name: String, source: String)? {
         let parts = info.split(whereSeparator: \.isWhitespace)
-        guard parts.count > 1 else { return nil }
-        return parts.dropFirst().joined(separator: " ")
+        if parts.count > 1 { return (parts.dropFirst().joined(separator: " "), body.joined(separator: "\n")) }
+        func blank(_ line: String) -> Bool { line.allSatisfy(\.isWhitespace) }
+        guard let at = body.firstIndex(where: { !blank($0) }) else { return nil }
+        let first = body[at].trimmingCharacters(in: .whitespaces), rest = body[(at + 1)...]
+        guard first.count <= 60, !first.hasPrefix("<"), rest.contains(where: { !blank($0) }) else { return nil }
+        return (first, rest.joined(separator: "\n"))
     }
 
     fileprivate static func parse(_ text: String, checkpoint: ((String, Int) -> Void)? = nil) -> [Block] {
@@ -297,7 +593,8 @@ struct ChatAnswer: View {
             guard !lines.isEmpty else { return }
             let value = lines.joined(separator: "\n")
             if inCode, language?.lowercased() == "visual" { result.append(.visual(value, closed)) }
-            else if inCode, language?.lowercased() == "app", let name = Self.appName(info) { result.append(.app(name, value, closed)) }
+            else if inCode, language?.lowercased() == "app", let app = Self.app(info, lines) { result.append(.app(app.name, app.source, closed)) }
+            else if inCode, language?.lowercased() == "card" { result.append(.card(value, closed)) }
             else { result.append(inCode ? .code(value, language) : .paragraph(value)) }
             lines.removeAll(keepingCapacity: true)
         }
@@ -403,11 +700,10 @@ struct ChatAnswer: View {
     }
 
     /// Text with formulas goes through the formula renderer; the rest stays plain Text.
-    @ViewBuilder fileprivate static func inline(_ value: String) -> some View {
+    @ViewBuilder static func inline(_ value: String) -> some View {
         if value.contains("$") || value.contains("\\(") { MathInlineText(markdown: value) } else { AnswerInline.text(value) }
     }
 
-    #if os(iOS)
     fileprivate static func hasFormula(_ text: String) -> Bool {
         guard text.contains("$") || text.contains("\\(") else { return false }
         return MathText.pieces(text).contains { if case .math = $0 { return true }; return false }
@@ -437,12 +733,11 @@ struct ChatAnswer: View {
         }
         return groups
     }
-    #endif
 
     var body: some View {
+        let _ = FrameTiming.count("answer.body")
         let content = document.blocks(for: text)
         VStack(alignment: .leading, spacing: 8) {
-            #if os(iOS)
             if let selection {
                 ForEach(Self.selectionGroups(content)) { group in
                     if group.lines.isEmpty {
@@ -455,16 +750,17 @@ struct ChatAnswer: View {
                         default: block(special, at: group.id, last: group.id == content.count - 1)
                         }
                     } else {
-                        ChatSelectionText(lines: group.lines, color: textColor,
-                                          fadingTail: group.id + group.lines.count == content.count ? tailFade : 0)
+                        let tail = group.id + group.lines.count == content.count
+                        RevealedText(sink: tail ? reveal?.sink : nil) {
+                            ChatSelectionText(lines: group.lines, color: textColor,
+                                              fadingTail: tail ? tailFade : 0,
+                                              reveal: tail ? reveal : nil, sole: tail && group.id == 0)
+                        }
                     }
                 }
             } else {
                 ForEach(content.indices, id: \.self) { i in block(content[i], at: i, last: i == content.count - 1) }
             }
-            #else
-            ForEach(content.indices, id: \.self) { i in block(content[i], at: i, last: i == content.count - 1) }
-            #endif
         }.font(font).lineSpacing(6)
     }
 
@@ -483,6 +779,8 @@ struct ChatAnswer: View {
             CodeBlockView(code: source, language: "visual", font: font)
         case .app(_, let source, _):
             CodeBlockView(code: source, language: "app", font: font)
+        case .card(let source, _):
+            CodeBlockView(code: source, language: "json", font: font)
         case .code(let code, let language) where language?.lowercased() == "mermaid":
             DiagramBlockView(source: code, font: font)
         case .code(let code, let language):
@@ -495,87 +793,9 @@ struct ChatAnswer: View {
             QuoteBlock(text: value, callout: callout, font: font)
         case .rule:
             Divider().overlay(ChatColors.line).padding(.vertical, 4)
-        case .image(let url, let label):
-            AnswerPicture(url: url, label: label)
+        case .image(let source, let label):
+            AnswerPicture(source: source, label: label)
         }
-    }
-}
-
-/// A picture the reply links to: loaded from the web; tapped, it opens full screen out of its place.
-private struct AnswerPicture: View {
-    let url: URL
-    let label: String
-    @State private var image: PlatformImage?
-    @State private var failed = false
-    @State private var open = false
-    @State private var place = CGRect.zero
-    @State private var id = UUID()
-    @Environment(\.openURL) private var openURL
-    #if os(iOS)
-    @ObservedObject private var viewer = PictureViewer.shared
-    #endif
-
-    private var title: String { label.isEmpty ? String(localized: "图片") : label }
-
-    var body: some View {
-        Group {
-            if let image {
-                Button { show(image) } label: {
-                    // Rounded on the picture itself, which may be narrower than the column.
-                    Image(platformImage: image).resizable().scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { place = $0 }
-                        #if os(iOS)
-                        .opacity(viewer.shown?.id == id ? 0 : 1)
-                        .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .contextMenu { PictureMenuItems(image: image, title: title, load: { try await Self.bytes(url) }) } preview: { Image(platformImage: image).resizable().scaledToFit() }
-                        #endif
-                        .frame(maxWidth: .infinity, maxHeight: 360, alignment: .leading)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("查看图片").accessibilityValue(label)
-            } else if failed {
-                Button { openURL(url) } label: {
-                    Label(label.isEmpty ? url.host() ?? url.absoluteString : label, systemImage: "photo")
-                        .font(.subheadline).foregroundStyle(Color.accentColor)
-                }.buttonStyle(.plain)
-            } else {
-                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(ChatColors.chip)
-                    .frame(width: 240, height: 180)
-                    .overlay { ProgressView() }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityLabel("读取图片")
-            }
-        }
-        .task(id: url) {
-            image = nil; failed = false
-            do {
-                let bytes = try await Self.bytes(url)
-                guard let picture = await HostImage.thumbnail(bytes, maxPixels: 1200), !Task.isCancelled else { throw CancellationError() }
-                withAnimation(Motion.std(Motion.standard)) { image = picture }
-            } catch { if !Task.isCancelled { failed = true } }
-        }
-        #if os(macOS)
-        .sheet(isPresented: $open) {
-            AttachmentPreview(title: title, dimensions: "", thumbnail: image) {
-                try await Self.bytes(url)
-            }.frame(minWidth: 460, minHeight: 340)
-        }
-        #endif
-    }
-
-    private static func bytes(_ url: URL) async throws -> Data {
-        let (data, result) = try await Harness.boundedResponse(.shared, URLRequest(url: url), limit: 32 * 1024 * 1024)
-        guard let response = result as? HTTPURLResponse, (200..<300).contains(response.statusCode) else { throw URLError(.badServerResponse) }
-        return data
-    }
-
-    private func show(_ image: PlatformImage) {
-        #if os(iOS)
-        PictureViewer.shared.show(image, title: title, from: place, id: id) { try await Self.bytes(url) }
-        #else
-        open = true
-        #endif
     }
 }
 
@@ -608,24 +828,18 @@ struct CodeBlockView: View {
     let font: Font
     @State private var wrap = false
     @State private var copied = false
-    #if os(iOS)
     @Environment(\.chatTextActions) private var selection
-    #endif
 
     @ViewBuilder private var codeText: some View {
-        #if os(iOS)
         if selection != nil { ChatSelectionText(lines: [.init(text: code, style: .code)]) }
         else { Text(verbatim: code).font(font.monospaced()).textSelection(.enabled) }
-        #else
-        Text(verbatim: code).font(font.monospaced()).textSelection(.enabled)
-        #endif
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 4) {
                 Text(verbatim: language?.isEmpty == false ? language! : "text")
-                    .font(.system(size: 12, design: .monospaced)).foregroundStyle(ChatColors.muted).lineLimit(1)
+                    .scaledFont(12, design: .monospaced).foregroundStyle(ChatColors.muted).lineLimit(1)
                 Spacer(minLength: 8)
                 Button { wrap.toggle() } label: {
                     Image(systemName: "text.word.spacing").font(.system(size: 12))
@@ -638,11 +852,13 @@ struct CodeBlockView: View {
                 } label: {
                     Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
                         .font(.caption).foregroundStyle(copied ? Color.accentColor : ChatColors.muted)
-                        .padding(.horizontal, 6).frame(height: 28)
+                        .padding(.horizontal, 6).padding(.vertical, 4).frame(minHeight: 28)
                 }.buttonStyle(.plain).accessibilityLabel(copied ? "已复制" : "复制代码")
             }
             .padding(.leading, 12).padding(.trailing, 4)
-            .background(ChatColors.muted.opacity(0.08))
+            // One line with the language and its keys: it stops growing before they push each other out.
+            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+            .background(ChatColors.wash.opacity(0.08))
             Group {
                 if wrap {
                     codeText.frame(maxWidth: .infinity, alignment: .leading).padding(12)
@@ -653,39 +869,9 @@ struct CodeBlockView: View {
                 }
             }.font(font.monospaced())
         }
-        .background(ChatColors.chip, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(ChatColors.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ChatColors.line, lineWidth: 0.5))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-    }
-}
-
-/// How chat tables are tinted, stored by raw value in tableTint.
-enum ChatTableTint: String, CaseIterable, Identifiable {
-    case follow, fill, none
-    var id: Self { self }
-
-    var title: String {
-        switch self {
-        case .follow: String(localized: "跟随主题")
-        case .fill: String(localized: "淡底整表")
-        case .none: String(localized: "无底色")
-        }
-    }
-
-    var surface: Color {
-        switch self {
-        case .follow: ChatColors.chip
-        case .fill: ChatColors.muted.opacity(0.09)
-        case .none: .clear
-        }
-    }
-
-    var header: Color {
-        switch self {
-        case .follow: Color.accentColor.opacity(0.12)
-        case .fill: ChatColors.muted.opacity(0.12)
-        case .none: .clear
-        }
     }
 }
 
@@ -715,6 +901,53 @@ enum ChatTable {
         return cells.isEmpty ? nil : cells
     }
 
+    /// Where the table that starts at `start` ends; nil when none does.
+    static func end(_ lines: [Substring], at start: Int) -> Int? {
+        guard start + 1 < lines.count, let header = cells(String(lines[start])), divides(String(lines[start + 1]), columns: header.count) else { return nil }
+        var end = start + 2
+        while end < lines.count, cells(String(lines[end])) != nil { end += 1 }
+        return end
+    }
+
+    /// A line that is a table's title when it stands right above one: a heading, or all of it bold.
+    static func title(_ line: some StringProtocol) -> String? {
+        let line = line.trimmingCharacters(in: .whitespaces)
+        guard line.count <= 48, !line.contains("\n") else { return nil }
+        let marks = line.prefix { $0 == "#" }.count
+        if (1...6).contains(marks), line.dropFirst(marks).first == " " { return clean(String(line.dropFirst(marks))) }
+        guard line.hasPrefix("**") else { return nil }
+        let bold = line.hasSuffix(":") || line.hasSuffix("：") ? String(line.dropLast()) : line
+        guard bold.hasSuffix("**"), bold.count > 4 else { return nil }
+        let inner = bold.dropFirst(2).dropLast(2)
+        return inner.contains("**") ? nil : clean(String(inner))
+    }
+
+    private static func clean(_ title: String) -> String? {
+        let title = title.replacingOccurrences(of: "**", with: "").trimmingCharacters(in: CharacterSet(charactersIn: " :：#"))
+        return title.isEmpty ? nil : title
+    }
+
+    /// A title still being written: marks without their words, or bold not closed yet.
+    static func titleBegins(_ line: String) -> Bool {
+        let line = line.trimmingCharacters(in: .whitespaces)
+        guard !line.isEmpty, line.count <= 48 else { return false }
+        return line.allSatisfy { $0 == "#" } || line == "*" || (line.hasPrefix("**") && !line.dropFirst(2).contains("**"))
+    }
+
+    /// A piece of an answer that is a table, perhaps with its title above.
+    static func read(_ piece: String) -> (title: String?, rows: [[String]])? {
+        guard piece.contains("|") else { return nil }
+        let lines = piece.split(separator: "\n", omittingEmptySubsequences: false)
+        var start = 0, heading: String?
+        if end(lines, at: 0) == nil {
+            guard let first = lines.first, let title = title(first) else { return nil }
+            heading = title; start = 1
+        }
+        guard let end = end(lines, at: start), end == lines.count, let header = cells(String(lines[start])) else { return nil }
+        let rows = lines[(start + 2)..<end].compactMap { cells(String($0)) }
+        return (heading, [header] + rows.map { Array($0.prefix(header.count)) + Array(repeating: "", count: max(0, header.count - $0.count)) })
+    }
+
     static func divides(_ line: String, columns: Int) -> Bool {
         guard let cells = cells(line), cells.count == columns else { return false }
         return cells.allSatisfy { value in
@@ -726,89 +959,164 @@ enum ChatTable {
     }
 }
 
-private struct AnswerTable: View {
+/// A table in an answer, a card of its own: as wide as its words need, the head in small grey, a line between the rows
+/// and none under the last. Words that are too long go on a second line; with more columns than fit it scrolls sideways.
+struct AnswerTable: View {
+    var title: String? = nil
     let rows: [[String]]
-    @AppStorage("tableTint") private var tint = ChatTableTint.follow
-    #if os(iOS)
+    /// On a page rather than in the chat: no card around it, and as wide as the page.
+    var plain = false
     @Environment(\.chatTextActions) private var selection
-    #endif
+    /// Columns out of sight on the right: the edge fades there.
+    @State private var more = true
+    private static let gap: CGFloat = 22
+    private var edge: CGFloat { plain ? 0 : 16 }
 
     @ViewBuilder private func cell(_ text: String, header: Bool) -> some View {
-        #if os(iOS)
+        if let parts = ChatAnswer.pictures(in: text) {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(parts.indices, id: \.self) { index in
+                    switch parts[index] {
+                    case .image(let source, let label): AnswerPicture(source: source, label: label, small: true)
+                    case .paragraph(let value): words(value, header: header)
+                    default: EmptyView()
+                    }
+                }
+            }
+        } else { words(text, header: header) }
+    }
+
+    @ViewBuilder private func words(_ text: String, header: Bool) -> some View {
         if let selection {
             if ChatAnswer.hasFormula(text) {
-                ChatAnswer.inline(text).fontWeight(header ? .semibold : .regular)
+                ChatAnswer.inline(text).foregroundStyle(header ? ChatColors.muted : ChatColors.ink)
                     .onLongPressGesture { selection.selectMessage?() }
             } else {
                 ChatSelectionText(lines: [.init(text: text, style: header ? .tableHeader : .body)])
             }
         } else {
-            ChatAnswer.inline(text).fontWeight(header ? .semibold : .regular).textSelection(.enabled)
+            ChatAnswer.inline(text).font(header ? .subheadline : nil).foregroundStyle(header ? ChatColors.muted : ChatColors.ink).textSelection(.enabled)
         }
-        #else
-        ChatAnswer.inline(text).fontWeight(header ? .semibold : .regular).textSelection(.enabled)
-        #endif
     }
 
-    var body: some View {
-        ScrollView(.horizontal) {
-            AnswerTableLayout(columns: rows.first?.count ?? 1) {
-                ForEach(rows.indices, id: \.self) { row in
-                    ForEach(rows[row].indices, id: \.self) { column in
-                        cell(rows[row][column], header: row == 0)
-                            .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 12).padding(.vertical, 8)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                            .clipped()
-                            .background(row == 0 ? tint.header : .clear)
-                            .overlay(alignment: .bottom) {
-                                if row < rows.count - 1 { Rectangle().fill(ChatColors.line).frame(height: 0.5) }
-                            }
-                    }
+    private func grid(scrolls: Bool) -> some View {
+        let columns = rows.first?.count ?? 1
+        return AnswerTableLayout(columns: columns, scrolls: scrolls, fills: plain) {
+            ForEach(rows.indices, id: \.self) { row in
+                ForEach(rows[row].indices, id: \.self) { column in
+                    cell(rows[row][column], header: row == 0)
+                        .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, column == 0 ? edge : Self.gap / 2)
+                        .padding(.trailing, column == columns - 1 ? edge : Self.gap / 2)
+                        .padding(.top, row == 0 ? (title == nil ? 14 : 8) : row == 1 ? 9 : 11)
+                        .padding(.bottom, row == rows.count - 1 ? 14 : row == 0 ? 0 : 11)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .overlay(alignment: .top) {
+                            if row > 1 { Rectangle().fill(ChatColors.line).frame(height: 0.5) }
+                        }
                 }
             }
         }
-        .background(tint.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ChatColors.line, lineWidth: 0.5))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .accessibilityIdentifier("horizontalAnswer")
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            if let title {
+                Group {
+                    if selection != nil, !ChatAnswer.hasFormula(title) { ChatSelectionText(lines: [.init(text: title, style: .heading(3))]) }
+                    else { ChatAnswer.inline(title).fontWeight(.semibold) }
+                }.padding(.horizontal, edge).padding(.top, 13).accessibilityAddTraits(.isHeader)
+            }
+            ViewThatFits(in: .horizontal) {
+                grid(scrolls: false)
+                ScrollView(.horizontal) { grid(scrolls: true) }
+                    .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.x + $0.containerSize.width < $0.contentSize.width - 8 } action: { more = $1 }
+                    .mask {
+                        HStack(spacing: 0) {
+                            Rectangle()
+                            LinearGradient(colors: [.black, .black.opacity(more ? 0 : 1)], startPoint: .leading, endPoint: .trailing).frame(width: 32)
+                        }
+                    }
+                    .accessibilityIdentifier("horizontalAnswer")
+            }
+        }
+        .background(plain ? .clear : ChatColors.chip, in: shape)
+        .overlay(shape.strokeBorder(plain ? .clear : ChatColors.line, lineWidth: 0.5))
+        .clipShape(RoundedRectangle(cornerRadius: plain ? 0 : 20, style: .continuous)).contentShape(shape)
     }
 }
 
-/// With an unconstrained horizontal scroll view, measure at the final column widths
-/// before laying out the rows. A cell's single-line ideal height can be much too small.
-private struct AnswerTableLayout: Layout {
+/// The columns side by side, each as wide as its longest cell. When that is wider than there is room for, the short
+/// ones keep their width and the long ones share the rest by how much is in them, so none runs on for many more lines
+/// than its neighbours. None goes below `least`; what still does not fit is for the one that `scrolls`.
+/// One that `fills` shares out what room is left over, too.
+/// Asked for its ideal width it says the narrowest it can be, so `ViewThatFits` knows when it cannot fit.
+struct AnswerTableLayout: Layout {
     let columns: Int
+    let scrolls: Bool
+    var fills = false
+    /// A column is not made narrower than this for want of room, nor wider than `most` when it scrolls.
+    private static let least: CGFloat = 92, most: CGFloat = 260
 
     struct Cache {
-        var widths: [CGFloat]
-        var heights: [CGFloat]
+        var natural: [CGFloat]
+        var widths: [CGFloat] = []
+        var heights: [CGFloat] = []
     }
 
     func makeCache(subviews: Subviews) -> Cache {
-        var widths = Array(repeating: CGFloat.zero, count: columns)
+        var natural = Array(repeating: CGFloat.zero, count: columns)
         for (index, cell) in subviews.enumerated() {
-            let column = index % columns
-            widths[column] = max(widths[column], min(320, cell.sizeThatFits(.unspecified).width))
+            natural[index % columns] = max(natural[index % columns], cell.sizeThatFits(.unspecified).width.rounded(.up))
         }
-        var heights = Array(repeating: CGFloat.zero, count: (subviews.count + columns - 1) / columns)
+        return Cache(natural: natural)
+    }
+
+    static func widths(_ natural: [CGFloat], in room: CGFloat?, scrolls: Bool) -> [CGFloat] {
+        if scrolls { return natural.map { min($0, most) } }
+        let narrow = natural.map { min($0, least) }
+        guard let room, room > narrow.reduce(0, +) else { return narrow }
+        guard room < natural.reduce(0, +) else { return natural }
+        var widths = natural, open = Array(natural.indices), left = room
+        // A column that fits in an even share of what is left keeps its width.
+        while case let small = open.filter({ natural[$0] <= left / CGFloat(open.count) }), !small.isEmpty {
+            left -= small.reduce(0) { $0 + natural[$1] }
+            open.removeAll { small.contains($0) }
+        }
+        // The rest by their length; one that would get less than `least` takes that, and the others share again.
+        while !open.isEmpty {
+            let all = open.reduce(0) { $0 + natural[$1] }
+            let short = open.filter { left * natural[$0] / all < least }
+            guard !short.isEmpty else { open.forEach { widths[$0] = (left * natural[$0] / all).rounded(.down) }; break }
+            short.forEach { widths[$0] = least }
+            left -= least * CGFloat(short.count)
+            open.removeAll { short.contains($0) }
+        }
+        return widths
+    }
+
+    private func measure(_ width: CGFloat?, _ subviews: Subviews, _ cache: inout Cache) {
+        var widths = Self.widths(cache.natural, in: width, scrolls: scrolls)
+        if fills, !scrolls, let width, width.isFinite, case let left = width - widths.reduce(0, +), left > 0 { widths = widths.map { $0 + (left / CGFloat(widths.count)).rounded(.down) } }
+        guard widths != cache.widths else { return }
+        cache.widths = widths
+        cache.heights = Array(repeating: 0, count: (subviews.count + columns - 1) / columns)
         for (index, cell) in subviews.enumerated() {
-            let row = index / columns
-            let size = cell.sizeThatFits(ProposedViewSize(width: widths[index % columns], height: nil))
-            heights[row] = max(heights[row], size.height)
+            cache.heights[index / columns] = max(cache.heights[index / columns], cell.sizeThatFits(ProposedViewSize(width: widths[index % columns], height: nil)).height.rounded(.up))
         }
-        return Cache(widths: widths, heights: heights)
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
-        CGSize(width: cache.widths.reduce(0, +), height: cache.heights.reduce(0, +))
+        measure(proposal.width, subviews, &cache)
+        return CGSize(width: cache.widths.reduce(0, +), height: cache.heights.reduce(0, +))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        measure(scrolls ? nil : bounds.width, subviews, &cache)
         var x = bounds.minX, y = bounds.minY
         for (index, cell) in subviews.enumerated() {
-            let column = index % columns, row = index / columns
-            let width = cache.widths[column], height = cache.heights[row]
+            let column = index % columns, width = cache.widths[column], height = cache.heights[index / columns]
             cell.place(at: CGPoint(x: x, y: y), anchor: .topLeading, proposal: ProposedViewSize(width: width, height: height))
             x += width
             if column == columns - 1 { x = bounds.minX; y += height }

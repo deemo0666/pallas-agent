@@ -14,18 +14,10 @@ enum ChatTypeSize: String, CaseIterable {
     }
 
     var font: Font {
-        #if os(macOS)
-        .system(size: points)
-        #else
         Font(UIFontMetrics(forTextStyle: .body).scaledFont(for: .systemFont(ofSize: 16 * factor)))
-        #endif
     }
 
     var points: CGFloat {
-        #if os(macOS)
-        16 * factor
-        #else
         UIFontMetrics(forTextStyle: .body).scaledValue(for: 16 * factor)
-        #endif
     }
 }

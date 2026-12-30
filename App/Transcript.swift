@@ -1,7 +1,5 @@
 import SwiftUI
-#if os(iOS)
 import Photos
-#endif
 import UniformTypeIdentifiers
 
 struct TranscriptFile: Codable {
@@ -321,15 +319,6 @@ struct TranscriptPanel: View {
             }
             saveFile = nil
         }
-        #if os(macOS)
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.dshConversation, .json]) { result in
-            switch result {
-            case .success(let file): importFile(file)
-            case .failure(let failure): error = failure.localizedDescription
-            }
-        }
-        .sheet(item: $replay) { ReplayView(document: $0).desktopSheet(width: 620, height: 500) }
-        #else
         .sheet(isPresented: $importing) {
             ConversationPicker { file in
                 importing = false
@@ -337,7 +326,6 @@ struct TranscriptPanel: View {
             }
         }
         .fullScreenCover(item: $replay) { ReplayView(document: $0) }
-        #endif
         .sheet(isPresented: $sharing, onDismiss: clean) { SystemShare(items: items) }
     }
 
@@ -457,7 +445,7 @@ struct TranscriptPanel: View {
                     HStack(spacing: 12) {
                         Image(systemName: "link").foregroundStyle(ChatColors.muted).frame(width: 24)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(verbatim: entry.display).font(.system(size: 14, design: .monospaced)).lineLimit(4).textSelection(.enabled)
+                            Text(verbatim: entry.display).scaledFont(14, design: .monospaced).lineLimit(4).textSelection(.enabled)
                             Text(entry.expiryLabel()).font(.caption).foregroundStyle(ChatColors.muted)
                         }
                         Spacer(minLength: 0)
@@ -471,7 +459,7 @@ struct TranscriptPanel: View {
                         Image(systemName: "server.rack").font(.system(size: 12)).foregroundStyle(ChatColors.muted)
                         TextField("分享服务 HTTPS 地址", text: $service).font(.footnote)
                             .urlKeyboard().autocorrectionDisabled().submitLabel(.done)
-                    }.padding(.horizontal, 14).frame(minHeight: 40).background(ChatColors.muted.opacity(0.08), in: Capsule())
+                    }.padding(.horizontal, 14).frame(minHeight: 40).background(ChatColors.wash.opacity(0.08), in: Capsule())
                         .padding(.top, 12)
                 }
             }.padding(.top, 16)
@@ -570,7 +558,7 @@ struct TranscriptPanel: View {
             } footer: {
                 if let error { Text(error).foregroundStyle(.red) }
             }.listRowBackground(ChatColors.chip)
-        }.foregroundStyle(ChatColors.ink).scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
+        }.foregroundStyle(ChatColors.ink).scrollContentBackground(.hidden).background(ChatColors.page.ignoresSafeArea())
             .navigationTitle("打开分享链接").inlineNavigationTitle()
     }
 
@@ -684,18 +672,14 @@ struct TranscriptPanel: View {
                 sharedID = entry.id
                 sharedFor = key
                 stoppedID = nil
-                #if os(iOS)
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                #endif
             } catch { self.error = error.localizedDescription }
         }
     }
 
     private func copy(_ entry: SharedLink) {
         guard let url = try? entry.link() else { error = String(localized: "无法读取链接密钥。"); return }
-        #if os(iOS)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        #endif
         PlatformPasteboard.copy(url)
         flashDone(for: 1.6) { copied = $0 }
     }
@@ -761,24 +745,6 @@ struct TranscriptPanel: View {
                 let rendered = cardView(content).frame(width: ShareCardView.width)
                 let renderer = ImageRenderer(content: rendered)
                 renderer.scale = 3
-                #if os(macOS)
-                guard let image = renderer.cgImage, let png = RasterFrames.encode(image, as: .png) else {
-                    error = String(localized: "没能生成图片，请重试")
-                    return
-                }
-                let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-                let file = folder.appending(path: Self.fileStem(safeTitle) + ".png")
-                do { try png.write(to: file, options: .atomic) }
-                catch { try? FileManager.default.removeItem(at: folder); throw error }
-                if save {
-                    defer { try? FileManager.default.removeItem(at: folder) }
-                    if try await MacFileExport.save(file) != nil { flashDone { imageSaved = $0 } }
-                } else {
-                    directory = folder
-                    present([file])
-                }
-                #else
                 guard let image = renderer.uiImage else { error = String(localized: "没能生成图片，请重试"); return }
                 if save {
                     let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
@@ -787,7 +753,6 @@ struct TranscriptPanel: View {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     flashDone { imageSaved = $0 }
                 } else { present([image]) }
-                #endif
             } catch { self.error = error.localizedDescription }
         }
     }
@@ -881,16 +846,14 @@ private struct SharePickPage: View {
                 .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 12).background(.ultraThinMaterial)
                 .accessibilityIdentifier("sharePickDone")
         }
-        .foregroundStyle(ChatColors.ink).background(ChatColors.canvas.ignoresSafeArea())
+        .foregroundStyle(ChatColors.ink).background(ChatColors.page.ignoresSafeArea())
         .navigationTitle("选择消息").inlineNavigationTitle()
     }
 
     private func picked(_ index: Int) -> Bool { rows.indices.contains(index) && picks.contains(rows[index].id) }
 
     private func toggle(_ index: Int) {
-        #if os(iOS)
         UISelectionFeedbackGenerator().selectionChanged()
-        #endif
         let id = rows[index].id
         if picks.contains(id) { picks.remove(id) } else { picks.insert(id) }
     }
@@ -898,9 +861,7 @@ private struct SharePickPage: View {
     private func stretch(to index: Int) {
         let others = rows.indices.filter { $0 != index && picks.contains(rows[$0].id) }
         let anchor = others.min { abs($0 - index) < abs($1 - index) } ?? index
-        #if os(iOS)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        #endif
         for i in min(anchor, index)...max(anchor, index) { picks.insert(rows[i].id) }
     }
 }
@@ -936,7 +897,7 @@ private struct SharePickRow: View {
             }.frame(width: 22)
         }
         .padding(.leading, 8)
-        .animation(.easeOut(duration: 0.15), value: picked)
+        .animation(Motion.std(Motion.quick), value: picked)
     }
 
     /// The message on one or two lines: no Markdown marks, pictures as 〔图片〕.
@@ -1042,7 +1003,7 @@ private struct ShareCardContent {
         case "web_search": (String(localized: "联网搜索"), "magnifyingglass")
         case "web_fetch", "browser_open": (String(localized: "打开网页"), "globe")
         case "browser_read", "browser_click", "browser_type", "browser_back", "browser_run_js": (String(localized: "操作网页"), "globe")
-        case "bash", "pwsh": (String(localized: "运行命令"), "terminal")
+        case "bash", "pwsh", "python": (String(localized: "运行命令"), "terminal")
         case "read", "read_image", "grep", "glob": (String(localized: "读取文件"), "doc.text")
         case "write", "edit", "str_replace_editor": (String(localized: "修改文件"), "pencil")
         case "subagent": (String(localized: "子任务"), "person.2")
@@ -1052,8 +1013,7 @@ private struct ShareCardContent {
         case "memory": (String(localized: "整理记忆"), "brain")
         case "iphone_screen", "iphone_calculator": (String(localized: "操作手机"), "iphone")
         case "mac_task": (String(localized: "在电脑上执行"), "desktopcomputer")
-        case "claude_desktop": (String(localized: "交给 Mac 上的 Claude"), "sparkles")
-        case "claude_sessions": (String(localized: "查看 Mac 上的 Claude 会话"), "sparkles")
+        case "group_post": (String(localized: "发到房间"), "bubble.left.and.bubble.right")
         default: tool.hasPrefix("mcp__") ? (String(localized: "使用插件"), "puzzlepiece.extension") : nil
         }
     }
@@ -1313,7 +1273,7 @@ private struct SharePageFrame<Top: View, Bottom: View>: View {
             VStack(spacing: 0) { bottom }.padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 12)
                 .frame(maxWidth: .infinity).background(.ultraThinMaterial)
         }
-        .foregroundStyle(ChatColors.ink).background(ChatColors.canvas.ignoresSafeArea())
+        .foregroundStyle(ChatColors.ink).background(ChatColors.page.ignoresSafeArea())
     }
 }
 
@@ -1338,7 +1298,7 @@ private struct SharePill<Value: Hashable>: View {
                 }.buttonStyle(.plain).foregroundStyle(on ? ChatColors.ink : ChatColors.muted)
                     .accessibilityAddTraits(on ? .isSelected : [])
             }
-        }.padding(3).background(Capsule().fill(ChatColors.muted.opacity(0.12))).disabled(!enabled).opacity(enabled ? 1 : 0.6)
+        }.padding(3).background(Capsule().fill(ChatColors.wash.opacity(0.12))).disabled(!enabled).opacity(enabled ? 1 : 0.6)
     }
 }
 
@@ -1460,23 +1420,6 @@ private struct TranscriptExport: FileDocument {
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
 }
 
-#if os(macOS)
-private struct SystemShare: View {
-    let items: [Any]
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        HStack {
-            Button("完成") { dismiss() }
-            if let text = items.first as? String {
-                ShareLink(item: text)
-            } else if let files = items as? [URL], !files.isEmpty {
-                ShareLink(items: files)
-            }
-        }.padding(24)
-    }
-}
-#else
 private struct SystemShare: UIViewControllerRepresentable {
     let items: [Any]
     func makeUIViewController(context: Context) -> UIActivityViewController {
@@ -1502,4 +1445,3 @@ private struct ConversationPicker: UIViewControllerRepresentable {
     }
     func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
 }
-#endif

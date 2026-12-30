@@ -3,23 +3,21 @@ import SwiftUI
 // MARK: - 导出对话日志
 
 struct SessionExportView: View {
-    @ObservedObject var chat: Conversation
+    let chat: Conversation
     let host: Harness
     private enum Action { case share, save }
     @State private var busy: Action?
     @State private var archive: DownloadedDeliverable?
     @State private var exportTask: Task<Void, Never>?
     @State private var sharing = false
-    #if os(iOS)
     @State private var saving = false
-    #endif
     @State private var notice: String?
     @State private var failure: String?
 
     private var exporter: SessionLogExporting? { (host as AnyObject) as? SessionLogExporting }
 
     var body: some View {
-        List {
+        SettingsList {
             Section {
                 row(.share, symbol: "square.and.arrow.up", title: String(localized: "分享"))
                 row(.save, symbol: "square.and.arrow.down", title: String(localized: "存储到文件"))
@@ -27,9 +25,8 @@ struct SessionExportView: View {
             .listRowBackground(ChatColors.chip)
             if let failure { Section { Text(failure).foregroundStyle(.red) } }
             if let notice { Section { Text(notice).accessibilityIdentifier("exportSaved") } }
-        }.scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
+        }
         .sheet(isPresented: $sharing) { if let archive { ExportShareSheet(items: [archive.url], retaining: archive) } }
-        #if os(iOS)
         .sheet(isPresented: $saving) {
             if let archive {
                 ExportDocumentSaver(url: archive.url) { destination in
@@ -38,7 +35,6 @@ struct SessionExportView: View {
                 }
             }
         }
-        #endif
         .onDisappear { exportTask?.cancel(); exportTask = nil; archive = nil }
     }
 
@@ -69,13 +65,7 @@ struct SessionExportView: View {
                 }
                 if action == .share { sharing = true }
                 else {
-                    #if os(macOS)
-                    if let destination = try await MacFileExport.save(file) {
-                        notice = String(localized: "已存到「") + destination.lastPathComponent + String(localized: "」")
-                    }
-                    #else
                     saving = true
-                    #endif
                 }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -86,20 +76,6 @@ struct SessionExportView: View {
     }
 }
 
-#if os(macOS)
-struct ExportShareSheet: View {
-    let items: [URL]
-    var retaining: DownloadedDeliverable? = nil
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        HStack {
-            Button("完成") { dismiss() }
-            ShareLink(items: items)
-        }.padding(24)
-    }
-}
-#else
 struct ExportShareSheet: UIViewControllerRepresentable {
     let items: [URL]
     var retaining: DownloadedDeliverable? = nil
@@ -128,4 +104,3 @@ private struct ExportDocumentSaver: UIViewControllerRepresentable {
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) { finished(urls.first) }
     }
 }
-#endif

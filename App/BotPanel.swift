@@ -7,13 +7,13 @@ private enum BotWords {
         if work["switching"] as? Bool == true { return String(localized: "正在整理笔记") }
         guard let tool = work["tool"] as? String else { return String(localized: "正在思考") }
         switch tool {
-        case "bash", "pwsh", "shell", "run_code": return String(localized: "正在运行命令")
+        case "bash", "pwsh", "shell", "run_code", "python": return String(localized: "正在运行命令")
         case "read", "read_file", "fs_read", "view", "list", "glob", "grep": return String(localized: "正在读取文件")
         case "write", "edit", "str_replace_editor", "apply_patch": return String(localized: "正在修改文件")
         case "web_search": return String(localized: "正在联网搜索")
         case "web_fetch", "read_browser": return String(localized: "正在看网页")
         case "message_bot": return String(localized: "正在联系其他 Bot")
-        case "group_relay", "post_to_group", "read_group_chat": return String(localized: "正在群里沟通")
+        case "group_relay", "post_to_group", "read_group_chat": return String(localized: "正在房间里沟通")
         case "remember", "forget": return String(localized: "正在整理记忆")
         case "recall", "read_own_chat": return String(localized: "正在翻看记录")
         case "create_bot", "update_bot", "create_group", "update_group": return String(localized: "正在安排团队")
@@ -66,7 +66,7 @@ final class BotTeamStore: ObservableObject {
     }
 }
 
-/// DS Bot: the main Bots first, then the others; the group chats; 新建 Bot / 新建群聊.
+/// DS Bot: the main Bots first, then the others; the rooms; 新建 Bot / 新建房间.
 struct BotPanel: View {
     let host: Harness
     let open: (String) -> Void
@@ -82,14 +82,12 @@ struct BotPanel: View {
     }
 
     var body: some View {
-        List {
+        SettingsList {
             if let state = store.state {
-                #if os(iOS)
                 Section {
-                    Text([String(localized: "\(store.bots.count) 个 Bot"), store.rooms.isEmpty ? nil : String(localized: "\(store.rooms.count) 个群聊")].compactMap { $0 }.joined(separator: " · "))
+                    Text([String(localized: "\(store.bots.count) 个 Bot"), store.rooms.isEmpty ? nil : String(localized: "\(store.rooms.count) 个房间")].compactMap { $0 }.joined(separator: " · "))
                         .font(.subheadline).foregroundStyle(ChatColors.muted)
                 }.listRowBackground(Color.clear)
-                #endif
                 if let issue = store.issue { Section { Text(issue).foregroundStyle(.red) } }
                 let mains = store.mainIDs.compactMap(store.bot)
                 let others = store.bots.filter { !store.isMain($0["id"] as? String ?? "") }.sorted { BotWords.created($0) > BotWords.created($1) }
@@ -100,9 +98,9 @@ struct BotPanel: View {
                 }.listRowBackground(ChatColors.chip)
                 Section {
                     ForEach(Array(store.rooms.sorted { BotWords.created($0) > BotWords.created($1) }.enumerated()), id: \.offset) { _, room in roomRow(room) }
-                    Button { newRoom = true } label: { Label("新建群聊", systemImage: "person.3") }
+                    Button { newRoom = true } label: { Label("新建房间", systemImage: "person.3") }
                         .disabled(store.readOnly != nil || store.bots.count < 2)
-                } header: { Text("群聊") } footer: { if let readOnly = store.readOnly { Text(readOnly) } }
+                } header: { Text("房间") } footer: { if let readOnly = store.readOnly { Text(readOnly) } }
                 .listRowBackground(ChatColors.chip)
             } else if let issue = store.issue {
                 Section {
@@ -112,26 +110,20 @@ struct BotPanel: View {
                 Section { ProgressView().frame(maxWidth: .infinity) }.listRowBackground(Color.clear)
             }
         }
-        .groupedList().scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
-        .confirmationDialog("删除群聊？", isPresented: Binding(get: { roomToDelete != nil }, set: { if !$0 { roomToDelete = nil } }), titleVisibility: .visible, presenting: roomToDelete) { id in
+        .confirmationDialog("删除房间？", isPresented: Binding(get: { roomToDelete != nil }, set: { if !$0 { roomToDelete = nil } }), titleVisibility: .visible, presenting: roomToDelete) { id in
             Button("删除", role: .destructive) { Task { await store.change("delete-room", ["id": id]) } }
         }
-        .disabled(store.busy).task { await store.refresh() }.refreshable { await store.refresh() }
+        .disabled(store.busy).task { FeatureUse.note("ai_team"); await store.refresh() }.refreshable { await store.refresh() }
         .sheet(isPresented: $newRoom) {
             NewRoomSheet(store: store) { newRoom = false }.desktopSheet(width: 460, height: 380)
         }
         .navigationDestination(item: $details) { id in BotDetailsPage(store: store, id: id, open: open) }
         .navigationDestination(item: $editingRoom) { id in RoomSettingsPage(store: store, id: id) }
-        #if os(macOS)
-        .toolbar {
-            Button("刷新", systemImage: "arrow.clockwise") { Task { await store.refresh() } }
-        }
-        #endif
     }
 
     private func avatar(_ name: String, working: Bool, color: String? = nil) -> some View {
         Text(String(name.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased()).font(.headline).foregroundStyle(ChatColors.ink)
-            .frame(width: 40, height: 40).background(ChatColors.muted.opacity(0.14), in: Circle())
+            .frame(width: 40, height: 40).background(ChatColors.wash.opacity(0.14), in: Circle())
             .overlay(alignment: .bottomTrailing) {
                 if working { Circle().fill(Color.accentColor).frame(width: 11, height: 11).overlay(Circle().strokeBorder(ChatColors.chip, lineWidth: 2)) }
             }.accessibilityHidden(true)
@@ -157,13 +149,7 @@ struct BotPanel: View {
                                 Text(verbatim: name).font(.body.weight(.medium)).foregroundStyle(ChatColors.ink)
                                 if store.isMain(id) { HostStateChip(label: String(localized: "主"), tone: .busy) }
                             }
-                            #if os(macOS)
-                            if doing != nil || asked || bot["waiting"] as? Bool == true {
-                                Text(verbatim: line).font(.callout).foregroundStyle(tint).lineLimit(1)
-                            }
-                            #else
                             Text(verbatim: line).font(.caption).foregroundStyle(tint).lineLimit(1)
-                            #endif
                         }
                         Spacer(minLength: 0)
                         if let inbox = store.inbox { DSBotUnreadBadge(inbox: inbox, conversation: id) }
@@ -193,16 +179,10 @@ struct BotPanel: View {
             Button { open(room["sessionId"] as? String ?? id) } label: {
                 HStack(spacing: 12) {
                     Image(systemName: "person.3.fill").font(.callout).foregroundStyle(ChatColors.muted)
-                        .frame(width: 40, height: 40).background(ChatColors.muted.opacity(0.14), in: Circle())
+                        .frame(width: 40, height: 40).background(ChatColors.wash.opacity(0.14), in: Circle())
                     VStack(alignment: .leading, spacing: 2) {
                         Text(verbatim: name).font(.body.weight(.medium)).foregroundStyle(ChatColors.ink)
-                        #if os(macOS)
-                        if waiting || !working.isEmpty {
-                            Text(verbatim: line).font(.callout).foregroundStyle(waiting ? Color.orange : Color.accentColor).lineLimit(1)
-                        }
-                        #else
                         Text(verbatim: line).font(.caption).foregroundStyle(waiting ? Color.orange : working.isEmpty ? ChatColors.muted : Color.accentColor).lineLimit(1)
-                        #endif
                     }
                     Spacer(minLength: 0)
                     if let inbox = store.inbox { DSBotUnreadBadge(inbox: inbox, conversation: id) }
@@ -236,13 +216,13 @@ private struct BotDetailsPage: View {
     @State private var loaded = false
 
     var body: some View {
-        List {
+        SettingsList {
             if let bot = store.bot(id) {
                 let title = bot["name"] as? String ?? id
                 Section {
                     HStack(spacing: 14) {
                         Text(String(title.prefix(1)).uppercased()).font(.title2.weight(.semibold))
-                            .frame(width: 60, height: 60).background(ChatColors.muted.opacity(0.14), in: Circle())
+                            .frame(width: 60, height: 60).background(ChatColors.wash.opacity(0.14), in: Circle())
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 4) {
                                 Text(verbatim: title).font(.title3.weight(.semibold))
@@ -299,7 +279,6 @@ private struct BotDetailsPage: View {
                 Section { HostEmptyState(symbol: "person.crop.circle.badge.questionmark", title: String(localized: "这个 Bot 已不在")) }.listRowBackground(Color.clear)
             }
         }
-        .scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
         .navigationTitle(store.bot(id)?["name"] as? String ?? "Bot").inlineNavigationTitle()
         .disabled(store.busy)
         .task {
@@ -372,7 +351,7 @@ private struct NewBotPage: View {
     @State private var creating = false
 
     var body: some View {
-        Form {
+        SettingsForm {
             Section("资料") {
                 TextField("名字", text: $name, prompt: Text("比如：写手"))
                 TextField("角色", text: $role, prompt: Text("一句话说它是做什么的"))
@@ -380,7 +359,6 @@ private struct NewBotPage: View {
             }.listRowBackground(ChatColors.chip)
             if let issue = store.issue, !creating { Section { Text(issue).foregroundStyle(.red) } }
         }
-        .scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
         .navigationTitle("新建 Bot").inlineNavigationTitle()
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
@@ -402,7 +380,7 @@ private struct NewBotPage: View {
     }
 }
 
-/// 新建群聊: an optional name and at least two Bots.
+/// 新建房间: an optional name and at least two Bots.
 private struct NewRoomSheet: View {
     @ObservedObject var store: BotTeamStore
     let done: () -> Void
@@ -412,8 +390,8 @@ private struct NewRoomSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                TextField("群名（可选）", text: $name)
+            SettingsForm {
+                TextField("房间名称（可选）", text: $name)
                 Section {
                     ForEach(Array(store.bots.enumerated()), id: \.offset) { _, bot in
                         if let id = bot["id"] as? String {
@@ -423,17 +401,11 @@ private struct NewRoomSheet: View {
                         }
                     }
                 } header: {
-                    #if os(macOS)
-                    Text(members.count < 2 ? "至少选两个 Bot" : "成员 · 已选 \(members.count)")
-                    #else
                     Text(members.isEmpty ? "成员" : "成员 · 已选 \(members.count)")
-                    #endif
                 } footer: {
-                    #if os(iOS)
                     if members.count < 2 { Text("至少选两个 Bot") }
-                    #endif
                 }
-            }.navigationTitle("新建群聊").inlineNavigationTitle()
+            }.navigationTitle("新建房间").inlineNavigationTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消", action: done) }
                 ToolbarItem(placement: .confirmationAction) {
@@ -461,11 +433,11 @@ private struct RoomSettingsPage: View {
     @State private var folder = ""
 
     var body: some View {
-        Form {
+        SettingsForm {
             TextField("名称", text: $name)
             TextField("文件夹", text: $folder, prompt: Text("团队文件夹")).noAutomaticCapitalization().autocorrectionDisabled()
         }
-        .navigationTitle("群聊").inlineNavigationTitle()
+        .navigationTitle("房间信息").inlineNavigationTitle()
         .onAppear {
             let room = store.rooms.first { $0["id"] as? String == id }
             name = room?["name"] as? String ?? ""; folder = room?["workDir"] as? String ?? ""

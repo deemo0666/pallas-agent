@@ -1,5 +1,4 @@
 import SwiftUI
-#if os(iOS)
 import Photos
 import ImageIO
 import UniformTypeIdentifiers
@@ -262,4 +261,3 @@ private struct PictureStage: View {
 private extension View {
     func glassCircle() -> some View { background(.ultraThinMaterial, in: Circle()) }
 }
-#endif

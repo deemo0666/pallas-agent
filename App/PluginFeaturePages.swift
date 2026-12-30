@@ -1,10 +1,9 @@
-// Library › 能力 › 插件里每个已安装第三方插件的一行。
+// 扩展里每个已安装第三方插件的一行。
 
 import SwiftUI
 
 /// One row per installed third-party plugin, under 插件 in Library › 能力 (after the 插件 row itself).
 /// The page that shows them loads `installed`: with no plugin installed there is no card to carry a task.
-#if os(iOS)
 struct PluginFeatureCards: View {
     let host: Harness?
     @ObservedObject var installed: InstalledPlugins
@@ -19,10 +18,9 @@ struct PluginFeatureCards: View {
         }
     }
 }
-#endif
 
 /// The plugins installed on the host (not DSH 官方), for their cards; a plugin installed meanwhile
-/// shows up the next time Library opens.
+/// shows up the next time 扩展 opens.
 @MainActor
 final class InstalledPlugins: ObservableObject {
     @Published private(set) var bundles: [HostPluginBundle] = []
@@ -44,7 +42,6 @@ final class InstalledPlugins: ObservableObject {
     }
 }
 
-#if os(iOS)
 private struct PluginFeatureCard<Destination: View>: View {
     let title: String
     let symbol: String
@@ -58,5 +55,3 @@ private struct PluginFeatureCard<Destination: View>: View {
         }.buttonStyle(SettingsRowStyle()).disabled(host == nil).accessibilityLabel(title)
     }
 }
-
-#endif

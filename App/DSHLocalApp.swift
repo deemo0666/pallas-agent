@@ -4,15 +4,21 @@ import PhotosUI
 
 @main
 struct DSHLocalApp: App {
-    @State private var launchAsset = LaunchAsset.selected()
 
     init() {
         Self.keepStandardError()
+        // Before anything reads personal data: a demo run sets its own folder up here.
+        _ = AppProfile.support
+        AppProfile.endWhenLeftBehind()
         PhoneStorage.clearPending()
         MemoryDream.shared.registerBackgroundTask()
         TurnKeepAlive.shared.register()
         DueTasks.shared.register()
         ImageTiming.startStallWatch()
+        FrameTiming.start()
+        #if DEBUG
+        EdgeEffectProbe.start()
+        #endif
         let defaults = UserDefaults.standard
         Self.configureHostDefaults(defaults)
         Self.retireDirectChat(defaults)
@@ -32,7 +38,6 @@ struct DSHLocalApp: App {
     /// words of the programs running inside the app (Linux's QEMU says why it quits there before
     /// ending the process). Kept in Library/Logs/stderr.log instead; the previous run's in stderr.1.log.
     private static func keepStandardError() {
-        #if os(iOS)
         var info = stat(), null = stat()
         guard fstat(STDERR_FILENO, &info) == 0, stat("/dev/null", &null) == 0,
               info.st_dev == null.st_dev, info.st_ino == null.st_ino else { return }
@@ -46,7 +51,6 @@ struct DSHLocalApp: App {
         dup2(fd, STDERR_FILENO)
         close(fd)
         setvbuf(stderr, nil, _IONBF, 0)
-        #endif
     }
 
     static func configureHostDefaults(_ defaults: UserDefaults) {
@@ -54,7 +58,8 @@ struct DSHLocalApp: App {
         // A computer that was deleted while the chat was on it (before 我的设备 moved the chat back) is no selection.
         if let last = defaults.string(forKey: "lastSSHProfile"), !last.isEmpty {
             let saved = defaults.data(forKey: "hostProfiles").flatMap { try? JSONDecoder().decode([HostProfile].self, from: $0) } ?? []
-            if !saved.contains(where: { $0.id.uuidString == last }) { defaults.removeObject(forKey: "lastSSHProfile") }
+            // Nor is one paired the way it was until 12-10: the chat no longer goes to one.
+            if !saved.contains(where: { $0.id.uuidString == last && $0.kind == .ssh }) { defaults.removeObject(forKey: "lastSSHProfile") }
         }
         // Older installs stored false even when no remote host had ever been selected.
         if (defaults.string(forKey: "lastSSHProfile") ?? "").isEmpty,
@@ -77,8 +82,12 @@ struct DSHLocalApp: App {
     var body: some Scene {
         WindowGroup {
             ZStack {
-                ClientShell().accessibilityHidden(launchAsset != nil)
-                if let launchAsset { LaunchPlayback(asset: launchAsset) { self.launchAsset = nil } }
+                ClientShell()
+                // What a device test looks for before it types a made-up person's words (App/AppProfile.swift).
+                if AppProfile.demo {
+                    Color.clear.frame(width: 1, height: 1).allowsHitTesting(false)
+                        .accessibilityElement().accessibilityIdentifier("demoProfile")
+                }
             }.task { HostedLibrary.shared.resume() }
             // The Shortcuts app's answer to run_shortcut; ClientShell ignores this link.
             .onOpenURL { url in
@@ -91,16 +100,23 @@ struct DSHLocalApp: App {
 
 extension EnvironmentValues {
     /// A device group is open over the chat. The chat's bars float outside it (safeAreaBar), where hiding the chat
-    /// reaches neither VoiceOver nor UI tests, so they are left out until the group is left (the draft is the
-    /// conversation's, kept).
+    /// reaches neither VoiceOver nor UI tests: `UnderRoom` hides each by itself. They keep their place, or the messages
+    /// would shift, and the bars be built again, just as the group is left.
     @Entry var chatCovered = false
+}
+
+private struct UnderRoom: ViewModifier {
+    let on: Bool
+    func body(content: Content) -> some View {
+        content.opacity(on ? 0 : 1).allowsHitTesting(!on).accessibilityHidden(on)
+            .transformEnvironment(\.manulVisible) { $0 = $0 && !on }
+    }
 }
 
 struct ChatView: View {
     @Environment(\.chatCovered) private var covered
-    @ObservedObject var chat: Conversation
+    let chat: Conversation
     @ObservedObject private var notifyOffer = NotificationOffer.shared
-    @ObservedObject private var fullAutoSessions = FullAuto.shared
     @Environment(\.showChatBrowser) private var showBrowser
     let menu: () -> Void
     let share: (UUID) -> Void
@@ -117,7 +133,9 @@ struct ChatView: View {
     @State private var wrapped = false
     /// What to do once Pallas's page has gone down.
     @State private var afterActivity: (() -> Void)?
-    @State private var availableHeight: CGFloat = 700
+    /// The screen's height, read only where the panels above the composer are capped: the keyboard coming and going
+    /// changes it, and the rest of the screen is not drawn again for that.
+    @State private var room = ScreenRoom()
     @State private var panelsHeight: CGFloat = 0
     @ScaledMetric(relativeTo: .body) private var chatPoints: CGFloat = 16
     @State private var importsInProgress = 0
@@ -143,16 +161,25 @@ struct ChatView: View {
     var chatGPT: (() -> Void)? = nil
     /// 用 Claude 登录 (only on 本机).
     var claude: (() -> Void)? = nil
+    /// The page of one thing Pallas can use, on Pallas's page.
+    var abilityPage: (Ability, @escaping (@escaping () -> Void) -> Void) -> AnyView = { _, _ in AnyView(EmptyView()) }
     /// The host is this phone itself: it starts, it does not connect.
     var onPhone = false
     /// 本机 cannot start again in this process: only reopening the app helps, so nothing offers a retry.
     var relaunch = false
-    private enum ComposerSheet: String, Identifiable { case plus, folders, usage, activity; var id: Self { self } }
+    private enum ComposerSheet: String, Identifiable { case plus, folders, activity; var id: Self { self } }
     @State private var composerSheet: ComposerSheet?
+    @Namespace private var zoomSpace
+    @Environment(\.leavingForRoom) private var leavingForRoom
+    /// What the message list's rows call (share, quote), as of this screen's latest pass: the list is not drawn again
+    /// just because this screen was.
+    @State private var historyActions = HistoryActions()
+    /// The same for the top bar.
+    @State private var headerActions = HeaderActions()
     @State private var afterPlus: PlusAction?
-    @ObservedObject private var fullAutoStore = FullAuto.shared
     @State private var cameraOpen = false
-    @State private var todosOpen = false
+    /// What the camera (or, without one, the photo library) takes goes out at once, with these words.
+    @State private var sendsPhotoWith: String?
     private var queued: [Conversation.QueuedMessage] { chat.queuedMessages.filter { $0.route == chat.deliveryGeneration } }
     /// `/` 指令和 `@` 引用的候选。
     @StateObject private var palette = ComposerPalette()
@@ -168,58 +195,79 @@ struct ChatView: View {
     @State private var dictationBase: String?
     /// What dictation last wrote into the field: anything else there means the person changed it.
     @State private var dictationWritten: String?
-    /// 这一轮在手机上开始的时刻（主机没给出本轮开始时间时，活动条从这里计时）。
-    @State private var runStart = Date()
     @Environment(\.scenePhase) private var scenePhase
 
 
-    private var isOnline: Bool { chat.phase == .ready || chat.phase == .replying }
+    /// Whether an engine is there, not whether it is replying: the screen around the messages is not drawn again
+    /// when a reply starts or ends. What follows the turn (the header, the setup card, `ChatTurnWatch`) reads `phase`
+    /// in views of its own.
+    private var isOnline: Bool { chat.online }
     private var incognitoHere: Bool { false }
-    private var runningTasks: [String] { [] }
-    private var waitingCount: Int { 0 }
-    private var firstWaiting: (approval: Bool, summary: String)? { nil }
     /// Which conversation the rows are, for drawing them anew (and fading in) when it changes. The main conversation is
     /// one key whatever engine serves it (the address carries a port that changes every launch) and whichever segment it
     /// is on: its kept rows, then the engine's, are the same page.
-    private var historyKey: String { chat.pendingMain || chat.isMainThread ? "main" : chat.historySessionID }
-    private var isConnecting: Bool { chat.phase == .connecting || (chat.phase == .offline && connectingSoon) }
+    private var historyKey: String { chat.pendingMain || chat.isMainThread ? "main" : chat.showsDeviceMain ? "main of " + (chat.deviceName ?? hostName) : chat.historySession }
+    private var place: PlaceChange.Place {
+        .init(key: chat.creatingSession ? PlaceChange.Place.new : historyKey, leaving: chat.switchingSession && !chat.creatingSession || leavingForRoom)
+    }
+    private var isConnecting: Bool { chat.link == .connecting || (chat.link == .offline && connectingSoon) }
     /// The composer is up while starting too: a message sent then waits and goes once the chat is ready.
     private var canType: Bool { isOnline || (isConnecting && !relaunch) }
+    /// The engine on this phone is starting (at launch, or again after the app was away) and nothing has gone wrong:
+    /// nothing says so. The conversation shows as it was and the composer takes what is typed; only a start that
+    /// fails shows.
+    private var startingQuietly: Bool { onPhone && isConnecting && !relaunch && chat.notice == nil }
 
     /// 消息铺满整页，顶栏和输入框浮在上面：内容从玻璃下面滚过。
     var body: some View {
+        let _ = FrameTiming.count("screen.body")
+        let page = incognitoHere ? ChatColors.incognito : ChatColors.chat
         Group {
             let online = isOnline
-            let warmStart = onPhone && !online && isConnecting && !relaunch && embeddedHadModel
+            let warmStart = !online && startingQuietly
             // Rows on screen are drawn whatever the connection: the main conversation's kept rows before the engine is
             // up are the same screen as its rows after. The welcome is for a conversation with nothing in it, not for
             // the main conversation on a new segment while what came before is being read in.
-            if chat.creatingSession || (chat.messages.isEmpty && !(chat.fillingMain && online)) {
+            if chat.creatingSession || (chat.messagesEmpty && !(chat.fillingMain && online)) {
                 ChatWelcome(host: chat.creatingSession || chat.workspace.isEmpty ? "" : URL(fileURLWithPath: chat.workspace).lastPathComponent,
                             offline: !online, chooseHost: switchHost,
-                            connecting: isConnecting, reconnect: chat.phase == .offline && !isConnecting ? reconnect : nil,
+                            connecting: isConnecting, reconnect: chat.link == .offline && !isConnecting ? reconnect : nil,
                             chooseWorkspace: online && !chat.creatingSession ? { panel = .workspaces } : nil,
                             needsAI: online && chat.needsModelSetup == true, configureAI: configureAI, signIn: signIn, chatGPT: chatGPT, claude: claude,
-                            suggest: (online || warmStart) && !chat.creatingSession && chat.needsModelSetup != true && !chat.botSession && chat.draftIsEmpty ? { useExample($0) } : nil,
+                            suggest: (online || warmStart && embeddedHadModel) && !chat.creatingSession && chat.needsModelSetup != true && !chat.botSession && chat.draftIsEmpty ? { useExample($0) } : nil,
                             onPhone: onPhone, relaunch: relaunch, failed: chat.notice != nil, warmWelcome: warmStart,
-                            pallas: (chat.isMainThread || chat.pendingMain) && !chat.creatingSession,
+                            pallas: (chat.isMain || chat.pendingMain) && !chat.creatingSession,
                             incognito: incognitoHere,
                             tapBackground: { composing = false; palette.close() })
             } else {
-                HostMessageHistory(chat: chat, font: .system(size: chatPoints * typeSize.factor), share: share, quote: beginReply)
+                let _ = (historyActions.share = share, historyActions.quote = beginReply)
+                HostMessageHistory(chat: chat, font: .system(size: chatPoints * typeSize.factor), actions: historyActions)
+                    // Drawn again only for what it reads of the conversation, not each time this screen is.
+                    .equatable()
                     .id(historyKey)
-                    .modifier(FadeInOnChange(key: historyKey))
             }
         }
+        .modifier(PlaceChange(place: place))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
-        .scrollDismissesKeyboard(.interactively)
-        .modifier(FloatingBars(top: Group { if !covered { header } }, bottom: Group { if !covered { bottomBar } }))
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { availableHeight = $0 }
-        .background {
-            // 无痕旁聊 has its own page colour; everything else, the wallpaper.
-            if incognitoHere { ChatColors.incognito.ignoresSafeArea() } else { ChatWallpaper().ignoresSafeArea() }
+        .modifier(BehindReply(on: replying))
+        .overlay(alignment: .bottom) {
+            ZStack(alignment: .bottom) {
+                if replying, let quote = chat.replyQuote {
+                    AnsweredMessage(text: quote, mine: chat.replyQuoteMine, font: .system(size: chatPoints * typeSize.factor))
+                        .transition(.asymmetric(insertion: AnyTransition(.blurReplace).animation(Motion.std(Motion.standard).delay(0.09)),
+                                                removal: .opacity.animation(Motion.std(Motion.quick))))
+                }
+            }.animation(Motion.arrive, value: replying)
         }
+        .scrollDismissesKeyboard(.interactively)
+        .modifier(FloatingBars(top: header.modifier(UnderRoom(on: covered)), bottom: bottomBar.modifier(UnderRoom(on: covered)),
+                               page: page))
+        .environment(\.zoomSpace, zoomSpace)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { if room.height != $0 { room.height = $0 } }
+        .background(page.ignoresSafeArea())
+        // Over the messages and the composer: a message leaving it, the dot on its way to the answer.
+        .overlay { ChatStageLayer().ignoresSafeArea() }
         .toolbar(.hidden, for: .navigationBar)
         .onChange(of: chat.referencesRequested, initial: true) { _, requested in
             guard requested, let host = chat.connection else { return }
@@ -227,11 +275,9 @@ struct ChatView: View {
             palette.openReferences(in: chat.draft, on: host)
             chat.referencesRequested = false
         }
-        // 全自动 turned on (in 设置 › 权限) allows what this conversation is already waiting on, too.
-        .onChange(of: chat.fullAuto) { _, on in if on { chat.setFullAuto(true) } }
-        // The modes the host reports, kept for the next start (the composer shows them before the engine is up).
-        .onChange(of: chat.sessionModes, initial: true) { _, modes in
-            if isOnline { SessionModes.remember(modes) }
+        .onChange(of: pickingMedia) { _, open in
+            // Closed without a choice: the next picture is only attached. The choice itself arrives first.
+            if !open { Task { try? await Task.sleep(for: .milliseconds(600)); if !pickingMedia, !cameraOpen { sendsPhotoWith = nil } } }
         }
         .onChange(of: chat.switchingSession) { _, switching in
             if switching {
@@ -243,8 +289,12 @@ struct ChatView: View {
             if editing && chat.creatingSession { voiceMode = false }
             if !editing { palette.close() }
         }
+        .background {
+            ChatTurnWatch(chat: chat) { phase, initial in
+            }
+        }
         #if DEBUG
-        .onAppear { PhotoBench.listen { datas in attachPhotos(datas.map { data in { await Task.detached { DraftAttachment.photo(data) }.value } }) } }
+        .onAppear { PhotoBench.listen { datas in attachMedia(datas.map { data in { await Task.detached { DraftAttachment.photo(data) }.value } }) } }
         #endif
         .onDrop(of: [.image], isTargeted: nil) { providers in
             guard !chat.creatingSession, canType else { return false }
@@ -258,17 +308,21 @@ struct ChatView: View {
             guard !items.isEmpty else { return }
             let kind = mediaKind
             pickedMedia = []
+            if let words = sendsPhotoWith {
+                sendsPhotoWith = nil
+                Task {
+                    var photos: [DraftAttachment] = []
+                    for item in items { if let photo = try? await item.loadTransferable(type: PickedChatPhoto.self)?.attachment { photos.append(photo) } }
+                    if photos.isEmpty { chat.notice = String(localized: "没能读取图片。") } else { sendPhotos(photos, words) }
+                }
+                return
+            }
             switch kind {
             case .photos:
-                attachPhotos(items.map { item in { try? await item.loadTransferable(type: PickedChatPhoto.self)?.attachment } })
+                attachMedia(items.map { item in { try? await item.loadTransferable(type: PickedChatPhoto.self)?.attachment } })
             case .videos:
-                importsInProgress += 1
-                Task {
-                    defer { importsInProgress -= 1 }
-                    var urls: [URL] = []
-                    for item in items { if let movie = try? await item.loadTransferable(type: PickedChatMovie.self) { urls.append(movie.url) } }
-                    if !urls.isEmpty { await chat.attach(files: urls) }
-                }
+                attachMedia(items.map { item in { try? await item.loadTransferable(type: PickedChatMovie.self)?.attachment } },
+                            failure: String(localized: "无法读取这个文件"))
             }
         }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
@@ -278,7 +332,6 @@ struct ChatView: View {
             default: break
             }
         }
-        .onChange(of: chat.phase) { old, new in if new == .replying && old != .replying { runStart = Date() } }
         .onChange(of: chat.needsModelSetup) { _, missing in
             if onPhone, let missing { embeddedHadModel = !missing }
         }
@@ -291,7 +344,6 @@ struct ChatView: View {
             case .folders: NavigationStack {
                 AuthorizedFoldersPage().toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { composerSheet = nil } } }
             }
-            case .usage: usageSheet
             case .activity:
                 EmptyView()
             }
@@ -299,23 +351,19 @@ struct ChatView: View {
         .fullScreenCover(isPresented: $cameraOpen) {
             CameraCapture { captured in
                 cameraOpen = false
+                let words = sendsPhotoWith
+                sendsPhotoWith = nil
                 guard let captured else { return }
                 Task {
                     if let photo = await Task.detached(priority: .userInitiated, operation: { DraftAttachment.photo(captured) }).value {
                         _ = await HostImage.thumbnail(photo)
-                        chat.attach([photo])
+                        if let words { sendPhotos([photo], words) } else { chat.attach([photo]) }
                     }
                 }
             }.ignoresSafeArea()
         }
-        .task(id: "\(chat.connection?.sessionGeneration.uuidString ?? "")/\(chat.phase == .replying)/\(chat.switchingSession)/\(scenePhase)") {
-            guard scenePhase == .active else { return }
-            await chat.refreshSessionModes()
-        }
     }
 
-    /// Photos from the library: each is read, shrunk and re-encoded for the host off the main
-    /// thread, then all go into the tray together.
     private func attachFiles(_ urls: [URL]) {
         importsInProgress += 1
         Task { defer { importsInProgress -= 1 }; await chat.attach(files: urls) }
@@ -323,7 +371,7 @@ struct ChatView: View {
 
     private func attachProviders(_ providers: [NSItemProvider]) {
         let images = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }
-        attachPhotos(images.map { provider in {
+        attachMedia(images.map { provider in {
             await withCheckedContinuation { continuation in
                 _ = provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { url, _ in
                     continuation.resume(returning: url.flatMap { DraftAttachment.photo(at: $0) })
@@ -332,7 +380,8 @@ struct ChatView: View {
         } })
     }
 
-    private func attachPhotos(_ loads: [() async -> DraftAttachment?]) {
+    /// Imports can outlive the conversation the picker was opened in.
+    private func attachMedia(_ loads: [() async -> DraftAttachment?], failure: String = String(localized: "没能读取图片。")) {
         let route = chat.deliveryGeneration, editor = chat.draftID
         importsInProgress += 1
         Task {
@@ -340,81 +389,41 @@ struct ChatView: View {
             var picked: [DraftAttachment] = []
             let room = chat.attachmentRoom
             for load in loads.prefix(room) {
-                if let photo = await load() {
-                    _ = await HostImage.thumbnail(photo)
-                    picked.append(photo)
+                if let item = await load() {
+                    if item.isImage { _ = await HostImage.thumbnail(item) }
+                    picked.append(item)
                 }
             }
             guard chat.deliveryGeneration == route, chat.draftID == editor else { return }
             if loads.count > room { chat.notice = String(localized: "每条消息最多 \(DraftAttachment.limit) 个附件。") }
-            else if picked.count != loads.count { chat.notice = String(localized: "没能读取图片。") }
+            else if picked.count != loads.count { chat.notice = failure }
             ImageTiming.measure("attach", "count=\(picked.count)") { chat.attach(picked) }
         }
     }
 
     /// 顶栏：两侧浮动的玻璃圆按钮；主对话中间是 Pallas 的头像、名字和它正在做的事，旁聊中间是标题。输入时让开。
     private var header: some View {
-        let online = isOnline
-        // Opening the main conversation before the engine is up draws it already: Pallas, its status line, its rows.
-        // Another device's main conversation is drawn the same way, its Pallas named after the device; what this device
-        // keeps (its task list, its inbox, its activity) belongs only to 本机's.
-        let other = online && chat.isDeviceMain && !chat.creatingSession
-        let main = (online && chat.isMainThread || chat.pendingMain) && !chat.creatingSession
-        let portrait = main || other
-        let starting = main && !online
-        let running = runningTasks.count
-        // Main, while Pallas works: the step this turn is at, then each task running apart from it, in turn.
-        // Every conversation says what this turn is at; the main one adds each task running apart from it.
-        let live: [String] = {
-            guard online, !chat.switchingSession else { return [] }
-            var lines: [String] = []
-            if let activity = RunActivity.of(chat), !activity.waitingOnUser {
-                lines.append(activity.plain ?? [activity.title, activity.detail].filter { !$0.isEmpty }.joined(separator: " "))
+        let _ = (headerActions.menu = menu, headerActions.switchHost = switchHost, headerActions.openTasks = openTasks,
+                 headerActions.openActivity = { composing = false; Tap.go(); composerSheet = .activity })
+        let replying = replying
+        return ChatHeader(chat: chat, composing: $composing, panel: $panel, sheetClosed: composerSheet == nil, incognito: incognitoHere,
+                          hostName: hostName, hostDetail: hostDetail, onPhone: onPhone, relaunch: relaunch, connectingSoon: connectingSoon,
+                          hasTasks: openTasks != nil, actions: headerActions)
+            // Drawn again for what it shows, not each time the screen under it is.
+            .equatable()
+            .opacity(replying ? 0 : 1).allowsHitTesting(!replying).accessibilityHidden(replying)
+            .overlay(alignment: .topTrailing) {
+                if replying {
+                    PAGlassButton(symbol: "xmark", label: String(localized: "移除引用")) { chat.replyQuote = nil }
+                        .keyboardShortcut(.cancelAction).padding(.trailing, 16).padding(.top, 4)
+                        .transition(.opacity)
+                }
             }
-            if main { lines += runningTasks }
-            return lines
-        }()
-        let status: (text: String, tone: Color?)? = {
-            if !online || chat.switchingSession || chat.phase == .connecting { return (headerSubtitle(online), headerTone(online)) }
-            // What needs you comes first, and only that: in the main conversation, what it is.
-            if let ask = chat.interactions.first {
-                let what = PAKernel.askSummary(of: ask)
-                let approval = ask["event"] as? String == "approval/request"
-                if what.isEmpty { return (approval ? String(localized: "等你确认") : String(localized: "等你回答"), SettingsStyle.warning) }
-                return ((approval ? String(localized: "等你确认：") : String(localized: "等你回答：")) + what, SettingsStyle.warning)
-            }
-            if main, let first = firstWaiting {
-                return ((first.approval ? String(localized: "等你确认：") : String(localized: "等你回答：")) + first.summary, SettingsStyle.warning)
-            }
-            if !live.isEmpty { return nil }
-            if chat.phase == .replying { return (headerSubtitle(online), Color.accentColor) }
-            // Resting: no pill (its place stays, so nothing under it moves).
-            return nil
-        }()
-        let mood: PallasMood = starting || !chat.interactions.isEmpty || waitingCount > 0 ? .waiting
-            : chat.phase == .replying || running > 0 ? .working : .idle
-        return ChatHeadingBar(aside: composing) {
-            PAChatHeader(main: portrait,
-                         title: chat.creatingSession ? String(localized: "新旁聊") : main ? PallasName.current : other ? chat.deviceName ?? hostName : online ? chat.title : hostName,
-                         incognito: online && incognitoHere,
-                         status: status?.text, statusTone: status?.tone, busy: headerBusy,
-                         live: status == nil ? live : [], mood: mood, cue: chat.manul.cue,
-                         waiting: waitingCount,
-                         menu: menu, titleTap: { if online { panel = .details } else if !starting { switchHost() } },
-                         titleLabel: online || starting ? String(localized: "对话菜单") : String(localized: "切换设备"),
-                         openTasks: openTasks,
-                         openActivity: main ? { composing = false; composerSheet = .activity } : nil,
-                         titleMenu: online && !chat.creatingSession ? .init(details: { panel = .details }, files: { panel = .deliverables },
-                                                                            export: { panel = .export }, model: chat.modelLabel,
-                                                                            chooseModel: { composing = false; panel = .models },
-                                                                            stop: chat.phase == .replying && chat.stopRequest == nil ? { Task { await chat.stopTurn() } } : nil) : nil) {
-                // Subagents are in 任务 (the ledger lists them) and under the turn that started them: no button of their own.
-                EmptyView()
-            }
-        }
-        .transformEnvironment(\.manulVisible) { $0 = $0 && composerSheet == nil && !chat.switchingSession }
-        .disabled(chat.switchingSession)
+            .animation(Motion.arrive, value: replying)
     }
+
+    /// Answering one message: only that message, the field and ✕ are on screen, the conversation waits behind.
+    private var replying: Bool { chat.replyQuote != nil && !chat.creatingSession && !chat.messagesEmpty && canType }
 
     /// How much of the height the panels above the composer may take: a phone-control setup step
     /// the person has to act on gets room for all of its lines and buttons.
@@ -432,7 +441,7 @@ struct ChatView: View {
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { panelsHeight = $0 }
             }
             .scrollBounceBehavior(.basedOnSize)
-            .frame(height: min(panelsHeight, max(54, availableHeight * panelsShare)))
+            .modifier(PanelsCap(room: room, panels: panelsHeight, share: panelsShare))
             if canType { composer }
         }
         .animation(Motion.std(Motion.quick), value: palette.isOpen)
@@ -476,16 +485,186 @@ struct ChatView: View {
     }
 
     private var dockState: [Bool] {
-        [chat.sessionModes.risky, !queued.isEmpty, !chat.todos.isEmpty, chat.fullAuto, chat.phase == .replying]
+        [chat.sessionModes.risky, !queued.isEmpty]
     }
 }
 
+/// The conversation while one of its messages is being answered: out of focus and gone, in its place for later.
+private struct BehindReply: ViewModifier {
+    let on: Bool
+    func body(content: Content) -> some View {
+        content.blur(radius: on && !Motion.reduced ? 12 : 0).opacity(on ? 0 : 1)
+            .allowsHitTesting(!on).accessibilityHidden(on)
+            .animation(Motion.arrive, value: on)
+    }
+}
 
-private enum PlusAction { case photos, camera, file, video, permission, folders }
+/// The message being answered, over the field; a long one scrolls.
+private struct AnsweredMessage: View {
+    let text: String
+    let mine: Bool
+    let font: Font
 
-extension ChatView {
-    fileprivate func headerSubtitle(_ online: Bool) -> String {
-        if chat.switchingSession { return String(localized: "正在创建会话…") }
+    private var words: String {
+        text
+    }
+
+    private var bubble: some View {
+        Group { if mine { Text(verbatim: words).font(font).lineSpacing(3) } else { ChatAnswer(text: words, font: font) } }
+            .foregroundStyle(ChatColors.ink).padding(.horizontal, 16).padding(.vertical, 11)
+            .background(mine ? ChatColors.user : ChatColors.said, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            bubble
+            ScrollView { bubble }.defaultScrollAnchor(.top).clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        }
+        .frame(maxWidth: 660, alignment: mine ? .trailing : .leading).padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 10)
+        .accessibilityElement(children: .ignore).accessibilityLabel("引用").accessibilityValue(Text(verbatim: text))
+        .accessibilityIdentifier("composerReplyQuote")
+    }
+}
+
+/// The chat screen's height, for the panels above the composer.
+@Observable private final class ScreenRoom {
+    var height: CGFloat = 700
+}
+
+/// The panels above the composer take at most their share of the screen (and never less than one line).
+private struct PanelsCap: ViewModifier {
+    let room: ScreenRoom
+    let panels: CGFloat
+    let share: CGFloat
+
+    func body(content: Content) -> some View {
+        content.frame(height: min(panels, max(54, room.height * share)))
+    }
+}
+
+/// What the top bar calls that belongs to the screen around it: one object for the screen's life, set on each of its
+/// passes, so the bar compares equal across them.
+final class HeaderActions {
+    var menu: () -> Void = {}
+    var switchHost: () -> Void = {}
+    var openTasks: (() -> Void)?
+    var openActivity: () -> Void = {}
+}
+
+/// The chat's top bar, drawn on its own: what Pallas is doing (the turn, its step, what waits on you) changes with every
+/// step of a turn, and only this bar shows it, so the screen under it is not drawn again for each.
+private struct ChatHeader: View, Equatable {
+    let chat: Conversation
+    @Binding var composing: Bool
+    @Binding var panel: HostPanel?
+    /// No sheet over the composer (Pallas's page): the portrait may move.
+    let sheetClosed: Bool
+    let incognito: Bool
+    let hostName: String
+    let hostDetail: String
+    let onPhone: Bool
+    let relaunch: Bool
+    let connectingSoon: Bool
+    /// The 任务 button is there.
+    let hasTasks: Bool
+    let actions: HeaderActions
+    @State private var switchingLong = false
+
+    private var runningTasks: [String] { [] }
+    private var waitingCount: Int { 0 }
+    private var asked: Int { 0 }
+    private var firstWaiting: (approval: Bool, summary: String)? { nil }
+    private var isConnecting: Bool { chat.link == .connecting || (chat.link == .offline && connectingSoon) }
+    private var startingQuietly: Bool { onPhone && isConnecting && !relaunch && chat.notice == nil }
+
+    /// What it was given, not what it reads of the conversation or the inbox (it is drawn again for those by itself).
+    /// The bindings are left out: a binding reads what its state holds now, on both sides, and the bar is drawn again
+    /// when `composing` changes because it reads it.
+    static func == (a: Self, b: Self) -> Bool {
+        a.chat === b.chat && a.actions === b.actions && a.sheetClosed == b.sheetClosed
+            && a.incognito == b.incognito && a.hostName == b.hostName && a.hostDetail == b.hostDetail && a.onPhone == b.onPhone
+            && a.relaunch == b.relaunch && a.connectingSoon == b.connectingSoon && a.hasTasks == b.hasTasks
+    }
+
+    var body: some View {
+        let _ = FrameTiming.count("header.body")
+        let online = chat.online
+        // Opening the main conversation before the engine is up draws it already: Pallas, its status line, its rows.
+        // Another device's main conversation is drawn and works the same way, its Pallas named after the device, also while
+        // its link is made again; what this device keeps (its task list, its inbox) belongs only to 本机's.
+        let other = chat.showsDeviceMain && !chat.creatingSession
+        let main = (online && chat.isMainThread || chat.pendingMain) && !chat.creatingSession
+        let portrait = main || other
+        let starting = main && !online
+        // The engine on this phone starting: the header rests as it will once it is up, with no 「正在启动」.
+        let quiet = !online && startingQuietly && !chat.switchingSession
+        let running = runningTasks.count
+        // Main, while Pallas works: the step this turn is at, then each task running apart from it, in turn.
+        // Every conversation says what this turn is at; the main one adds each task running apart from it.
+        let live: [String] = {
+            guard online, !chat.switchingSession else { return [] }
+            var lines: [String] = []
+            if let activity = RunActivity.of(chat), !activity.waitingOnUser {
+                lines.append(activity.plain ?? [activity.title, activity.detail].filter { !$0.isEmpty }.joined(separator: " "))
+                if let step = chat.todoStep { lines.append(step) }
+            }
+            if main { lines += runningTasks }
+            return lines
+        }()
+        let status: (text: String, tone: Color?)? = {
+            if quiet || chat.switchingSession && !switchingLong { return nil }
+            if !online || chat.switchingSession || chat.phase == .connecting { return (headerSubtitle(online), headerTone(online)) }
+            // What needs you comes first, and only that: in the main conversation, what it is.
+            if let ask = chat.interactions.first {
+                let what = PAKernel.askSummary(of: ask)
+                let approval = ask["event"] as? String == "approval/request"
+                if what.isEmpty { return (approval ? String(localized: "等你确认") : String(localized: "等你回答"), SettingsStyle.warning) }
+                return ((approval ? String(localized: "等你确认：") : String(localized: "等你回答：")) + what, SettingsStyle.warning)
+            }
+            if main, let first = firstWaiting {
+                return ((first.approval ? String(localized: "等你确认：") : String(localized: "等你回答：")) + first.summary, SettingsStyle.warning)
+            }
+            if !live.isEmpty { return nil }
+            if chat.phase == .replying { return (headerSubtitle(online), Color.accentColor) }
+            // Resting: no pill (its place stays, so nothing under it moves).
+            return nil
+        }()
+        let mood: PallasMood = starting && !quiet || !chat.interactions.isEmpty || asked > 0 ? .waiting
+            : chat.phase == .replying || running > 0 ? .working : .idle
+        ChatHeadingBar(aside: composing) {
+            PAChatHeader(main: portrait,
+                         title: chat.creatingSession ? String(localized: "新对话") : main ? PallasName.current : other ? chat.deviceName ?? hostName
+                            : online || quiet && !chat.messagesEmpty ? chat.title : hostName,
+                         incognito: online && incognito,
+                         status: status?.text, statusTone: status?.tone, busy: headerBusy && !quiet,
+                         live: status == nil ? live : [], mood: mood, cue: chat.manul.cue,
+                         waiting: waitingCount,
+                         menu: { [actions] in actions.menu() },
+                         titleTap: { [actions] in if online { panel = .details } else if !starting && !quiet { actions.switchHost() } },
+                         titleLabel: portrait ? String(localized: "Pallas 的主页") : online || starting || quiet ? String(localized: "对话菜单") : String(localized: "我的设备"),
+                         openTasks: hasTasks ? { [actions] in actions.openTasks?() } : nil,
+                         openActivity: portrait ? { [actions] in actions.openActivity() } : nil,
+                         titleMenu: online && !portrait && !chat.creatingSession ? .init(details: { panel = .details }, files: { panel = .deliverables },
+                                                                            export: { panel = .export }, model: chat.modelLabel,
+                                                                            chooseModel: { composing = false; panel = .models },
+                                                                            stop: chat.phase == .replying && chat.stopRequest == nil ? { Task { await chat.stopTurn() } } : nil) : nil) {
+                // Subagents are in 任务 (the ledger lists them) and under the turn that started them: no button of their own.
+                EmptyView()
+            }
+        }
+        .transformEnvironment(\.manulVisible) { $0 = $0 && sheetClosed && !chat.switchingSession }
+        // A conversation on this phone opens in a moment: the pill says so only when it takes longer.
+        .task(id: chat.switchingSession) {
+            switchingLong = false
+            guard chat.switchingSession else { return }
+            try? await Task.sleep(for: .milliseconds(500))
+            if !Task.isCancelled { switchingLong = true }
+        }
+        .disabled(chat.switchingSession)
+    }
+
+    private func headerSubtitle(_ online: Bool) -> String {
+        if chat.switchingSession { return chat.creatingSession ? String(localized: "正在创建会话…") : String(localized: "正在加载对话…") }
         switch chat.phase {
         case .connecting: return onPhone ? String(localized: "正在启动…") : String(localized: "正在连接")
         case .offline:
@@ -497,7 +676,7 @@ extension ChatView {
     }
 
     /// 正在连接、正在停止、生成中：顶栏状态点呼吸。
-    fileprivate var headerBusy: Bool {
+    private var headerBusy: Bool {
         if chat.switchingSession { return true }
         switch chat.phase {
         case .connecting: return true
@@ -507,7 +686,7 @@ extension ChatView {
         }
     }
 
-    fileprivate func headerTone(_ online: Bool) -> Color? {
+    private func headerTone(_ online: Bool) -> Color? {
         if !chat.interactions.isEmpty { return .orange }
         switch chat.phase {
         case .replying: return .accentColor
@@ -516,9 +695,35 @@ extension ChatView {
         default: return nil
         }
     }
+}
 
+/// The phone-control setup card, drawn on its own: whether the chat can take its message now follows the turn, and
+/// the screen under it is not drawn again for that.
+
+/// What the screen does as turns start and end, in a view of its own: [changed] hears each change of `phase` (and
+/// the one at the start, `initial`), and the modes the host reports are read again. The screen's own body reads no
+/// `phase`, so it is not drawn again for each turn.
+private struct ChatTurnWatch: View {
+    let chat: Conversation
+    let changed: (Conversation.Phase, _ initial: Bool) -> Void
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        Color.clear
+            .onChange(of: chat.phase, initial: true) { old, new in changed(new, old == new) }
+            .task(id: "\(chat.connection?.sessionGeneration.uuidString ?? "")/\(chat.phase == .replying)/\(chat.switchingSession)/\(scenePhase)") {
+                guard scenePhase == .active else { return }
+                await chat.refreshSessionModes()
+            }
+    }
+}
+
+private enum PlusAction { case photos, camera, file, video, permission, folders }
+
+extension ChatView {
     private var placeholder: String {
-        if chat.isMainThread || chat.isDeviceMain || chat.pendingMain { return String(localized: "跟 Pallas 说…") }
+        if chat.replyQuote != nil { return String(localized: "回复这条消息") }
+        if chat.isMainThread || chat.showsDeviceMain || chat.pendingMain { return String(localized: "跟 Pallas 说…") }
         let title = chat.title.trimmingCharacters(in: .whitespacesAndNewlines)
         if chat.creatingSession || title.isEmpty || title == String(localized: "新对话") { return String(localized: "说说这个话题") }
         return String(localized: "接着聊\(title)")
@@ -545,6 +750,15 @@ extension ChatView {
         return chat.notice != nil ? String(localized: "没连上，点这里重试") : String(localized: "点这里连接")
     }
 
+
+    fileprivate func sendPhotos(_ photos: [DraftAttachment], _ words: String) { sendNow(words, photos) }
+
+    /// Out at once, or as soon as the engine is up; what is in the field stays there.
+    private func sendNow(_ text: String, _ files: [DraftAttachment]) {
+        if isOnline { chat.enqueueOnlineSend(text, attachments: files, how: .normal, returningTo: draftAddress(), quote: nil) }
+        else { sendOnceReady(text, attachments: files, quote: nil) }
+    }
+
     /// An example from the empty state: into the composer, for the person to edit and send.
     fileprivate func useExample(_ text: String) {
         chat.draft = text
@@ -552,11 +766,13 @@ extension ChatView {
         composing = true
     }
 
-    private func beginReply(to excerpt: String) {
+    private func beginReply(to excerpt: String, mine: Bool) {
         guard canType, !chat.switchingSession else { return }
         stopDictationWriting()
         palette.close()
+        FeatureUse.note("reply")
         chat.replyQuote = excerpt
+        chat.replyQuoteMine = mine
         voiceMode = false
         composing = true
     }
@@ -570,30 +786,10 @@ extension ChatView {
         let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(draftTypeSize))
         let draftFont = UIFontMetrics(forTextStyle: .body).scaledFont(for: .systemFont(ofSize: 17 * typeSize.factor), compatibleWith: traits)
         VStack(spacing: 6) {
-            // How full the conversation is, over the field and only past half. The permissions are in 设置 › 权限.
-            if !creating && canType && composerNotice {
-                HStack(spacing: 6) {
-                    Spacer(minLength: 0)
-                    contextRing
-                }.padding(.horizontal, 4)
-            }
+            // Nothing rides above the field: how long the conversation is lives in 对话详情 › 对话长度, the to-dos
+            // under Pallas's portrait while it works, the permissions in 设置 › 权限.
             VStack(spacing: 0) {
-                if importsInProgress > 0 { ProgressView().accessibilityLabel("读取图片") }
-                if !creating, let quote = chat.replyQuote {
-                    HStack(spacing: 8) {
-                        Image(systemName: "quote.opening").foregroundStyle(Color.accentColor).accessibilityHidden(true)
-                        Text(verbatim: quote).font(.subheadline).lineLimit(2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .accessibilityLabel("引用").accessibilityValue(Text(verbatim: quote))
-                            .accessibilityIdentifier("composerReplyQuote")
-                        Button { chat.replyQuote = nil } label: {
-                            Image(systemName: "xmark").font(.subheadline).frame(width: 44, height: 44)
-                        }.accessibilityLabel("移除引用")
-                    }
-                    .padding(.leading, 12)
-                    .background(ChatColors.selected, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-                    .padding(.horizontal, 6).padding(.top, 6)
-                }
+                if importsInProgress > 0 { ProgressView().accessibilityLabel("读取文件") }
                 if !creating && !chat.attachments.isEmpty {
                     ComposerTray(items: chat.attachments) { chat.removeAttachment($0.id) }
                         .padding(.horizontal, 8).padding(.top, 8)
@@ -628,8 +824,11 @@ extension ChatView {
                                                 guard !draftEmpty, importsInProgress == 0, !chat.forking else { return }
                                                 if chat.phase == .replying { submit(.steer) }
                                                 else if chat.phase == .ready || isConnecting { submit(.normal) }
-                                            })
+                                            },
+                                            dictationTail: dictationBase != nil && voice.handsFree && voice.recording ? voice.live.guessTail : nil)
                                 .id(chat.draftID)
+                                // Where a sent message flies from.
+                                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { SendFlight.shared.place.field = $0 }
                                 // Once the words take a second line, the composer turns into the card.
                                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                                     guard height >= 20 else { return }
@@ -656,10 +855,11 @@ extension ChatView {
                     }
                 }
                 .padding(4)
-                .onChange(of: draftEmpty) { _, empty in if empty { wrapped = false } }
+                .onChange(of: draftEmpty) { _, empty in if empty, wrapped { wrapped = false } }
             }
-            // A capsule while it is one line; a card with large round corners once it grows (lines, a quote, pictures).
-            .background(ChatColors.chip, in: RoundedRectangle(cornerRadius: tallComposer ? 26 : 22, style: .continuous))
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { SendFlight.shared.place.bar = $0 }
+            // A capsule while it is one line; a card with large round corners once it grows (lines, pictures).
+            .background(ChatColors.field, in: RoundedRectangle(cornerRadius: tallComposer ? 26 : 22, style: .continuous))
             .shadow(color: .black.opacity(0.05), radius: 8, y: 2)
             // 无痕旁聊's field has a dashed edge, as its tag does.
             .overlay(RoundedRectangle(cornerRadius: tallComposer ? 26 : 22, style: .continuous)
@@ -701,15 +901,9 @@ extension ChatView {
         .animation(Motion.std(Motion.quick), value: voiceMode)
     }
 
-    /// The composer is the card: the words wrapped to a second line, or a quote or pictures ride along.
+    /// The composer is the card: the words wrapped to a second line, or pictures ride along.
     private var tallComposer: Bool {
-        !chat.creatingSession && !voiceMode && (wrapped || chat.replyQuote != nil || !chat.attachments.isEmpty)
-    }
-
-    /// Something to show over the composer: the conversation past half full.
-    private var composerNotice: Bool {
-        guard let meter = chat.contextMeter, meter.window > 0 else { return false }
-        return Double(meter.used) / Double(meter.window) >= 0.5
+        !chat.creatingSession && !voiceMode && (wrapped || !chat.attachments.isEmpty)
     }
 
     private var plusButton: some View {
@@ -717,39 +911,23 @@ extension ChatView {
             .accessibilityLabel(String(localized: "添加图片或文件")).accessibilityIdentifier("composerPlus")
     }
 
-    @ViewBuilder private var contextRing: some View {
-        // Shown once half the window is used: below that it says nothing worth a glance.
-        if let meter = chat.contextMeter, meter.window > 0, Double(meter.used) / Double(meter.window) >= 0.5 {
-            let fraction = min(1, max(0, Double(meter.used) / Double(meter.window)))
-            let percent = Int((fraction * 100).rounded())
-            Button { composerSheet = .usage } label: { ContextRing(fraction: fraction) }
-                .accessibilityLabel(String(localized: "对话长度已用 \(percent)%")).accessibilityIdentifier("contextRing")
-        }
-    }
-
-    /// 停止 / 空 / 发送之间换图：新图从 0.4 倍弹出，发送的纸飞机朝右上飞走。
     private var sendKey: String { talkKey ?? (draftEmpty ? "idle" : "send") }
 
+    /// 写了字，发送键从 0.4 倍弹出来；发出去时整条输入框收成气泡，它当场就没了。两个键一直都在，只换哪个看得见：
+    /// 换成另一个视图，旧的会在原来的位置多留一会儿，而输入框已经往下走了。
     private var sendButton: some View {
-        ZStack {
-            sendButtonKey.transition(sendKey == "send" ? .sendAway : .keySwap)
-                .id(sendKey)
+        let ready = sendKey == "send"
+        return ZStack {
+            ComposerIcon(symbol: "arrow.up", active: true).opacity(ready ? 0 : 0.28)
+                .accessibilityLabel(String(localized: "发送")).accessibilityAddTraits(.isButton).accessibilityHidden(ready)
+            // While Pallas replies, a message like any other: Pallas reads it before its next step and before any action
+            // it chose without it. No 插话 / 排队 / 中断 to choose from. The turn is read at the tap, so the screen is not
+            // drawn again when a reply starts or ends.
+            Button { submit(chat.phase == .replying ? .steer : .normal) } label: { ComposerIcon(symbol: "arrow.up", active: true, fill: .accentColor) }
+                .accessibilityLabel(String(localized: "发送")).accessibilityIdentifier("sendHostMessage").disabled(!ready || (!isOnline && !isConnecting) || chat.forking)
+                .scaleEffect(ready ? 1 : 0.4).opacity(ready ? 1 : 0).allowsHitTesting(ready).accessibilityHidden(!ready)
         }
-        .animation(Motion.thumbSpring, value: sendKey)
-    }
-
-    @ViewBuilder private var sendButtonKey: some View {
-        if sendKey == "idle" {
-            ComposerIcon(symbol: "arrow.up", active: true).opacity(0.28).accessibilityLabel(String(localized: "发送")).accessibilityAddTraits(.isButton)
-        } else if chat.phase == .replying {
-            // A message like any other: Pallas reads it before its next step and before any action it chose
-            // without it. No 插话 / 排队 / 中断 to choose from.
-            Button { submit(.steer) } label: { ComposerIcon(symbol: "arrow.up", active: true, fill: .accentColor) }
-                .accessibilityLabel(String(localized: "发送")).accessibilityIdentifier("sendHostMessage").disabled(chat.forking)
-        } else {
-            Button { submit(.normal) } label: { ComposerIcon(symbol: "arrow.up", active: true, fill: .accentColor) }
-                .accessibilityLabel(String(localized: "发送")).accessibilityIdentifier("sendHostMessage").disabled((chat.phase != .ready && !isConnecting) || chat.forking)
-        }
+        .animation(ready ? Motion.thumbSpring : nil, value: ready)
     }
 
     // MARK: Voice input (像微信：🎤 切到按住说话)
@@ -801,10 +979,10 @@ extension ChatView {
     /// was sent or edited meanwhile, which the last words must not undo.
     private func finishDictation() {
         voice.held = false
-        let session = chat.historySessionID
+        let session = chat.historySession
         Task {
             let said = await voice.finish()
-            guard chat.historySessionID == session, !chat.switchingSession else { return }
+            guard chat.historySession == session, !chat.switchingSession else { return }
             defer { dictationBase = nil; dictationWritten = nil }
             guard let said, let base = dictationBase, chat.draft == (dictationWritten ?? base) else { return }
             if said.isEmpty {
@@ -867,10 +1045,10 @@ extension ChatView {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             return
         }
-        let session = chat.historySessionID
+        let session = chat.historySession
         Task {
             let said = await voice.finish()
-            guard chat.historySessionID == session, !chat.switchingSession else { return }
+            guard chat.historySession == session, !chat.switchingSession else { return }
             talkKey = nil
             guard let said else { return }
             guard !said.isEmpty else {
@@ -915,7 +1093,9 @@ extension ChatView {
         }
         chat.attachments = []
         chat.replyQuote = nil
-        chat.draft = ""; composing = false
+        SendFlight.shared.launch(text)
+        // The field goes back to one line with the same pass that empties it, not one more after it.
+        chat.draft = ""; composing = false; wrapped = false
         if !isOnline { sendOnceReady(text, attachments: attached, quote: quote); return }
         chat.enqueueOnlineSend(text, attachments: attached, how: how, returningTo: draftAddress(), quote: quote)
     }
@@ -972,28 +1152,20 @@ extension ChatView {
     // MARK: Dock above the composer
 
     @ViewBuilder var dock: some View {
-        if !queued.isEmpty || !chat.todos.isEmpty || chat.fullAuto {
+        if !queued.isEmpty {
             VStack(spacing: 6) {
-                if chat.fullAuto {
-                    ComposerFullAutoStatus { chat.setFullAuto(false) }
-                        .transition(.offset(y: 14).combined(with: .opacity))
-                }
                 ForEach(queued) { entry in
                     ComposerQueuedMessage(text: entry.text, starting: entry.starting, cancel: { chat.cancelQueued(entry.id) })
-                        .transition(.offset(y: 14).combined(with: .opacity))
-                }
-                if !chat.todos.isEmpty {
-                    ComposerTodoList(todos: chat.todos, running: chat.phase == .replying, expanded: $todosOpen)
                         .transition(.offset(y: 14).combined(with: .opacity))
                 }
             }.padding(.horizontal, 16).padding(.bottom, 6)
         }
     }
 
-    // MARK: ＋ panel and usage
+    // MARK: ＋ panel
 
     /// ＋: camera and photo library across the top, then 添加文件 and 添加视频, and on 本机 the folders
-    /// it may read (全自动 is in 设置 › 权限). Every system picker opens after this sheet dismisses so an
+    /// it may read. Every system picker opens after this sheet dismisses so an
     /// embedded out-of-process PhotosPicker cannot hijack the sheet's detents or hit-testing.
     var plusPanel: some View {
         let full = chat.attachmentRoom == 0 || importsInProgress > 0
@@ -1027,7 +1199,7 @@ extension ChatView {
             .disabled(chat.botSession).padding(16).padding(.top, 8)
         }
         .foregroundStyle(ChatColors.ink)
-        .background(ChatColors.panel.ignoresSafeArea())
+        .background(ChatColors.page.ignoresSafeArea())
         .presentationDetents([.medium, .large]).presentationDragIndicator(.visible).presentationCornerRadius(28)
     }
 
@@ -1058,24 +1230,6 @@ extension ChatView {
         case .folders: composerSheet = .folders
         }
     }
-
-    var usageSheet: some View {
-        NavigationStack {
-            ComposerUsage(chat: chat, canCompact: chat.phase == .ready) {
-                composerSheet = nil
-                Task { await chat.compactFromComposer() }
-            }
-            .navigationTitle(String(localized: "用量")).navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button(String(localized: "完成")) { composerSheet = nil } }
-        }.presentationDetents([.medium])
-    }
-
-    static func tokens(_ count: Int) -> String {
-        if count >= 1_000_000 { return String(format: "%.1fM", Double(count) / 1_000_000).replacingOccurrences(of: ".0M", with: "M") }
-        if count >= 1000 { return "\(Int((Double(count) / 1000).rounded()))K" }
-        return "\(count)"
-    }
-
 }
 
 /// The system camera, for the ＋ panel's 拍照.

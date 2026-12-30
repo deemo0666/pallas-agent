@@ -32,17 +32,24 @@ struct HostSessionRow: Identifiable {
         cwd = object["cwd"] as? String
         blank = object["blank"] as? Bool == true
         // The main conversation's segments open from its own row, never as conversations of their own.
-        unlisted = Self.unlistedIDs.contains(id) || PAKernel.isSegment(id) || Self.deviceMains.contains(id)
+        var profileSession = false
+        unlisted = profileSession || Self.unlistedIDs.contains(id) || PAKernel.isSegment(id) || Self.deviceMains.contains(id)
         let values = (object["projections"] as? Object)?["values"] as? Object
         let named = (values?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         title = !named.isEmpty ? named : object["blank"] as? Bool == true ? String(localized: "新对话") : String(localized: "未命名对话")
+    }
+
+    /// A side chat as the drawer last showed it (`DrawerFace`), drawn until the host lists its own.
+    init(face row: DrawerFace.Row) {
+        id = row.id; title = row.title; created = row.created; updated = Int64(row.updated.timeIntervalSince1970 * 1000)
+        running = false; available = false; parent = nil; subagent = false; cwd = nil; snippet = nil; blank = false; unlisted = false
     }
 
     var updatedDate: Date { Date(timeIntervalSince1970: Double(updated) / 1000) }
 
     /// Other devices' main conversations (their own Pallas, opened from the portrait), as each said when switched to:
     /// like 本机's, not a conversation of the list.
-    private static let deviceMainsKey = "deviceMainSessions"
+    private static let deviceMainsKey = AppProfile.key("deviceMainSessions")
     static var deviceMains: Set<String> { Set(UserDefaults.standard.stringArray(forKey: deviceMainsKey) ?? []) }
     static func rememberDeviceMain(_ id: String) {
         var ids = UserDefaults.standard.stringArray(forKey: deviceMainsKey) ?? []
@@ -51,7 +58,7 @@ struct HostSessionRow: Identifiable {
         UserDefaults.standard.set(ids, forKey: deviceMainsKey)
     }
 
-    private static let unlistedKey = "unlistedSessions"
+    private static let unlistedKey = AppProfile.key("unlistedSessions")
     static var unlistedIDs: Set<String> { Set(UserDefaults.standard.stringArray(forKey: unlistedKey) ?? []) }
     /// Keeps a conversation out of the conversation list, search and Spotlight: one that runs turns for
     /// something with its own screen. Call it before the conversation's first message.

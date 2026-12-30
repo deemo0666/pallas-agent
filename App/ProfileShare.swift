@@ -500,11 +500,7 @@ struct ProfileRestorePoint: Codable, Identifiable {
     var restored: Date?
 
     private static var file: URL {
-        #if os(macOS)
-        let root = URL.applicationSupportDirectory.appending(path: Bundle.main.bundleIdentifier ?? "pallas.mac")
-        #else
         let root = URL.applicationSupportDirectory
-        #endif
         let folder = root.appending(path: "profile-share", directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         return folder.appending(path: "restore-points.json")
@@ -521,11 +517,7 @@ struct ProfileRestorePoint: Codable, Identifiable {
         points.insert(point, at: 0)
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(Array(points.prefix(10)))
-        #if os(macOS)
-        try data.write(to: file, options: .atomic)
-        #else
         try data.write(to: file, options: [.atomic, .completeFileProtection])
-        #endif
         NotificationCenter.default.post(name: changed, object: nil)
     }
 

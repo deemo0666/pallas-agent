@@ -10,19 +10,6 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { trackLoopbackListeners } = require('./listener.cjs');
 const [home, workspace, descriptor, commandDescriptor, phoneControl, uiNames, appFront] = process.argv.slice(2);
-// The engine is some 7000 files that the interpreter (--jitless) compiles again at every start: keep
-// their bytecode in Caches. A new app build lives at a new path, so each build keeps its own folder
-// and the folders of earlier builds go.
-function compileCache() {
-  try {
-    const root = path.join(require('node:os').homedir(), 'Library/Caches/dsh-compile-cache');
-    const build = require('node:crypto').createHash('sha256').update(__dirname).digest('hex').slice(0, 16);
-    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-    for (const name of fs.readdirSync(root)) if (name !== build) fs.rmSync(path.join(root, name), { recursive: true, force: true });
-    require('node:module').enableCompileCache(path.join(root, build));
-  } catch {}
-}
-compileCache();
 require('./ui-names.cjs').set(uiNames);
 const fd = Number(descriptor);
 const listeners = trackLoopbackListeners();
@@ -62,21 +49,33 @@ async function relisten() {
 }
 // Memory needs no pipe to work; dreaming listens on it when there is one.
 const memoryReply = require('./memory.cjs').install(send, home);
+const context = require('./context.cjs');
+const warmContext = context.install();
 // After memory.cjs: the task_notes tool registers through the memory hook.
 require('./task-notes.cjs').install(home);
 // After task-notes.cjs: plugin_market registers through the same hook.
 require('./plugin-market.cjs').install();
+// Compaction that fits the model it goes to, also right after a switch to a smaller window (compaction-fit.cjs).
+require('./compaction-fit.cjs').install();
+// The model on this phone: a short prompt, a few tools and a history cut to its window (local-lite.cjs).
+const localModelReply = require('./local-lite.cjs').install(send);
 // Command handlers of modules this build may leave out, by name.
 const optionalReplies = {};
 if (commandDescriptor !== undefined) {
   let calculatorReply = () => {};
   let peerHistoryReply = () => {};
   const folderReply = require('./iphone-folders.cjs').install(send);
+  // read opens a PDF as the text of its pages, which the app takes out with PDFKit (documents.cjs).
+  optionalReplies.documentReply = require('./documents.cjs').install(send);
+  optionalReplies.videoReply = require('./video-input.cjs').install(send);
   const macReply = require('./mac-host.cjs').install(send);
-  // After mac-host.cjs: claude_desktop registers through the mac_task hook.
-  const claudeReply = require('./claude-desktop.cjs').install(send);
   const appleReply = require('./apple-model.cjs').install(send);
+  // Apple's model on Private Cloud Compute as a chat model. After compaction-fit.cjs, whose parts it answers.
+  optionalReplies.appleCloudReply = require('./apple-cloud.cjs').install(send);
   const lanReply = require('./lan.cjs').install(send);
+  // After lan.cjs: app_guide registers through the lan_services hook.
+  optionalReplies.guideReply = require('./app-guide.cjs').install(send);
+  optionalReplies.mediaReply = require('./media.cjs').install(send);
   let pallasBootTunnelReply = () => {};
   // After lan.cjs: run_shortcut registers through the lan_services hook.
   const shortcutReply = require('./shortcuts.cjs').install(send);
@@ -84,9 +83,14 @@ if (commandDescriptor !== undefined) {
   const appleDataReply = require('./apple-data.cjs').install(send);
   // After lan.cjs: the browser_* tools register through the lan_services hook.
   const browserReply = require('./browser.cjs').install(send);
-  let phoneCallReply = () => {}, deviceReply = () => {};
+  let phoneCallReply = () => {}, deviceReply = () => {}, groupReply = () => {};
+  // The sign-ins of MCP servers and mcp_and_skills, which adds servers and skills when the person says so in the chat: in
+  // the person's own conversations and their helpers (the main conversation hands off what takes several steps, and a helper's
+  // cards reach the person too), not for someone else in a room, 无痕旁聊 or a scheduled run.
+  let mayAdd = () => true;
+  optionalReplies.mcpReply = require('./mcp-tool.cjs').install(send, mayAdd);
   // After lan.cjs: its prompt registers through the lan_services hook.
-  const fullAutoReply = require('./full-auto.cjs').install(phoneControl);
+  const permissionReply = require('./permission.cjs').install(send, calculatorReply.enabled);
   const commands = new net.Socket({ fd: Number(commandDescriptor), readable: true, writable: false });
   commands.setEncoding('utf8');
   commands.unref();
@@ -102,8 +106,9 @@ if (commandDescriptor !== undefined) {
   });
   // Each line is parsed once and handed to every module. A module that throws is reported and the
   // rest still get the line: one bad reply must not reach the engine's fatal handler.
-  const handlers = { peerHistoryReply, folderReply, macReply, claudeReply, appleReply, lanReply, pallasBootTunnelReply, shortcutReply,
-    appleDataReply, browserReply, phoneCallReply, deviceReply, fullAutoReply, calculatorReply, memoryReply, ...optionalReplies };
+  const handlers = { peerHistoryReply, folderReply, macReply, appleReply, lanReply, pallasBootTunnelReply, shortcutReply,
+    appleDataReply, browserReply, phoneCallReply, deviceReply, groupReply, permissionReply, calculatorReply, memoryReply, localModelReply,
+    ...optionalReplies };
   function dispatch(line) {
     if (!line.startsWith('{')) return;
     let message;
@@ -126,7 +131,7 @@ function mark(stage) {
 if (timingFile) {
   mark('node');
   require('node:diagnostics_channel').subscribe('undici:request:create', ({ request }) => {
-    if (request.origin === 'https://api.openai.com' && request.path === '/v1/responses') mark('model-request');
+    if (!context.isWarming() && request.origin === 'https://api.openai.com' && request.path === '/v1/responses') mark('model-request');
   });
 }
 // Profiles written before history search keep everything they say and get its rows appended once.
@@ -187,6 +192,8 @@ async function start() {
   process.env.DSH_TELEMETRY_DISABLED = '1';
   process.chdir(fs.realpathSync(workspace));
   require('./workspace.cjs').install(process.cwd());
+  // An attachment is given to the model as a link in the workspace, so Linux can open it too (attachments.cjs).
+  require('./attachments.cjs').install(process.cwd());
   process.env.DSH_IOS_PERSONA = require('./prompts/persona.cjs').system;
   const root = path.dirname(__dirname);
   // The app bundle is read-only: boot remembers what it learns about the files in it (patches/zz-startup.diff).
@@ -195,10 +202,15 @@ async function start() {
   process.env.DSH_IOS_BOOT_FACTS = path.join(require('node:os').homedir(), 'Library/Caches/dsh-boot-facts.json');
   // Only this engine writes the session root, always zstd: no need to read every session at start to prove it.
   process.env.DSH_IOS_SINGLE_ENCODING = '1';
-  process.env.DSH_IOS_SESSION_HEADERS = path.join(require('node:os').homedir(), 'Library/Caches/dsh-session-headers.json');
+  // These two are indexes of the sessions under the home. A demo run (App/AppProfile.swift) has its own
+  // home, and its own copies of them, so neither side starts from the other's list of conversations.
+  // AppProfile.cache names them the same way.
+  const profileCache = name => path.join(require('node:os').homedir(), 'Library/Caches',
+    (process.env.DSH_IOS_PROFILE ? process.env.DSH_IOS_PROFILE + '-' : '') + name);
+  process.env.DSH_IOS_SESSION_HEADERS = profileCache('dsh-session-headers.json');
   // The workspace registry starts from the session headers the last start indexed and takes the first
   // listing after this start as its index, instead of listing every session before the engine answers.
-  process.env.DSH_IOS_WORKSPACE_INDEX = path.join(require('node:os').homedir(), 'Library/Caches/dsh-workspace-index.json');
+  process.env.DSH_IOS_WORKSPACE_INDEX = profileCache('dsh-workspace-index.json');
   process.env.DSH_SYSTEM_FRAMEWORK = path.join(root, 'Frameworks/DshSystem.framework/DshSystem');
   // Skills that ship with the app (skills/<name>/SKILL.md): listed with the person's own, never removable.
   process.env.DSH_BUNDLED_SKILL_DIR = path.join(__dirname, 'skills');
@@ -210,7 +222,7 @@ async function start() {
       pending = lines.pop();
       for (const line of lines) {
         const match = /dsh web:\s+(http:\/\/127\.0\.0\.1:\d+\/\?token=[^\s]+)/.exec(line);
-        if (match && !login) { login = match[1]; mark('engine-ready'); report({ url: login }); }
+        if (match && !login) { login = match[1]; mark('engine-ready'); report({ url: login }); warmContext(); }
       }
       const done = typeof encoding === 'function' ? encoding : callback;
       if (typeof done === 'function') queueMicrotask(done);

@@ -22,7 +22,7 @@ struct MacTaskLiveView: View {
                         }
                     }
                 }
-                .font(StreamRow.detail).foregroundStyle(ChatColors.tertiary)
+                .scaledFont(StreamRow.detail).foregroundStyle(ChatColors.tertiary)
                 .accessibilityElement(children: .combine).accessibilityIdentifier("macTaskStage")
 
                 let shown = running ? Array(live.steps.suffix(4)) : live.steps
@@ -30,7 +30,7 @@ struct MacTaskLiveView: View {
 
                 if running, !live.note.isEmpty {
                     Text(verbatim: live.note.replacingOccurrences(of: "\n", with: " "))
-                        .font(StreamRow.detail).foregroundStyle(ChatColors.secondary).lineLimit(2)
+                        .scaledFont(StreamRow.detail).foregroundStyle(ChatColors.secondary).lineLimit(2)
                 }
                 if let shot = live.screenshot {
                     Button { enlarged = true } label: {
@@ -41,20 +41,7 @@ struct MacTaskLiveView: View {
                     }
                     .buttonStyle(.plain).padding(.top, 4)
                     .accessibilityLabel("电脑屏幕截图").accessibilityIdentifier("macTaskScreenshot")
-                    #if os(macOS)
-                    .sheet(isPresented: $enlarged) {
-                        NavigationStack {
-                            ScreenshotViewer(image: shot)
-                                .toolbar {
-                                    ToolbarItem(placement: .cancellationAction) {
-                                        Button("关闭") { enlarged = false }.keyboardShortcut(.cancelAction)
-                                    }
-                                }
-                        }.desktopSheet(width: 600, height: 400)
-                    }
-                    #else
                     .fullScreenCover(isPresented: $enlarged) { ScreenshotViewer(image: shot) }
-                    #endif
                 }
             }
             .padding(.leading, StreamRow.indent).padding(.bottom, 6)
@@ -80,10 +67,10 @@ struct MacTaskLiveView: View {
         return HStack(spacing: StreamRow.gap) {
             ToolGlyph(name: step.name).scaleEffect(0.85)
             HStack(spacing: 0) {
-                Text(step.verb).font(StreamRow.detail).foregroundStyle(ChatColors.secondary).lineLimit(1).layoutPriority(1)
+                Text(step.verb).scaledFont(StreamRow.detail).foregroundStyle(ChatColors.secondary).lineLimit(1).layoutPriority(1)
                 if !summary.isEmpty {
                     StreamDot()
-                    Text(verbatim: summary).font(StreamRow.detail).foregroundStyle(ChatColors.tertiary).lineLimit(1).truncationMode(.tail)
+                    Text(verbatim: summary).scaledFont(StreamRow.detail).foregroundStyle(ChatColors.tertiary).lineLimit(1).truncationMode(.tail)
                 }
             }
             Spacer(minLength: 8)

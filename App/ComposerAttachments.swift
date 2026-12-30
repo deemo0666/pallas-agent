@@ -80,16 +80,21 @@ struct DraftAttachment: Identifiable, Equatable {
     }
 
     private nonisolated static func photo(_ source: CGImageSource, name: String?) -> DraftAttachment? {
-        guard let picture = RasterFrames.frame(source, 0, pixels: photoPixels) else { return nil }
-        if CGImageSourceGetType(source) as String? == UTType.gif.identifier, CGImageSourceGetCount(source) > 1,
-           let gif = sanitizedGIF(source) {
-            return DraftAttachment(name: name ?? "photo-\(UUID().uuidString.prefix(8)).gif", body: .image(gif, mediaType: "image/gif"), size: gif.count)
+        ImageTiming.measure("photo", "library") {
+            guard let picture = RasterFrames.frame(source, 0, pixels: photoPixels) else { return nil }
+            if CGImageSourceGetType(source) as String? == UTType.gif.identifier, CGImageSourceGetCount(source) > 1,
+               let gif = sanitizedGIF(source) {
+                return DraftAttachment(name: name ?? "photo-\(UUID().uuidString.prefix(8)).gif", body: .image(gif, mediaType: "image/gif"), size: gif.count)
+            }
+            // PNG only when the file itself says it is see-through. ImageIO hands every HEIC photo back with an alpha
+            // channel, so going by the decoded picture made each library photo a 6 MB PNG instead of a JPEG.
+            if RasterFrames.hasAlpha(source),
+               [.premultipliedLast, .premultipliedFirst, .last, .first].contains(picture.alphaInfo),
+               let png = RasterFrames.encode(picture, as: .png), png.count <= maxImageBytes {
+                return DraftAttachment(name: name ?? "photo-\(UUID().uuidString.prefix(8)).png", body: .image(png, mediaType: "image/png"), size: png.count)
+            }
+            return jpeg(picture, name: name)
         }
-        if picture.alphaInfo == .premultipliedLast || picture.alphaInfo == .premultipliedFirst || picture.alphaInfo == .last || picture.alphaInfo == .first,
-           let png = RasterFrames.encode(picture, as: .png), png.count <= maxImageBytes {
-            return DraftAttachment(name: name ?? "photo-\(UUID().uuidString.prefix(8)).png", body: .image(png, mediaType: "image/png"), size: png.count)
-        }
-        return jpeg(picture, name: name)
     }
 
     private static func sanitizedGIF(_ source: CGImageSource) -> Data? {
@@ -108,7 +113,6 @@ struct DraftAttachment: Identifiable, Equatable {
         return out as Data
     }
 
-    #if os(iOS)
     /// A photo from the camera, the same way. Also slow: call it off the main thread.
     nonisolated static func photo(_ image: UIImage, name: String? = nil) -> DraftAttachment? {
         ImageTiming.measure("photo", "camera") {
@@ -124,7 +128,6 @@ struct DraftAttachment: Identifiable, Equatable {
             return jpeg(bitmap, name: name)
         }
     }
-    #endif
 
     /// JPEG at quality 0.85 with no metadata (no location or camera details leave the phone).
     private nonisolated static func jpeg(_ picture: CGImage, name: String?) -> DraftAttachment? {
@@ -138,6 +141,17 @@ struct DraftAttachment: Identifiable, Equatable {
 
     /// A file from the system picker: an inline image when its bytes say so, else a file to upload.
     static func file(_ url: URL) throws -> DraftAttachment { try file(url, owner: nil) }
+
+    /// The photo library's URL expires at the end of the transfer. Keep a single owned copy, with
+    /// the same lifetime as other draft files and no bookmark pointing at a temporary directory.
+    static func movie(_ source: URL) throws -> DraftAttachment {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let temporary = TemporaryFile(directory: folder)
+        let copy = folder.appending(path: source.lastPathComponent)
+        try FileManager.default.copyItem(at: source, to: copy)
+        return try file(copy, owner: temporary)
+    }
 
     private static func file(_ url: URL, owner: TemporaryFile?) throws -> DraftAttachment {
         let access = url.startAccessingSecurityScopedResource()
@@ -202,14 +216,6 @@ struct DraftAttachment: Identifiable, Equatable {
         let format = DateFormatter()
         format.dateFormat = "yyyyMMdd-HHmmss"
         return format.string(from: Date())
-    }
-
-    /// "1.2 MB", "860 KB", "12 B".
-    static func bytes(_ count: Int) -> String {
-        if count < 1024 { return "\(count) B" }
-        if count < 1024 * 1024 { return "\(Int((Double(count) / 1024).rounded())) KB" }
-        let mb = Double(count) / 1024 / 1024
-        return mb < 10 ? String(format: "%.1f MB", mb) : "\(Int(mb.rounded())) MB"
     }
 }
 
@@ -320,16 +326,14 @@ struct PickedChatPhoto: Transferable {
     }
 }
 
-/// A video picked in ＋ › 添加视频: copied out of the photo library to a file of this app's, which then goes in as a file.
+/// Keep the original movie as a file. Only the model request gets a prepared video (ChatVideoInput).
 struct PickedChatMovie: Transferable {
-    let url: URL
+    let attachment: DraftAttachment
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(importedContentType: .movie) { received in
-            let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let copy = folder.appending(path: received.file.lastPathComponent)
-            try FileManager.default.copyItem(at: received.file, to: copy)
-            return Self(url: copy)
+            let url = received.file
+            let item = try await Task.detached(priority: .userInitiated) { try DraftAttachment.movie(url) }.value
+            return Self(attachment: item)
         }
     }
 }
@@ -369,7 +373,7 @@ struct ComposerTray: View {
                 }
             }.padding(.horizontal, 6).padding(.top, 2)
         }
-        .frame(height: 70)
+        .frame(minHeight: 70).fixedSize(horizontal: false, vertical: true)
         .sheet(item: $previewFile) { item in FilePreviewSheet(source: item.source) }
         .sheet(item: $previewImage) { item in
             AttachmentPreview(title: item.name, dimensions: "", thumbnail: HostImage.shownThumbnail(item)) { item.imageData ?? Data() }
@@ -385,6 +389,7 @@ private struct DraftTile: View {
     /// A picked file's first page and page count, once looked up.
     @State private var facts: FileFacts?
     @Environment(\.displayScale) private var scale
+    @ScaledMetric(relativeTo: .caption) private var fileWidth: CGFloat = 168
     init(item: DraftAttachment) {
         self.item = item
         _thumbnail = State(initialValue: HostImage.shownThumbnail(item))
@@ -411,7 +416,7 @@ private struct DraftTile: View {
                 .task(id: item.id) {
                     if case .file(let url) = item.body { facts = await FileFacts.load(.local(url), bytes: item.size, scale: scale) }
                 }
-                .padding(.horizontal, 8).frame(width: 168, height: 56, alignment: .leading)
+                .padding(.horizontal, 8).padding(.vertical, 4).frame(width: min(300, fileWidth), alignment: .leading).frame(minHeight: 56)
                 .background(ChatColors.chip, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(ChatColors.line, lineWidth: 0.55))
                 .accessibilityElement(children: .combine)

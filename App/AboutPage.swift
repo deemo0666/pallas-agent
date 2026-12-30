@@ -8,8 +8,6 @@ import SwiftUI
 @MainActor @Observable
 final class UpdateChecker {
     static let shared = UpdateChecker()
-    static let dailyKey = "updateDailyCheck"
-    private static let lastKey = "updateLastChecked"
     private static let newerKey = "updateNewerVersion"
     private static let newerPageKey = "updateNewerPage"
 
@@ -23,42 +21,23 @@ final class UpdateChecker {
 
     private(set) var checking = false
     private(set) var outcome: Outcome?
-    private(set) var lastChecked: Date?
     /// A newer release seen by the last check, kept across launches for the hub row.
     private(set) var newer: (version: String, page: URL)?
 
     private init() {
         let defaults = UserDefaults.standard
-        lastChecked = defaults.object(forKey: Self.lastKey) as? Date
         if let version = defaults.string(forKey: Self.newerKey), let page = defaults.url(forKey: Self.newerPageKey),
            Self.compare(version, AppVersion.marketing) == .orderedDescending {
             newer = (version, page)
         }
     }
 
-    static var dailyEnabled: Bool { UserDefaults.standard.object(forKey: dailyKey) as? Bool != false }
-
-    static var feed: URL {
+    private static var feed: URL {
         #if DEBUG
         // Tests point this at another source: `-DSHUpdateFeed <url>` (a data: URL works).
         if let raw = UserDefaults.standard.string(forKey: "DSHUpdateFeed"), let url = URL(string: raw) { return url }
         #endif
         return URL(string: ProjectLinks.api + "/releases/latest")!
-    }
-
-    private static var interval: TimeInterval {
-        #if DEBUG
-        if let raw = UserDefaults.standard.string(forKey: "DSHUpdateInterval"), let seconds = TimeInterval(raw) { return seconds }
-        #endif
-        return 24 * 3600
-    }
-
-    /// At launch and back in front: once a day while 每日自动检查 is on.
-    func checkDailyIfDue() async {
-        guard Self.dailyEnabled, !checking else { return }
-        if let lastChecked, Date().timeIntervalSince(lastChecked) < Self.interval { return }
-        Log.connection.notice("daily update check")
-        await check()
     }
 
     func check() async {
@@ -67,9 +46,7 @@ final class UpdateChecker {
         defer { checking = false }
         let result = await Self.fetch(Self.feed)
         outcome = result
-        lastChecked = Date()
         let defaults = UserDefaults.standard
-        defaults.set(lastChecked, forKey: Self.lastKey)
         switch result {
         case .newer(let version, let page):
             newer = (version, page)
@@ -141,7 +118,6 @@ final class UpdateChecker {
 
 /// 关于: version and updates, and this project.
 struct AboutSettingsPage: View {
-    @AppStorage(UpdateChecker.dailyKey) private var daily = true
     private var updates: UpdateChecker { UpdateChecker.shared }
 
     var body: some View {
@@ -161,10 +137,11 @@ struct AboutSettingsPage: View {
                 if case .failed(let reason)? = updates.outcome {
                     Text(reason).font(.callout).foregroundStyle(SettingsStyle.warning).fixedSize(horizontal: false, vertical: true)
                 }
-                Toggle("每日自动检查", isOn: $daily).accessibilityIdentifier("aboutDailyCheck")
-                if let last = updates.lastChecked {
-                    LabeledContent("上次检查", value: last.formatted(date: .abbreviated, time: .shortened))
-                }
+            }.listRowBackground(ChatColors.chip)
+
+            Section {
+                Button { FeatureUse.note("guide"); AppGuide.asked.send() } label: { SettingsRowLabel(title: String(localized: "小教程")) }
+                    .buttonStyle(.plain).accessibilityIdentifier("aboutGuide")
             }.listRowBackground(ChatColors.chip)
 
             Section("本项目") {
@@ -175,7 +152,6 @@ struct AboutSettingsPage: View {
                     LabeledContent("开源组件源代码", value: ProjectLinks.componentSlug)
                 }.accessibilityIdentifier("aboutComponentSources")
                 NavigationLink("第三方许可") { ThirdPartyLicensesPage() }.accessibilityIdentifier("aboutLicenses")
-                Text("基于 DeepSeek Harness 构建 · 非 DeepSeek 官方应用")
             }.listRowBackground(ChatColors.chip)
         }
         .settingsPage(String(localized: "关于"))
@@ -222,6 +198,6 @@ struct ThirdPartyLicensesPage: View {
             } else {
                 Text("没能读取这个文件").foregroundStyle(.red).padding()
             }
-        }.background(ChatColors.canvas.ignoresSafeArea()).foregroundStyle(ChatColors.ink).navigationTitle("第三方许可")
+        }.background(ChatColors.page.ignoresSafeArea()).foregroundStyle(ChatColors.ink).navigationTitle("第三方许可")
     }
 }

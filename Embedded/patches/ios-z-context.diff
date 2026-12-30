@@ -1,0 +1,45 @@
+--- a/node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js
++++ b/node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js
+@@ -692,1 +692,1 @@
+-		const toolSet = await this.loopCtx.tools.resolve({
++		let toolSet = await this.loopCtx.tools.resolve({
+@@ -694,4 +694,6 @@
+-			modelSelection: selection,
+-			signal
+-		});
+-		try {
++			modelSelection: selection,
++			signal
++		});
++		try {
++			const pallas = globalThis[Symbol.for("dsh.ios.context")]?.select(toolSet, this, position.turn, selection, claimed);
++			if (pallas) toolSet = pallas.toolSet;
+@@ -700,3 +702,4 @@
+-				modelSelection: selection,
+-				toolSet
+-			});
++				modelSelection: selection,
++				toolSet
++			});
++			const pallasGuide = pallas?.compose(assembly, renderPrompt);
+@@ -723,1 +726,3 @@
+-				...decision,
++				...decision,
++				...pallas?.reset && { startsRequestSeries: true },
++				pallasGuide,
+@@ -890,1 +895,1 @@
+-			}, startsRequestSeries, signal);
++			}, startsRequestSeries, signal, decision.pallasGuide);
+@@ -1037,1 +1042,1 @@
+-	buildRequest(config, preparedCall, tools, position, startsRequestSeries, signal) {
++	buildRequest(config, preparedCall, tools, position, startsRequestSeries, signal, pallasGuide) {
+@@ -1097,1 +1102,2 @@
+-		const boundaryMessages = session.deriveMessages();
++		const boundaryMessages = session.deriveMessages();
++		if (pallasGuide) boundaryMessages.push(createUserMessage(pallasGuide));
+--- a/node_modules/@deepseek-ai/dsh-agent-preset-registry/lib/index.js
++++ b/node_modules/@deepseek-ai/dsh-agent-preset-registry/lib/index.js
+@@ -230,1 +230,2 @@
+-	if (leaked.length > 0) throw new Error(`Preset services require isolate realms: ${leaked.join(", ")}`);
++	if (leaked.length > 0) throw new Error(`Preset services require isolate realms: ${leaked.join(", ")}`);
++	globalThis[Symbol.for("dsh.ios.context")]?.mounted(ctx, id, scopeOf(ctx));

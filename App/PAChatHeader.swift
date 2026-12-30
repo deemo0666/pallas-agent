@@ -1,4 +1,3 @@
-import CoreText
 import SwiftUI
 
 /// The chat's top bar. Two floating glass buttons (the conversation list, and 任务 with how many things wait on you);
@@ -24,12 +23,13 @@ struct PAChatHeader<Trailing: View>: View {
     let titleTap: () -> Void
     let titleLabel: String
     var openTasks: (() -> Void)?
-    /// Pallas's page: the portrait and the line under it open it (main).
+    /// Pallas's page: the portrait and the name open it (main).
     var openActivity: (() -> Void)?
-    /// The title's menu (对话详情, 文件, 导出, 模型); without one the title does [titleTap].
+    /// A side conversation's title menu (对话详情, 文件, 导出, 模型); without one the title does [titleTap]. The main
+    /// conversation's is on Pallas's page.
     var titleMenu: TitleMenu?
-    /// A title menu of the conversation's own, in place of [titleMenu] (a device group's: its groups, name, devices).
-    var customMenu: AnyView?
+    /// A conversation can supply its own control over the same title and chevron.
+    var customTitleControl: AnyView?
     @ViewBuilder var trailing: () -> Trailing
 
     struct TitleMenu {
@@ -68,39 +68,40 @@ struct PAChatHeader<Trailing: View>: View {
                         .accessibilityIdentifier("headerTasks")
                 }
             }
-            center.padding(.horizontal, 60)
+            // The portrait and a title change places as the conversations under them do.
+            center.transition(.opacity).id(main).animation(Motion.arrive, value: main).padding(.horizontal, 60)
         }
         .foregroundStyle(ChatColors.ink)
         .padding(.horizontal, 16).padding(.top, main ? 0 : 4).padding(.bottom, 6)
+        // A bar stops growing here, like the system's own: any larger and it takes the conversation's place.
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
     }
 
     @ViewBuilder private var center: some View {
         if main {
-            let portrait: CGFloat = 46, ring: CGFloat = 2, inset: CGFloat = 8
+            // The cat floats on a frosted patch that follows its own outline and has no edge.
+            let portrait: CGFloat = 46, layer = portrait / PallasOutline.portrait
             VStack(spacing: 0) {
                 Button { (openActivity ?? openTasks ?? titleTap)() } label: {
-                    PallasAvatar(mood: mood, size: portrait, lively: true, cue: cue).padding(ring)
-                }.buttonStyle(.pressable)
+                    PallasAvatar(mood: mood, size: portrait, lively: true, cue: cue)
+                        .frame(width: layer, height: layer).background { SoftFrost(shape: PallasOutline()) }
+                        .contentShape(PallasOutline()).modifier(ZoomSource(id: "pallas"))
+                }.buttonStyle(.pressable).padding((portrait + 4 - layer) / 2)
                     .accessibilityLabel(String(localized: "Pallas 的主页"))
                     .accessibilityIdentifier("pallasPortrait")
-                // The name starts where the cat's fur starts and runs on to the right; the portrait stays centred.
                 // Capped so a long name stays clear of the 任务 button on a narrow phone.
-                titleControl {
-                    HStack(spacing: 4) {
-                        Text(verbatim: title).font(.headline).lineLimit(1).frame(maxWidth: 110, alignment: .leading)
-                        Image(systemName: "chevron.down").font(.caption.weight(.semibold)).foregroundStyle(ChatColors.muted.opacity(0.7))
-                    }.padding(.horizontal, inset).frame(minHeight: 26).contentShape(Rectangle())
-                }
-                .fixedSize()
-                .alignmentGuide(.leading) { $0[.leading] + inset + Self.inkStart(title) - ring - PallasAvatar.furInset(portrait) }
-                .frame(width: portrait + 2 * ring, alignment: .leading)
+                nameControl {
+                    Text(verbatim: title).font(.headline).lineLimit(1).frame(maxWidth: 124)
+                        .background { halo }
+                        .padding(.horizontal, 8).frame(minHeight: 26).contentShape(Rectangle())
+                }.fixedSize()
                 // What it is doing, on a small pill of its own (as under Muse's character): solid, lightly shadowed, so
                 // the messages scrolling under the bar never show through the words. Its place stays when there is
                 // nothing to say, so the header is one height whether Pallas is starting, working or resting.
                 Group {
-                    if !live.isEmpty { livePill(action: openActivity ?? openTasks ?? titleTap) }
-                    else if let status { statusPill(status, tone: statusTone, busy: busy, action: openActivity ?? openTasks ?? titleTap) }
-                    else { Color.clear.frame(height: 28).accessibilityHidden(true) }
+                    if !live.isEmpty { livePill(action: openTasks ?? titleTap) }
+                    else if let status { statusPill(status, tone: statusTone, busy: busy, action: openTasks ?? titleTap) }
+                    else { noPill }
                 }.padding(.top, 2)
             }
         } else {
@@ -111,30 +112,35 @@ struct PAChatHeader<Trailing: View>: View {
                         Text(verbatim: title).font(.headline).lineLimit(1)
                         if incognito { IncognitoTag() }
                         Image(systemName: "chevron.down").font(.caption.weight(.semibold)).foregroundStyle(ChatColors.muted.opacity(0.7))
-                    }.padding(.horizontal, 10).frame(minHeight: 44).contentShape(Rectangle())
+                    }.background { halo }
+                        .padding(.horizontal, 10).frame(minHeight: 44).contentShape(Rectangle())
                 }
                 // The same pill as the main conversation's, under the title; a tap opens 对话详情. Its place stays.
                 Group {
                     if !live.isEmpty { livePill(action: titleTap) }
                     else if let status { statusPill(status, tone: statusTone, busy: busy, action: titleTap) }
-                    else { Color.clear.frame(height: 28).accessibilityHidden(true) }
+                    else { noPill }
                 }.padding(.top, -6)
             }
         }
     }
 
-    /// How far in from its box the title's first letter is drawn at the headline size (P's stem starts 1.7 pt in), so
-    /// the letter itself, not its box, lines up with the cat.
-    private static func inkStart(_ title: String) -> CGFloat {
-        #if canImport(UIKit)
-        guard let first = title.first else { return 0 }
-        let line = CTLineCreateWithAttributedString(NSAttributedString(string: String(first),
-                                                                       attributes: [.font: UIFont.preferredFont(forTextStyle: .headline)]))
-        let ink = CTLineGetImageBounds(line, nil)
-        return ink.isNull ? 0 : max(0, ink.minX)
-        #else
-        return 0
-        #endif
+    /// The page's own colour behind the title, melting away around it: nothing to see on the bare page, and what scrolls
+    /// behind pales there. The system's blur (iOS 26 on) is all but gone at the height of the title, and the words ran
+    /// through each other.
+    private var halo: some View {
+        let page = incognito ? ChatColors.incognito : ChatColors.chat
+        return Capsule().fill(page.opacity(0.92)).padding(.horizontal, -12).padding(.vertical, -5).blur(radius: 6)
+            .allowsHitTesting(false).accessibilityHidden(true)
+    }
+
+    /// The name under the portrait: Pallas's page, as the portrait. A conversation without one (another device's main
+    /// conversation) keeps its title menu.
+    @ViewBuilder private func nameControl<Label: View>(@ViewBuilder _ label: () -> Label) -> some View {
+        if let openActivity {
+            Button(action: openActivity) { label() }.buttonStyle(.pressable)
+                .accessibilityLabel(titleLabel).accessibilityIdentifier("chatTitle")
+        } else { titleControl(label) }
     }
 
     /// The title: a menu when there is one (对话详情, 文件, 导出, then 模型 with the model in use), else a button.
@@ -159,10 +165,8 @@ struct PAChatHeader<Trailing: View>: View {
             } label: { label() }
                 .buttonStyle(.pressable).foregroundStyle(ChatColors.ink)
                 .accessibilityLabel(titleLabel).accessibilityIdentifier("chatTitle")
-        } else if let customMenu {
-            Menu { customMenu } label: { label() }
-                .buttonStyle(.pressable).foregroundStyle(ChatColors.ink)
-                .accessibilityLabel(titleLabel).accessibilityIdentifier("chatTitle")
+        } else if let customTitleControl {
+            label().accessibilityHidden(true).overlay { customTitleControl }
         } else {
             Button(action: titleTap) { label() }
                 .buttonStyle(.pressable).accessibilityLabel(titleLabel).accessibilityIdentifier("chatTitle")
@@ -181,6 +185,11 @@ struct PAChatHeader<Trailing: View>: View {
         .animation(Motion.reduced ? nil : Motion.std(Motion.standard), value: live)
     }
 
+    /// The pill's place while there is nothing to say, as high as the pill at any text size.
+    private var noPill: some View {
+        Text(verbatim: " ").font(.footnote).padding(.vertical, 4).frame(minHeight: 28).hidden().accessibilityHidden(true)
+    }
+
     /// A small capsule: a dot in [tone] (breathing while busy), the words on one line, 「还有 n 件」 for what else is going
     /// on. Amber all over while something waits on you: the state that most needs to be seen.
     private func statusPill(_ text: String, tone: Color?, busy: Bool, more: Int = 0, action: @escaping () -> Void) -> some View {
@@ -194,7 +203,7 @@ struct PAChatHeader<Trailing: View>: View {
                     Text("还有 \(more) 件").font(.caption).foregroundStyle(ChatColors.muted).lineLimit(1).fixedSize()
                 }
             }
-            .padding(.horizontal, 12).frame(height: 28)
+            .padding(.horizontal, 12).padding(.vertical, 4).frame(minHeight: 28)
             .background {
                 Capsule().fill(ChatColors.chip)
                     .overlay(Capsule().fill(SettingsStyle.warning.opacity(warning ? 0.14 : 0)))
@@ -204,7 +213,7 @@ struct PAChatHeader<Trailing: View>: View {
         }
         .buttonStyle(.pressable).accessibilityIdentifier("chatStatus")
         .accessibilityLabel(text).accessibilityValue(more > 0 ? String(localized: "还有 \(more) 件") : "")
-        .accessibilityHint(main ? String(localized: "Pallas 的主页") : String(localized: "对话详情"))
+        .accessibilityHint(main ? String(localized: "任务") : String(localized: "对话详情"))
     }
 
 }
@@ -217,7 +226,7 @@ struct PAGlassButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol).font(.system(size: 17, weight: .regular))
-                .frame(width: 44, height: 44).glass(Circle())
+                .frame(width: 44, height: 44).clearGlass(Circle())
         }.buttonStyle(.pressable).foregroundStyle(ChatColors.ink).accessibilityLabel(label)
     }
 }

@@ -4,7 +4,7 @@
 // 引擎改了设置就自己连上或断开；状态来自 `mcpManager/watch`（每次变化推一份完整列表），重连用
 // `mcpManager/restart`。这里只添加 Streamable HTTP：手机上的引擎起不了子进程，stdio 跑不了；电脑上已有的
 // stdio 服务器照样列出，可以停用、重连和删除。请求头的值存进引擎凭据（`credentials/set`），设置里只记
-// `${credential:REF}`，删除服务器时一并清掉。
+// `${credential:REF}`，删除服务器时一并清掉。要在网页上登录的服务器见 McpSignIn.swift，只在本机上有。
 
 import SwiftUI
 
@@ -49,10 +49,13 @@ enum McpServers {
         let toolCount: Int?
         let lastError: String?
 
-        init(_ raw: Object?) {
-            state = raw?["state"] as? String ?? "connecting"
-            toolCount = (raw?["toolCount"] as? NSNumber)?.intValue
-            lastError = (raw?["lastError"] as? String) ?? ((raw?["result"] as? Object)?["cleanupError"] as? String)
+        /// `login`: how its sign-in stands (McpSignIn). It comes first: a connection can stand while the service turns every call away.
+        init(_ raw: Object?, login: String? = nil) {
+            let connection = raw?["state"] as? String ?? "connecting"
+            let asks = connection != "disabled" && ["needed", "waiting"].contains(login)
+            state = asks ? login! : connection
+            toolCount = asks ? nil : (raw?["toolCount"] as? NSNumber)?.intValue
+            lastError = asks ? nil : (raw?["lastError"] as? String) ?? ((raw?["result"] as? Object)?["cleanupError"] as? String)
         }
 
         var label: String {
@@ -63,6 +66,8 @@ enum McpServers {
             case "failed": String(localized: "连接失败")
             case "disabled": String(localized: "已停用")
             case "waiting-credentials": String(localized: "缺少凭据")
+            case "needed": String(localized: "需要登录")
+            case "waiting": String(localized: "正在登录")
             default: String(localized: "已断开")
             }
         }
@@ -71,7 +76,7 @@ enum McpServers {
             switch state {
             case "connected": SettingsStyle.ok
             case "failed": .red
-            case "reconnecting", "waiting-credentials": SettingsStyle.warning
+            case "reconnecting", "waiting-credentials", "needed", "waiting": SettingsStyle.warning
             default: nil
             }
         }
@@ -158,6 +163,7 @@ enum McpServers {
     static func remove(_ host: Harness, _ entry: Entry) async throws {
         try await mutate(host) { _ in [["op": "unset", "path": ["servers", entry.name]]] }
         for ref in entry.credentialRefs { _ = try? await host.rpcValue("credentials/unset", args: ["ref": ref]) }
+        if host.usesEmbeddedEngine { await McpSignIn.shared.forget(entry.name) }
     }
 
     @MainActor
@@ -171,7 +177,8 @@ enum McpServers {
 final class McpServerModel: ObservableObject {
     let host: Harness
     @Published var document: ConfigDocument?
-    @Published var statuses: [String: McpServers.Status] = [:]
+    @Published private var connections: [String: Object] = [:]
+    @Published private(set) var logins: [String: String] = [:]
     /// The engine has no `mcp-manager` row (an older computer, or one with it turned off).
     @Published var unsupported = false
     @Published var issue: String?
@@ -179,6 +186,20 @@ final class McpServerModel: ObservableObject {
     init(host: Harness) { self.host = host }
 
     var entries: [McpServers.Entry] { document.map(McpServers.entries) ?? [] }
+
+    func status(_ entry: McpServers.Entry) -> McpServers.Status {
+        McpServers.Status(connections[entry.name] ?? (entry.enabled ? nil : ["state": "disabled"]), login: logins[entry.name])
+    }
+
+    /// Which servers are there and how their connections stand, to know when to ask about the sign-ins again.
+    var connected: [String: String] { connections.mapValues { $0["state"] as? String ?? "" } }
+
+    /// Asked again whenever a connection or a sign-in stands otherwise. Another device's servers are signed in to there.
+    func readLogins() async {
+        guard host.usesEmbeddedEngine else { return }
+        let read = await McpSignIn.shared.logins()
+        if read != logins { logins = read }
+    }
 
     func reload() async {
         do {
@@ -198,9 +219,9 @@ final class McpServerModel: ObservableObject {
                 while !Task.isCancelled {
                     let frame = try await stream.next()
                     guard let list = frame["items"] as? [Object] else { continue }
-                    var next: [String: McpServers.Status] = [:]
-                    for item in list { if let name = item["name"] as? String { next[name] = McpServers.Status(item["status"] as? Object) } }
-                    statuses = next
+                    var next: [String: Object] = [:]
+                    for item in list { if let name = item["name"] as? String { next[name] = item["status"] as? Object ?? [:] } }
+                    connections = next
                     if names != nil && names != Set(next.keys) { await reload() }
                     names = Set(next.keys)
                 }
@@ -249,7 +270,7 @@ struct McpServersPage: View {
                         ForEach(Array(model.entries.enumerated()), id: \.element.id) { index, entry in
                             if index > 0 { SettingsDivider() }
                             NavigationLink { McpServerPage(model: model, name: entry.name) } label: {
-                                let status = model.statuses[entry.name] ?? McpServers.Status(entry.enabled ? nil : ["state": "disabled"])
+                                let status = model.status(entry)
                                 SettingsRowLabel(symbol: "nut", title: entry.name, value: status.label, dot: status.tone).padding(.horizontal, 16)
                             }.buttonStyle(SettingsRowStyle()).accessibilityIdentifier("mcpServer-" + entry.name)
                         }
@@ -273,6 +294,7 @@ struct McpServersPage: View {
         }
         .task { await model.reload() }
         .task(id: scenePhase == .active) { if scenePhase == .active { await model.follow() } }
+        .mcpLogins(model)
     }
 }
 
@@ -291,7 +313,7 @@ struct McpServerPage: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 if let entry {
-                    let status = model.statuses[name] ?? McpServers.Status(entry.enabled ? nil : ["state": "disabled"])
+                    let status = model.status(entry)
                     SettingsCard {
                         SettingsRowLabel(symbol: "nut", title: status.label, value: status.toolCount.map { String(localized: "工具") + " \($0)" },
                                          dot: status.tone, chevron: false).padding(.horizontal, 16).accessibilityIdentifier("mcpStatus")
@@ -299,6 +321,12 @@ struct McpServerPage: View {
                             Text(verbatim: error).font(.footnote).foregroundStyle(.red).lineLimit(4)
                                 .padding(.horizontal, 16).padding(.bottom, 12).accessibilityIdentifier("mcpError")
                         }
+                    }
+                    if status.state == "needed" || status.state == "waiting" {
+                        Button { signIn(entry) } label: {
+                            Text("登录").fontWeight(.semibold).frame(maxWidth: .infinity, minHeight: 34)
+                        }.prominentButton().disabled(busy || status.state == "waiting")
+                            .padding(.bottom, 12).accessibilityIdentifier("mcpSignIn")
                     }
                     SettingsCard {
                         if entry.transport == "stdio" {
@@ -321,6 +349,12 @@ struct McpServerPage: View {
                             Button { run { try await McpServers.restart(model.host, entry) } } label: {
                                 SettingsRowLabel(symbol: "retry", title: String(localized: "重新连接"), chevron: false).padding(.horizontal, 16)
                             }.buttonStyle(SettingsRowStyle()).disabled(busy).accessibilityIdentifier("mcpRestart")
+                            if model.logins[name] == "done" {
+                                SettingsDivider()
+                                Button { signIn(entry) } label: {
+                                    SettingsRowLabel(symbol: "key", title: String(localized: "重新登录"), chevron: false).padding(.horizontal, 16)
+                                }.buttonStyle(SettingsRowStyle()).disabled(busy).accessibilityIdentifier("mcpSignInAgain")
+                            }
                         }
                     }
                     if entry.own != nil {
@@ -349,6 +383,7 @@ struct McpServerPage: View {
         .onAppear { model.issue = nil }
         // The list's own watch stops while this page covers it.
         .task(id: scenePhase == .active) { if scenePhase == .active { await model.follow() } }
+        .mcpLogins(model)
     }
 
     private func detail(_ title: String, _ value: String) -> some View {
@@ -358,6 +393,10 @@ struct McpServerPage: View {
         }.padding(.horizontal, 16).padding(.vertical, 12).frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private func signIn(_ entry: McpServers.Entry) {
+        run { try await McpSignIn.shared.signIn(entry.name) }
+    }
+
     private func run(leaving: Bool = false, _ action: @escaping () async throws -> Void) {
         busy = true
         Task {
@@ -365,6 +404,20 @@ struct McpServerPage: View {
             busy = false
             if done && leaving { dismiss() }
         }
+    }
+}
+
+private extension View {
+    /// Keeps the model's sign-ins as they stand while the page shows.
+    func mcpLogins(_ model: McpServerModel) -> some View { modifier(McpLogins(model: model)) }
+}
+
+private struct McpLogins: ViewModifier {
+    @ObservedObject var model: McpServerModel
+    @ObservedObject private var sign = McpSignIn.shared
+
+    func body(content: Content) -> some View {
+        content.task(id: sign.revision) { await model.readLogins() }.task(id: model.connected) { await model.readLogins() }
     }
 }
 

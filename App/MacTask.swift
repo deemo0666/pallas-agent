@@ -2,11 +2,7 @@ import Combine
 import Foundation
 import OSLog
 
-#if os(macOS)
-private typealias TaskConfirmation = MacTaskConfirmation
-#else
 private typealias TaskConfirmation = PhoneConfirmation
-#endif
 
 /// 本机 → 电脑: the engine's `mac_task` tool. One task goes to DSH on a computer saved in 远程主机,
 /// in a conversation of its own there; the reply and the files that conversation presented come back.
@@ -74,9 +70,6 @@ final class MacTask: ObservableObject {
         let workspacePath: String?
     }
 
-    /// 权限 → 电脑任务: run without asking each time.
-    static let autoAllowKey = "macTaskAutoAllow"
-
     struct Cancel: Decodable { let macCancel: UUID }
 
     private var running: [UUID: Task<String, Error>] = [:]
@@ -91,15 +84,13 @@ final class MacTask: ObservableObject {
         return work
     }
 
-    #if os(iOS)
     func run(_ request: Request) async throws -> String {
         let roots = FileRoots(workspace: URL.documentsDirectory.appending(path: "workspace"),
-                              attachments: URL.applicationSupportDirectory.appending(path: "DSH/attachments"),
+                              attachments: AppProfile.engineHome.appending(path: "attachments"),
                               alias: "/root/workspace")
         let work = begin(request, in: roots)
         return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
     }
-    #endif
 
     /// The tool call ended on the engine's side (stopped turn or timeout).
     func cancel(_ id: UUID) {
@@ -121,10 +112,13 @@ final class MacTask: ObservableObject {
         let names = hosts.map(label).joined(separator: String(localized: "、"))
         if let wanted = wanted?.trimmingCharacters(in: .whitespacesAndNewlines), !wanted.isEmpty {
             let matches = hosts.filter { label($0).caseInsensitiveCompare(wanted) == .orderedSame || $0.address.caseInsensitiveCompare(wanted) == .orderedSame }
-            guard matches.count == 1 else {
+            if matches.count == 1 { return matches[0] }
+            // With one saved computer the model is told to leave the name out (prompts/mac-task.cjs); a name it gives
+            // anyway is its guess, like "Mac Studio" for the computer saved as "Mac.attlocal.net".
+            guard hosts.count == 1 else {
                 throw HostError(String(localized: "没找到这个名字的电脑。连接过的电脑：") + names, code: "mac_host_unknown", subject: names)
             }
-            return matches[0]
+            return hosts[0]
         }
         guard hosts.count == 1 else {
             throw HostError(String(localized: "连接过多台电脑，请说明用哪一台：") + names, code: "mac_host_ambiguous", subject: names)
@@ -166,20 +160,14 @@ final class MacTask: ObservableObject {
             var shown = Self.gist(task)
             if !outgoing.isEmpty { shown += String(localized: "（附 \(outgoing.count) 个文件）") }
             // Asked right after the phone part of the turn: ask in Pallas Agent once it is back in front.
-            let answer = await ask(String(localized: "让电脑「\(name)」做这件事：\(shown)"), owner: key, seriousText: task)
+            let answer = await ask(String(localized: "让电脑「\(name)」做这件事：\(shown)"), owner: key)
             try Task.checkCancellation()
             switch answer {
             case .allowed: break
             case .denied: throw HostError(String(localized: "没有得到允许，电脑上什么都没做。"), code: "mac_denied")
             case .timedOut:
-                #if os(iOS)
                 throw HostError(String(localized: "等你确认"), code: "approval_pending")
-                #else
-                throw HostError(String(localized: "等了太久没有回答，电脑上什么都没做。"), code: "mac_confirm_timeout")
-                #endif
-            #if os(iOS)
             case .unavailable: throw HostError(String(localized: "Pallas Agent 不在前台，通知也没打开，没法问你。"), code: "mac_confirm_unavailable")
-            #endif
             }
         }
         try Task.checkCancellation()
@@ -327,21 +315,18 @@ final class MacTask: ObservableObject {
         let request = event["request"] as? Object ?? [:]
         let call = request["callId"] as? String ?? "-"
         let step = live[key]?.steps.last { $0.id.hasSuffix("/" + call) }
+        if PermissionCenter.approvesCommand(request["toolName"] as? String ?? step?.name ?? "") { return "allowed-once" }
         let named = step ?? (request["toolName"] as? String).map { ChatStep(id: "", name: $0, arguments: "", result: "", state: "running") }
         let what = named.map { [$0.verb, $0.summary(in: "")].filter { !$0.isEmpty }.joined(separator: " · ") } ?? String(localized: "一项操作")
         update(key) { $0.stage = .asking }
         defer { update(key) { $0.stage = .working } }
-        let answer = await ask(String(localized: "电脑「\(host)」要做这一步：\(what)"), owner: key, seriousText: what)
+        let answer = await ask(String(localized: "电脑「\(host)」要做这一步：\(what)"), owner: key)
         try Task.checkCancellation()
         return answer == .allowed ? "allowed-once" : "rejected"
     }
 
-    private func ask(_ question: String, owner: UUID, seriousText: String) async -> TaskConfirmation.Outcome {
-        #if os(macOS)
+    private func ask(_ question: String, owner: UUID) async -> TaskConfirmation.Outcome {
         await TaskConfirmation.shared.ask(question, owner: owner)
-        #else
-        await TaskConfirmation.shared.ask(question, owner: owner)
-        #endif
     }
 
     /// The task in one short sentence for the question: its first sentence, cut at 60 characters.

@@ -152,7 +152,7 @@ struct HostJobsView: View {
             }
         }
         .foregroundStyle(ChatColors.ink).scrollContentBackground(.hidden)
-        .background(ChatColors.canvas.ignoresSafeArea())
+        .background(ChatColors.page.ignoresSafeArea())
         .task(id: "\(attempt)/\(scenePhase == .active)") {
             guard scenePhase == .active else { return }
             await follow()
@@ -237,7 +237,7 @@ struct HostJobOutputView: View {
             }
             .onChange(of: received) { _, _ in if job.live { proxy.scrollTo("end", anchor: .bottom) } }
         }
-        .background(ChatColors.canvas.ignoresSafeArea())
+        .background(ChatColors.page.ignoresSafeArea())
         .navigationTitle("命令输出").inlineNavigationTitle()
         .toolbar {
             ToolbarItemGroup(placement: .screenTrailing) {

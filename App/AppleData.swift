@@ -1,14 +1,12 @@
 import Contacts
 import EventKit
 import Foundation
-#if os(iOS)
 import ContactsUI
 import MessageUI
 import Photos
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
-#endif
 
 /// The model's `apple_calendar`, `apple_contacts`, `compose_message` and `apple_photos` tools (Embedded/engine/apple-data.cjs):
 /// Uses native Calendar, Reminders, Contacts and Photos, and opens a draft the person sends themselves.
@@ -20,13 +18,11 @@ final class AppleData {
     let contacts: CNContactStore
     /// Open requests, so the engine can cancel one (its question to the person, or its form).
     private var running: [UUID: Task<String, Never>] = [:]
-    #if os(iOS)
     private var composer: Composer?
     /// 「这一轮都允许」: "<turn>|<action>" for the rest of that turn, with when it was given.
     private var allowedForTurn: [String: Date] = [:]
     /// A question already out for that turn and action; the next write of the kind waits for its answer.
     private var asking: [String: Task<Void, Never>] = [:]
-    #endif
 
     init(events: EKEventStore = EKEventStore(), contacts: CNContactStore = CNContactStore()) {
         self.events = events
@@ -38,8 +34,6 @@ final class AppleData {
         let tool: String
         let args: Args
         let approval: String?
-        /// 全自动: the calling conversation asks nothing (FullAuto). Older engines; `permission` says it now.
-        var auto: Bool? = nil
         /// The calling conversation's permission (Embedded/engine/permission.cjs).
         var permission: String? = nil
         /// The conversation turn that called, "<session>#<turn>"; absent for a computer's call.
@@ -47,7 +41,7 @@ final class AppleData {
         /// Set for a paired computer's call; never read from the engine.
         var fromComputer = false
 
-        private enum CodingKeys: String, CodingKey { case appleDataRequest, tool, args, approval, auto, permission, turn }
+        private enum CodingKeys: String, CodingKey { case appleDataRequest, tool, args, approval, permission, turn }
 
         init(appleDataRequest: UUID, tool: String, args: Args, approval: String? = nil, fromComputer: Bool = false) {
             self.appleDataRequest = appleDataRequest; self.tool = tool; self.args = args
@@ -113,12 +107,8 @@ final class AppleData {
 
     func cancel(_ id: UUID) {
         running[id]?.cancel()
-        #if os(iOS)
         PhoneConfirmation.shared.cancel(id)
         if composer?.owner == id { composer?.dismiss(.cancelled) }
-        #elseif os(macOS)
-        MacTaskConfirmation.shared.cancel(id)
-        #endif
     }
 
     private func answer(_ request: Request) async -> String {
@@ -127,24 +117,24 @@ final class AppleData {
         if let action = args.action ?? args.kind { envelope["action"] = action }
         do {
             try Task.checkCancellation()
-            #if os(iOS)
             try checkConnector(request)
-            #endif
             switch request.tool {
             case "apple_calendar": envelope["data"] = try await calendar(request)
             case "apple_contacts": envelope["data"] = try await findContacts(args)
             case "compose_message": envelope["data"] = try await compose(args, owner: request.appleDataRequest)
-            #if os(iOS)
             case "email": envelope["data"] = try await email(request)
             case "apple_photos": envelope["data"] = try await savePhotos(request)
-            #endif
             default: throw Failure.unknownTool
             }
+            try Task.checkCancellation()
+            try checkConnector(request)
             envelope["ok"] = true
         } catch let failure as Failure {
+            envelope["data"] = nil
             envelope["ok"] = false
             envelope["error"] = ["code": failure.code, "message": failure.message]
         } catch is CancellationError {
+            envelope["data"] = nil
             envelope["ok"] = false
             envelope["error"] = ["code": "cancelled", "message": ToolErrors.cancellation]
         } catch {
@@ -160,10 +150,20 @@ final class AppleData {
     /// Calendar and reminder writes change this device; sending mail reaches others (PermissionCenter).
     static func level(sending: Bool) -> RiskLevel { sending ? .outward : .change }
 
+    /// After iOS's own permission question: its answer arrives while it is still closing and the app is inactive. Pallas's
+    /// question asked then goes out to the Live Activity and into the app at once, and one was never answered (iOS 18,
+    /// 2026-12-22); asked with the app in front again it is the plain question in the app.
+    private static func systemQuestionClosed() async {
+        for _ in 0..<40 where UIApplication.shared.applicationState == .inactive && !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        if UIApplication.shared.applicationState == .active { try? await Task.sleep(for: .milliseconds(300)) }
+    }
+
     /// `always`: sending mail, which asks for every message by itself when it asks at all.
     private func confirm(_ step: String, for request: Request, always: Bool = false) async throws {
-        #if os(iOS)
-        let permission = ConversationPermission(request.permission, auto: request.auto, approval: request.approval)
+        let permission = request.fromComputer ? ConversationPermission.peer(request.permission)
+            : ConversationPermission(request.permission, approval: request.approval)
         guard PermissionCenter.decide(Self.level(sending: always), permission) != .allow else { return }
         // Calendar and reminder writes: one 「这一轮都允许」 covers the turn's later ones of the same action.
         let key = always ? nil : request.turn.map { "\($0)|\(request.args.action ?? request.tool)" }
@@ -184,27 +184,20 @@ final class AppleData {
                 allowedForTurn[key] = Date()
             }
         }
-        #elseif os(macOS)
-        guard request.approval != "never" else { return }
-        let outcome = await MacTaskConfirmation.shared.ask(step, owner: request.appleDataRequest)
-        #endif
         try Task.checkCancellation()
         switch outcome {
-        case .allowed: return
+        case .allowed: try checkConnector(request)
         case .denied: throw Failure.denied
         case .timedOut: throw Failure.confirmTimeout
-        #if os(iOS)
         case .unavailable: throw Failure.confirmUnavailable
-        #endif
         }
     }
 
     // MARK: Connectors
 
-    #if os(iOS)
     private func caller(_ request: Request) -> ConnectorCaller { request.fromComputer ? .computer : .phone }
 
-    /// Each connector has its own switch for this phone's AI and for computers (设置 › 连接器).
+    /// Each connector has its own switch for this phone's AI and for computers (设置 › 权限 › 连接器).
     private func checkConnector(_ request: Request) throws {
         if request.tool == "email" { return }  // email() picks the account and checks it.
         guard let id = Connectors.connector(tool: request.tool, action: request.args.action, account: nil) else {
@@ -242,12 +235,22 @@ final class AppleData {
         } else {
             throw Failure.chooseMailAccount
         }
+        let account = accounts.account(provider)?.address
+        func checkAccess() throws {
+            try Task.checkCancellation()
+            guard let account, accounts.account(provider)?.address == account else { throw Failure.mailDisconnected(provider.account) }
+            guard Connectors.allowed(provider.connector, caller(request)) else { throw connectorOff(provider.connector, request) }
+        }
         switch args.action {
         case "search":
-            return try await accounts.search(provider, query: args.query, limit: args.limit ?? 10)
+            let result = try await accounts.search(provider, query: args.query, limit: args.limit ?? 10)
+            try checkAccess()
+            return result
         case "read":
             guard let id = args.id, !id.isEmpty else { throw Failure.missingMessageID }
-            return try await accounts.read(provider, id: id)
+            let result = try await accounts.read(provider, id: id)
+            try checkAccess()
+            return result
         case "send":
             guard let body = args.body, !body.isEmpty else { throw Failure.missingBody }
             let to = args.to ?? [], cc = args.cc ?? []
@@ -255,12 +258,12 @@ final class AppleData {
             let address = accounts.account(provider)?.address ?? provider.account
             return try await accounts.send(provider, to: to, cc: cc, subject: args.subject, body: body, replyTo: args.replyTo) { envelope in
                 try await self.confirm(envelope.confirmation(from: address), for: request, always: true)
+                try checkAccess()
             }
         default:
             throw Failure.unknownMailAction
         }
     }
-    #endif
 
     // MARK: Times
 
@@ -329,6 +332,7 @@ final class AppleData {
             throw authorizationDenied("Calendars")
         }
         let granted = try await events.requestFullAccessToEvents()
+        await Self.systemQuestionClosed()
         guard granted else {
             throw Failure.calendarPermission(reading: full)
         }
@@ -340,7 +344,9 @@ final class AppleData {
         case .denied, .restricted, .writeOnly:
             throw authorizationDenied("Reminders")
         default:
-            guard try await events.requestFullAccessToReminders() else {
+            let granted = try await events.requestFullAccessToReminders()
+            await Self.systemQuestionClosed()
+            guard granted else {
                 throw Failure.remindersDenied
             }
         }
@@ -509,9 +515,7 @@ final class AppleData {
     /// iOS 18 lets the person share only some contacts; iOS 17 asks for all of them.
     private func contactAccess() async throws -> Bool {
         let status = type(of: contacts).authorizationStatus(for: .contacts)
-        #if os(iOS)
         if #available(iOS 18.0, *), status == .limited { return true }
-        #endif
         switch status {
         case .authorized: return false
         case .denied, .restricted:
@@ -520,9 +524,7 @@ final class AppleData {
             guard (try? await contacts.requestAccess(for: .contacts)) == true else {
                 throw Failure.contactsDenied
             }
-            #if os(iOS)
             if #available(iOS 18.0, *) { return type(of: contacts).authorizationStatus(for: .contacts) == .limited }
-            #endif
             return false
         }
     }
@@ -562,7 +564,6 @@ final class AppleData {
         let limit = min(max(args.limit ?? 5, 1), 20)
         let limited = try await contactAccess()
         try Task.checkCancellation()
-        #if os(iOS)
         var found = try search(query)
         // Shared only some people and this one is not among them: let the person add them, once.
         if limited, found.isEmpty, #available(iOS 18.0, *) {
@@ -570,9 +571,6 @@ final class AppleData {
             try Task.checkCancellation()
             found = try search(query)
         }
-        #else
-        let found = try search(query)
-        #endif
         let label = { (raw: String?) in raw.map { CNLabeledValue<NSString>.localizedString(forLabel: $0) } ?? "" }
         let rows: [[String: Any]] = found.prefix(limit).map { contact in
             var row: [String: Any] = ["name": CNContactFormatter.string(from: contact, style: .fullName) ?? contact.organizationName]
@@ -588,7 +586,6 @@ final class AppleData {
 
     // MARK: apple_photos
 
-    #if os(iOS)
     /// At most this many files per call.
     static let photoLimit = 20
 
@@ -609,11 +606,14 @@ final class AppleData {
         guard given.count <= Self.photoLimit else { throw Failure.tooManyPhotos }
         let files = try given.map {
             try Self.mediaFile($0, workspace: URL.documentsDirectory.appending(path: "workspace"),
-                               attachments: URL.applicationSupportDirectory.appending(path: "DSH/attachments"))
+                               attachments: AppProfile.engineHome.appending(path: "attachments"))
         }
         // iOS's own question first: a refusal there must not use up the person's 允许.
         var status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
-        if status == .notDetermined { status = await PHPhotoLibrary.requestAuthorization(for: .addOnly) }
+        if status == .notDetermined {
+            status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            await Self.systemQuestionClosed()
+        }
         guard status == .authorized || status == .limited else { throw Failure.permission("Photos") }
         try Task.checkCancellation()
         var names = files.prefix(5).map(\.url.lastPathComponent)
@@ -679,17 +679,12 @@ final class AppleData {
         for part in tail { real.append(path: part) }
         return real.standardizedFileURL
     }
-    #endif
 
     // MARK: compose_message
 
     private func compose(_ args: Args, owner: UUID) async throws -> [String: Any] {
         let to = (args.to ?? []).filter { !$0.isEmpty }
         guard !to.isEmpty else { throw Failure.missingRecipient }
-        #if os(macOS)
-        try Task.checkCancellation()
-        return try await MacMessageDraft.open(args, recipients: to)
-        #elseif os(iOS)
         let controller: UIViewController
         let composer = Composer(owner: owner)
         switch args.kind {
@@ -728,10 +723,8 @@ final class AppleData {
         case .cancelled: return ["result": "cancelled", "note": AppPrompts.closedMessageForm]
         case .failed: throw Failure.sendFailed
         }
-        #endif
     }
 
-    #if os(iOS)
     /// The front-most controller of the active window, to present over.
     static func presenter() -> UIViewController? {
         guard UIApplication.shared.applicationState == .active else { return nil }
@@ -750,10 +743,8 @@ final class AppleData {
         }
         return nil
     }
-    #endif
 }
 
-#if os(iOS)
 /// Watches one message or mail form until the person sends or closes it. The form is a remote view run by
 /// another process and can vanish without calling its delegate, so a watchdog ends the wait when it is no
 /// longer on screen. The answer comes only once the form has finished closing, so a next form can open.
@@ -887,4 +878,3 @@ enum ContactSharing {
         }
     }
 }
-#endif

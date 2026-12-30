@@ -36,7 +36,7 @@ struct PermissionOption: Identifiable, Equatable {
     }
 
     /// Presets that stop asking before commands run need a confirmation first.
-    var risk: (title: String, body: String, action: String)? {
+    @MainActor var risk: (title: String, body: String, action: String)? {
         switch value {
         case "danger-full-access": Self.skipRisk
         case "auto": (String(localized: "开启自动模式？"), String(localized: "每次操作由 AI 判断放不放行，可能误判。"), String(localized: "开启自动模式"))
@@ -44,15 +44,10 @@ struct PermissionOption: Identifiable, Equatable {
         }
     }
 
-    /// Turning on 跳过权限 says what still asks, after 跳过权限时仍要我确认 (PermissionSettings).
-    static var skipRisk: (title: String, body: String, action: String) {
-        var body = String(localized: "执行命令、改动文件（包括授权文件夹里的文件）、交给电脑或其他设备之前，都不再问你。")
-        switch (PermissionSettings.confirmMoney, PermissionSettings.confirmOutward) {
-        case (true, true): body += String(localized: "付款、下单、删除和发送仍会问你。")
-        case (true, false): body += String(localized: "付款、下单、删除仍会问你。")
-        case (false, true): body += String(localized: "发消息、发邮件和打电话仍会问你。")
-        case (false, false): break
-        }
+    /// Turning on 跳过权限 says what goes ahead, and what still asks (自动允许, PermissionSettings).
+    @MainActor static var skipRisk: (title: String, body: String, action: String) {
+        var body = String(localized: "所有对话里，执行命令、改动文件（包括授权文件夹里的文件）、替你联系别人、交给电脑或其他设备，都直接做，中途不再问你。")
+        body += !PermissionSettings.autoSerious ? String(localized: "付款、下单、删除仍会问你。") : String(localized: "付款、下单、删除也不再问你。")
         return (String(localized: "开启跳过权限？"), body, String(localized: "开启跳过权限"))
     }
 }
@@ -101,37 +96,54 @@ struct HostPermissionState: Equatable {
         return Self(options: options, defaultOptions: defaults, hostDefault: stored ?? catalogDefault, current: current,
                     revision: writable ? section?["revision"] as? Int : nil, invalidDefault: invalid)
     }
+
+    /// One choice for every conversation: the default for new ones, which on this device's own engine the others follow
+    /// (PermissionSettings.onePreset). On a computer it reaches new conversations and the one that is open.
+    @MainActor @discardableResult
+    static func choose(_ value: String, on host: Harness, session: String?) async throws -> Self {
+        let before = try await read(host, session: nil)
+        // Auto belongs to one conversation: the catalog refuses it as the default.
+        if let revision = before.revision, before.defaultOptions.contains(where: { $0.value == value }) {
+            _ = try await host.rpc("settings/mutate", args: ["ns": namespace, "expectedRevision": revision,
+                                                             "ops": [["op": "set", "path": ["defaultPreset"], "value": value]]])
+            if EmbeddedEngine.shared.owns(host) {
+                UserDefaults.standard.set(true, forKey: PermissionSettings.onePresetKey)
+                EmbeddedEngine.shared.permissionChanged()
+            }
+        }
+        if let session { try await set(value, in: session, on: host) }
+        for attempt in 0..<3 {
+            if attempt > 0 { try? await Task.sleep(for: .milliseconds(300)) }
+            let state = try await read(host, session: session)
+            if (session == nil ? state.hostDefault : state.current) == value { return state }
+        }
+        throw HostError(String(localized: "权限没有换成你选的，重新加载后再看。"))
+    }
+
+    /// `/permission <preset>` for one conversation.
+    static func set(_ value: String, in session: String, on host: Harness) async throws {
+        let reply = try await host.rpc("commands/execute", args: ["agentId": session, "line": "/permission " + value,
+                                                                  "submittedAttachments": [] as [Any]])
+        let result = reply["result"] as? Object
+        guard result?["kind"] as? String == "success" else {
+            throw HostError((result?["text"] as? String).flatMap { $0.isEmpty ? nil : String(localized: "切换失败：") + $0 } ?? String(localized: "权限没有切换成功。"))
+        }
+    }
 }
 
-/// 权限: the current conversation's preset (`/permission`) and the default for
-/// new conversations (`permission.defaultPreset`). Without a host it says so.
+/// 权限: the preset, one choice for every conversation (HostPermissionState.choose). Without a host it says so.
 struct HostPermissionView: View {
     let host: Harness?
+    var hostLabel: String? = nil
     @State private var state: HostPermissionState?
     @State private var note: String?
     @State private var busy = false
-    @State private var confirming: Change?
+    @State private var confirming: PermissionOption?
     @State private var folderCount: Int?
     @AppStorage(AuthorizedFolders.bookmarksKey) private var folderBookmarks = Data()
-    @AppStorage(PermissionSettings.confirmMoneyKey) private var confirmMoney = true
-    @AppStorage(PermissionSettings.confirmOutwardKey) private var confirmOutward = false
-    @AppStorage(PermissionSettings.ownerKey) private var ownerForSerious = false
     @AppStorage(PermissionSettings.peerCapKey) private var peerCap = "workspace-write"
-    @ObservedObject private var fullAuto = FullAuto.shared
-    #if os(macOS)
-    private var local: Bool { host?.usesEmbeddedEngine == true }
-    #else
-    /// Full access was chosen and iCloud Drive is not open to Pallas yet: iOS lets only the person grant it.
-    @State private var pickingICloud = false
-    /// Phone control belongs to the engine running on this iPhone.
-    private var local: Bool { host.map { EmbeddedEngine.shared.owns($0) } ?? false }
-    #endif
-
-    private struct Change: Identifiable {
-        let option: PermissionOption
-        let isDefault: Bool
-        var id: String { (isDefault ? "default:" : "current:") + option.value }
-    }
+    /// What the app itself asks about and authorized folders belong to the engine running on this iPhone.
+    private var local: Bool { host.map { EmbeddedEngine.shared.owns($0) } ?? true }
 
     private var session: String? { host.flatMap { $0.sessionID.isEmpty ? nil : $0.sessionID } }
 
@@ -146,15 +158,6 @@ struct HostPermissionView: View {
                 }.listRowBackground(ChatColors.chip)
             }
             if let state {
-                if session != nil, !state.invalidDefault {
-                    Section {
-                        ForEach(state.options) { option in
-                            row(option, selected: option.value == state.current, id: "permissionCurrent-" + option.value) {
-                                request(Change(option: option, isDefault: false))
-                            }
-                        }
-                    } header: { Text("这个对话") }.listRowBackground(ChatColors.chip)
-                }
                 if state.invalidDefault {
                     Section {
                         Label("新对话的默认权限已失效", systemImage: "lock.shield")
@@ -162,12 +165,11 @@ struct HostPermissionView: View {
                     }.listRowBackground(ChatColors.chip)
                 } else {
                     Section {
-                        ForEach(state.defaultOptions) { option in
-                            row(option, selected: option.value == state.hostDefault, id: "permissionDefault-" + option.value) {
-                                request(Change(option: option, isDefault: true))
-                            }.disabled(state.revision == nil)
+                        ForEach(session == nil ? state.defaultOptions : state.options) { option in
+                            row(option, selected: option.value == chosen(state), id: "permissionPreset-" + option.value) { request(option) }
+                                .disabled(session == nil && state.revision == nil)
                         }
-                    } header: { Text("新对话") } footer: {
+                    } footer: {
                         if state.revision == nil { Text("这台设备不允许改新对话的权限。") }
                     }.listRowBackground(ChatColors.chip)
                 }
@@ -175,65 +177,43 @@ struct HostPermissionView: View {
                 ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear)
             }
             if local {
-                // What 跳过权限 still asks about, for the engine's tools and the app's own steps alike (PermissionCenter).
-                Section {
-                    Toggle("付款、下单、删除", isOn: $confirmMoney).accessibilityIdentifier("permissionConfirmMoney")
-                    Toggle("发消息、发邮件、打电话", isOn: $confirmOutward).accessibilityIdentifier("permissionConfirmOutward")
-                } header: { Text("跳过权限时仍要我确认") }.listRowBackground(ChatColors.chip)
+                AutoAllowSection()
+            } else {
+                NavigationLink { HostPermissionView(host: nil) } label: { Text("本机") }
+                    .accessibilityIdentifier("permissionLocal")
             }
-            #if os(iOS)
             if local {
-                Section {
-                    Toggle(PhoneConfirmation.faceIDTitle, isOn: $ownerForSerious).accessibilityIdentifier("permissionOwnerForSerious")
-                }.listRowBackground(ChatColors.chip)
-                Section {
-                    // This conversation runs to the end without stopping for you (FullAuto). Turning it on is the
-                    // approval for everything, so nothing asks again, this switch included.
-                    if let session {
-                        Toggle("这个对话全自动", isOn: Binding(get: { fullAuto.isOn(session) }, set: { on in
-                            fullAuto.set(on, session: session)
-                        })).accessibilityIdentifier("permissionFullAuto")
-                    }
-                    NavigationLink { SavedAccountsPage() } label: {
-                        LabeledContent("账号密码", value: SavedAccounts.shared.accounts.isEmpty ? "" : String(localized: "\(SavedAccounts.shared.accounts.count) 个"))
-                    }.accessibilityIdentifier("permissionAccounts")
-                } header: { Text("全自动") }.listRowBackground(ChatColors.chip)
-
             }
-            #endif
-            if local {
-                Section {
+            Section {
+                NavigationLink { ConnectorsPage() } label: { Text("日历与邮箱") }
+                    .accessibilityIdentifier("permissionConnectors")
+                if let host {
+                    NavigationLink { McpServersPage(host: host) } label: { Text(verbatim: "MCP") }
+                        .accessibilityIdentifier("permissionMCP")
+                }
+                NavigationLink { PrivacySettingsPage(host: host, hostLabel: hostLabel) } label: { Text("隐私与分享") }
+                    .accessibilityIdentifier("permissionPrivacy")
+                if local {
                     NavigationLink { AuthorizedFoldersPage() } label: {
                         LabeledContent("授权文件夹", value: folderCount.map { String(localized: "\($0) 个") } ?? "")
                     }.accessibilityIdentifier("permissionFolders")
-                } header: { Text("文件") }.listRowBackground(ChatColors.chip)
+                }
+            } header: { Text("文件和账号") }.listRowBackground(ChatColors.chip)
+            if local {
             }
-            #if os(iOS)
-            SystemAccessSection()
-            #endif
+            SystemAccessSection(host: local ? host : nil)
         }
         .disabled(busy)
         .settingsPage(String(localized: "权限"))
         .task { await load() }
-        #if os(iOS)
-        .fileImporter(isPresented: $pickingICloud, allowedContentTypes: [.folder]) { result in
-            Task {
-                do {
-                    try await AuthorizedFolders.shared.authorize(result.get())
-                    folderCount = (try? await AuthorizedFolders.shared.grants())?.count
-                    EmbeddedEngine.shared.foldersChanged()
-                } catch { if (error as NSError).code != NSUserCancelledError { note = HostError.explain(error) } }
-            }
-        }
-        #endif
         .task(id: folderBookmarks) {
             if local { folderCount = (try? await AuthorizedFolders.shared.grants())?.count }
         }
-        .alert(confirming?.option.risk?.title ?? "", isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
-               presenting: confirming) { change in
-            Button(change.option.risk?.action ?? String(localized: "开启"), role: .destructive) { apply(change) }
+        .alert(confirming?.risk?.title ?? "", isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
+               presenting: confirming) { option in
+            Button(option.risk?.action ?? String(localized: "开启"), role: .destructive) { apply(option) }
             Button("取消", role: .cancel) {}
-        } message: { change in Text(change.option.risk?.body ?? "") }
+        } message: { option in Text(option.risk?.body ?? "") }
     }
 
     private func choice(_ title: String, selected: Bool, id: String, action: @escaping () -> Void) -> some View {
@@ -261,52 +241,26 @@ struct HostPermissionView: View {
             .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private func request(_ change: Change) {
-        guard !busy else { return }
-        if change.option.risk != nil { confirming = change } else { apply(change) }
+    /// Until the first choice for all of them, what the open conversation was given while each had its own.
+    private func chosen(_ state: HostPermissionState) -> String {
+        local && PermissionSettings.onePreset ? state.hostDefault : state.current ?? state.hostDefault
     }
 
-    private func apply(_ change: Change) {
+    private func request(_ option: PermissionOption) {
+        guard !busy else { return }
+        if option.risk != nil { confirming = option } else { apply(option) }
+    }
+
+    /// Changes the preset and nothing else: which folders Pallas can reach is 文件 › 授权文件夹, chosen there.
+    private func apply(_ option: PermissionOption) {
         confirming = nil
+        guard let host else { return }
         busy = true; note = nil
         Task {
             defer { busy = false }
-            do {
-                if change.isDefault { try await setDefault(change.option.value) } else { try await setCurrent(change.option.value) }
-                #if os(iOS)
-                if local, change.option.value == "danger-full-access", !(await AuthorizedFolders.shared.hasICloudDrive()) { pickingICloud = true }
-                #endif
-            } catch { note = HostError.explain(error) }
+            do { state = try await HostPermissionState.choose(option.value, on: host, session: session) }
+            catch { await load(); note = HostError.explain(error) }
         }
-    }
-
-    /// `/permission <preset>` through `commands/execute`, then the session's own
-    /// projection decides what the page shows.
-    private func setCurrent(_ value: String) async throws {
-        guard let session, let host else { return }
-        let reply = try await host.rpc("commands/execute", args: ["agentId": session, "line": "/permission " + value,
-                                                                  "submittedAttachments": [] as [Any]])
-        let result = reply["result"] as? Object
-        guard result?["kind"] as? String == "success" else {
-            await load()
-            throw HostError((result?["text"] as? String).flatMap { $0.isEmpty ? nil : String(localized: "切换失败：") + $0 } ?? String(localized: "权限没有切换成功。"))
-        }
-        for attempt in 0..<3 {
-            if attempt > 0 { try? await Task.sleep(for: .milliseconds(300)) }
-            let confirmed = try await HostPermissionState.read(host, session: session)
-            state = confirmed
-            if confirmed.current == value { return }
-        }
-        throw HostError(String(localized: "权限没有换成你选的，重新加载后再看。"))
-    }
-
-    private func setDefault(_ value: String) async throws {
-        guard let revision = state?.revision, let host else { throw HostError(String(localized: "这台设备不允许改新对话的权限。")) }
-        _ = try await host.rpc("settings/mutate", args: ["ns": HostPermissionState.namespace, "expectedRevision": revision,
-                                                         "ops": [["op": "set", "path": ["defaultPreset"], "value": value]]])
-        let confirmed = try await HostPermissionState.read(host, session: session)
-        state = confirmed
-        guard confirmed.hostDefault == value else { throw HostError(String(localized: "新对话的权限没有换成你选的，重新加载后再看。")) }
     }
 
     private func resetDefault() {
@@ -330,3 +284,44 @@ struct HostPermissionView: View {
         } catch { if !Task.isCancelled { note = String(localized: "没能读取权限设置。") + error.localizedDescription } }
     }
 }
+
+/// 自动允许, for every conversation and room on this device, whatever its preset: commands (Embedded/engine/permission.cjs), and paying,
+/// deleting and signing in or granting access (PermissionCenter). Turning one on asks first; off takes hold at once.
+struct AutoAllowSection: View {
+    private enum Which { case commands, serious }
+    @AppStorage(PermissionSettings.autoCommandsKey) private var commands = false
+    @AppStorage(PermissionSettings.autoSeriousKey) private var serious = false
+    @State private var allowing: Which?
+
+    var body: some View {
+        Section {
+            Toggle("运行命令", isOn: binding(.commands, $commands)).accessibilityIdentifier("permissionAutoCommands")
+            Toggle("付款、删除和登录授权", isOn: binding(.serious, $serious)).accessibilityIdentifier("permissionAutoSerious")
+        } header: { Text("自动允许") }.listRowBackground(ChatColors.chip)
+            .alert(allowing == .commands ? "自动允许运行命令？" : "自动允许付款、删除和登录授权？",
+                   isPresented: Binding(get: { allowing != nil }, set: { if !$0 { allowing = nil } }), presenting: allowing) { which in
+                Button("打开", role: .destructive) {
+                    if which == .commands { commands = true } else { serious = true }
+                    FeatureUse.note(which == .commands ? "auto_commands" : "auto_serious")
+                    EmbeddedEngine.shared.permissionChanged()
+                }
+                Button("取消", role: .cancel) {}
+            } message: { which in
+                Text(which == .commands ? "这台设备上所有对话和房间里的命令都不再问你，包括删除文件的命令。"
+                     : seriousWarning)
+            }
+    }
+
+    private var seriousWarning: LocalizedStringKey {
+        "付款、下单、删除、登录和授权都不再问你。付出去的钱、删掉的东西可能找不回来。"
+    }
+
+    private func binding(_ which: Which, _ on: Binding<Bool>) -> Binding<Bool> {
+        Binding(get: { on.wrappedValue }, set: { new in
+            if new { allowing = which; return }
+            on.wrappedValue = false
+            EmbeddedEngine.shared.permissionChanged()
+        })
+    }
+}
+

@@ -29,6 +29,11 @@ struct ModelBudget {
         UserDefaults.standard.string(forKey: key(service: service, model: model) + ".displayName") ?? model
     }
 
+    /// Check the actual endpoint and model of this request, including after a model switch.
+    static func acceptsVideo(service: String, model: String) -> Bool {
+        UserDefaults.standard.bool(forKey: key(service: service, model: model) + ".advertisedVideo")
+    }
+
     private static func distinctEfforts(_ values: [String]) -> [String] {
         var seen = Set<String>()
         return values.filter { !$0.isEmpty && seen.insert($0).inserted }
@@ -61,6 +66,12 @@ struct ModelBudget {
         if let name = entry["name"] as? String, !name.isEmpty { UserDefaults.standard.set(name, forKey: key + ".displayName") }
         if !account {
             let modalities = entry["input_modalities"] as? [String] ?? (entry["architecture"] as? Object)?["input_modalities"] as? [String]
+            // A vision model can be image-only. Only an explicit video declaration sends a movie.
+            if modalities?.contains("video") == true {
+                UserDefaults.standard.set(true, forKey: key + ".advertisedVideo")
+            } else if UserDefaults.standard.bool(forKey: key + ".advertisedVideo") {
+                UserDefaults.standard.removeObject(forKey: key + ".advertisedVideo")
+            }
             if let modalities { UserDefaults.standard.set(modalities.contains("image"), forKey: key + ".advertisedImage") }
             // A server that names no modalities may still say the model is a vision-language one (oMLX: model_type vlm).
             else if entry["model_type"] as? String == "vlm" { UserDefaults.standard.set(true, forKey: key + ".advertisedImage") }

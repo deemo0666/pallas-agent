@@ -1,4 +1,3 @@
-#if os(iOS)
 import SwiftUI
 import UIKit
 
@@ -109,4 +108,3 @@ enum Connectors {
         }
     }
 }
-#endif

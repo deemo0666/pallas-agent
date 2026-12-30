@@ -183,7 +183,7 @@ struct PluginSettingsForm: View {
     private var shown: [ConfigField] { ConfigSchema.relabel(fields, copy: copy) }
 
     var body: some View {
-        Form {
+        SettingsForm {
             if let document {
                 if let issue { Section { Text(issue).foregroundStyle(.red).accessibilityIdentifier("pluginSettingsIssue") } }
                 if !document.writable {

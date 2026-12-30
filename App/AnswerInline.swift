@@ -51,12 +51,8 @@ struct AnswerTextRenderer: TextRenderer {
 enum AnswerInline {
     /// 正文字号的 0.875 倍，跟着「对话字号」和系统字号。
     static var codeFont: Font {
-        #if os(macOS)
-        return .system(size: 13, design: .monospaced)
-        #else
         let size = ChatTypeSize(rawValue: UserDefaults.standard.string(forKey: "chatTypeSize") ?? "")?.factor ?? 1
         return Font(UIFontMetrics(forTextStyle: .body).scaledFont(for: .monospacedSystemFont(ofSize: 14 * size, weight: .regular)))
-        #endif
     }
 
     /// The inline Markdown of a reply. A link written as code is still a link: models often put

@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 struct HostError: LocalizedError {
     let message: String
@@ -52,7 +53,7 @@ enum HostFileReference {
 
 /// One ephemeral login and a single ordered event stream for a fresh conversation.
 @MainActor
-final class Harness {
+final class Harness: Observable {
     typealias Items = AsyncThrowingStream<Object, Error>
     private let chatItems = Items.makeStream(bufferingPolicy: .bufferingOldest(4096))
     private var routes: [String: Items.Continuation] = [:]
@@ -62,8 +63,24 @@ final class Harness {
     var origin: URL { root }
     private let root: URL
     private var socket: URLSessionWebSocketTask?
-    private(set) var sessionID = ""
-    private(set) var sessionGeneration = UUID()
+    /// The conversation this link follows. Views that read it are drawn again when it switches (the chat reads it
+    /// through `Conversation.connection`, which stays the same object across a switch).
+    private(set) var sessionID: String {
+        get {
+            observation.access(self, keyPath: \.sessionID)
+            return followed.session
+        }
+        set { observation.withMutation(of: self, keyPath: \.sessionID) { followed.session = newValue } }
+    }
+    private(set) var sessionGeneration: UUID {
+        get {
+            observation.access(self, keyPath: \.sessionGeneration)
+            return followed.generation
+        }
+        set { observation.withMutation(of: self, keyPath: \.sessionGeneration) { followed.generation = newValue } }
+    }
+    private var followed = (session: "", generation: UUID())
+    private let observation = ObservationRegistrar()
     private var sessionChannel: HarnessChannel?
     private var sessionReader: Task<Void, Never>?
     private var switchingSession = false
@@ -89,33 +106,21 @@ final class Harness {
     private var closed = false
 
     /// The app owns the runtime and manages its model credentials.
-    /// Another device's conversation opens with only its newest messages; older ones come a page at a time when the
-    /// person asks (「加载更早的」, Conversation.olderPage).
+    /// Another device's conversation opens with only its newest messages; older ones come a page at a time as the person
+    /// scrolls up (Conversation.olderPage).
     static let otherDevicePage = 15
 
     var usesEmbeddedEngine: Bool {
-        #if os(iOS)
         EmbeddedEngine.shared.owns(self)
-        #else
-        managedEngineHome != nil
-        #endif
     }
 
     var localEngineHome: URL? {
-        #if os(iOS)
-        usesEmbeddedEngine ? URL.applicationSupportDirectory.appending(path: "DSH", directoryHint: .isDirectory) : nil
-        #else
-        managedEngineHome
-        #endif
+        usesEmbeddedEngine ? AppProfile.engineHome : nil
     }
 
     /// File tools run on the connected engine. A remote computer can be viewed from a phone.
     var runsOnHandheld: Bool {
-        #if os(iOS) && !targetEnvironment(macCatalyst)
         usesEmbeddedEngine && !ProcessInfo.processInfo.isiOSAppOnMac
-        #else
-        false
-        #endif
     }
     private func wire(_ kind: HostError.Wire, _ technical: String, code: String? = nil) -> HostError {
         HostError.wire(kind, technical, local: usesEmbeddedEngine, code: code)
@@ -434,7 +439,7 @@ final class Harness {
             let reason: String
             switch code {
             case "session-active": reason = String(localized: "这个对话还在运行，先停止再删除。")
-            case "session-related": reason = String(localized: "这个对话有子任务或自动化任务，不能删除。")
+            case "session-related": reason = String(localized: "这个对话有子任务或自动化，不能删除。")
             case "writer-held": reason = String(localized: "这个对话正被占用，稍后再试。")
             case "not-found": reason = String(localized: "这个对话已经不在了。")
             case "unavailable": reason = String(localized: "这台设备不支持永久删除。")
@@ -448,12 +453,15 @@ final class Harness {
         }
     }
 
-    func snapshot(session: String, maxMessages: Int, parent: String? = nil, mode: String = "unknown") async throws -> Object {
-        // A subagent is read by its parent's address; as a session of its own the engine answers session/agent-busy.
-        let address: Object = parent.map { ["kind": "subagent", "parentSessionId": $0, "childSessionId": session,
-                                            "mode": ["one-shot", "continuable"].contains(mode) ? mode : "unknown"] }
+    /// A subagent is read by its parent's address; as a session of its own the engine answers session/agent-busy.
+    static func address(session: String, parent: String? = nil, mode: String = "unknown") -> Object {
+        parent.map { ["kind": "subagent", "parentSessionId": $0, "childSessionId": session,
+                      "mode": ["one-shot", "continuable"].contains(mode) ? mode : "unknown"] }
             ?? ["kind": "session", "sessionId": session]
-        let request: Object = ["address": address, "maxMessages": maxMessages]
+    }
+
+    func snapshot(session: String, maxMessages: Int, parent: String? = nil, mode: String = "unknown") async throws -> Object {
+        let request: Object = ["address": Self.address(session: session, parent: parent, mode: mode), "maxMessages": maxMessages]
         let channel = try await stream("session/follow", args: ["request": request])
         defer { channel.cancel() }
         let snapshot = try await channel.next()

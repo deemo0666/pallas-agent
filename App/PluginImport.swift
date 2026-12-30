@@ -9,10 +9,7 @@
 
 import SwiftUI
 import UniformTypeIdentifiers
-#if os(iOS)
 import VisionKit
-import AVFoundation
-#endif
 
 // MARK: - 添加插件
 
@@ -31,9 +28,7 @@ struct PluginAddSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
     @State private var picking = false
-    #if os(iOS)
     @State private var scanning = false
-    #endif
     @State private var issue: String?
     @State private var plugin: SharedPlugin?
     @State private var package: PluginPackage.Staged?
@@ -54,7 +49,7 @@ struct PluginAddSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
+            SettingsForm {
                 Section {
                     TextField("粘贴链接", text: $text, axis: .vertical).lineLimit(1...4)
                         .noAutomaticCapitalization().autocorrectionDisabled().accessibilityIdentifier("pluginShareText")
@@ -67,11 +62,9 @@ struct PluginAddSheet: View {
                 Section {
                     Button { picking = true } label: { Label(local ? "选择文件或文件夹" : "选择文件", systemImage: "doc") }
                         .disabled(working).accessibilityIdentifier("pluginAddFile")
-                    #if os(iOS)
                     if DataScannerViewController.isSupported {
                         Button { scanning = true } label: { Label("扫描二维码", systemImage: "qrcode.viewfinder") }.disabled(working)
                     }
-                    #endif
                 }
                 if working { Section { ProgressView("正在查找…") } }
                 if let note { Section { Label(note, systemImage: "checkmark.circle").foregroundStyle(SettingsStyle.ok) } }
@@ -95,11 +88,12 @@ struct PluginAddSheet: View {
             .sheet(item: $skills) { staged in
                 if let skillRoot { SkillInstallSheet(root: skillRoot, initial: staged) { note = String(localized: "技能已装好。") } }
             }
-            #if os(iOS)
             .fullScreenCover(isPresented: $scanning) {
-                PluginShareScanner { value in scanning = false; text = value; read(value) } cancel: { scanning = false }
+                UnifiedScannerSheet { code in
+                    scanning = false
+                    if case .plugin(let request) = code, case .found(let found) = request.input { resolve(found) } else { issue = String(localized: "没认出插件链接。") }
+                }
             }
-            #endif
             .task {
                 switch initial {
                 case .found(let found)?: resolve(found)
@@ -175,10 +169,7 @@ struct PluginAddSheet: View {
             do {
                 package = try await Task.detached(priority: .userInitiated) { try PluginPackage.stage(url) }.value
             } catch {
-                if let skillRoot, !url.hasDirectoryPath,
-                   let staged = try? await Task.detached(priority: .userInitiated, operation: {
-                       try SkillInstall.stage(archive: url, source: url.lastPathComponent, root: skillRoot)
-                   }).value {
+                if let skillRoot, let staged = try? await Task.detached(priority: .userInitiated, operation: { try SkillInstall.stage(file: url, root: skillRoot) }).value {
                     if !staged.found.isEmpty { skills = staged; return }
                     staged.discard()
                 }
@@ -196,49 +187,6 @@ extension SharedPlugin {
                   version: entry.version, integrity: nil, title: entry.title, author: entry.author, summary: entry.summary)
     }
 }
-
-#if os(iOS)
-private struct PluginShareScanner: View {
-    let found: (String) -> Void
-    let cancel: () -> Void
-    @State private var authorized = false
-    @State private var checked = false
-    var body: some View {
-        NavigationStack {
-            Group {
-                if authorized { QRScanner(found: found).ignoresSafeArea() }
-                else if checked { Text("没有相机权限，扫不了码") }
-                else { ProgressView() }
-            }.task {
-                authorized = await AVCaptureDevice.requestAccess(for: .video)
-                checked = true
-            }
-                .navigationTitle("扫描二维码").navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消", action: cancel) } }
-        }
-    }
-}
-
-private struct QRScanner: UIViewControllerRepresentable {
-    let found: (String) -> Void
-    final class Delegate: NSObject, DataScannerViewControllerDelegate {
-        let found: (String) -> Void
-        init(_ found: @escaping (String) -> Void) { self.found = found }
-        func dataScanner(_ scanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems: [RecognizedItem]) {
-            for case .barcode(let item) in addedItems {
-                if let value = item.payloadStringValue { scanner.stopScanning(); found(value); break }
-            }
-        }
-    }
-    func makeCoordinator() -> Delegate { Delegate(found) }
-    func makeUIViewController(context: Context) -> DataScannerViewController {
-        let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])])
-        scanner.delegate = context.coordinator
-        return scanner
-    }
-    func updateUIViewController(_ scanner: DataScannerViewController, context: Context) { try? scanner.startScanning() }
-}
-#endif
 
 // MARK: - 导入确认
 
@@ -292,7 +240,7 @@ struct PluginShareImportView: View {
 
     var body: some View {
         let busy = store.working.contains(plugin.name)
-        Form {
+        SettingsForm {
             Section {
                 HStack(spacing: 14) {
                     Text(String(plugin.displayTitle.prefix(1)).uppercased()).font(.title2.weight(.semibold)).foregroundStyle(Color.accentColor)
@@ -458,7 +406,7 @@ struct PluginPackageImportView: View {
     @State private var confirmingUpdate = false
 
     var body: some View {
-        Form {
+        SettingsForm {
             Section {
                 LabeledContent("插件", value: package.title ?? package.name)
                 LabeledContent("版本", value: package.version ?? "—")
@@ -536,6 +484,16 @@ struct PluginAddRequest: Identifiable {
 final class InAppPluginLinks: ObservableObject {
     static let shared = InAppPluginLinks()
     @Published var request: PluginAddRequest?
+
+    #if DEBUG
+    /// `-addPluginFile <name>`: 添加插件 for that file in Documents, once the engine is up (checks/rehearsal.py).
+    private init() {
+        guard let name = UserDefaults.standard.string(forKey: "addPluginFile") else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+            self?.request = PluginAddRequest.make(URL.documentsDirectory.appending(path: name))
+        }
+    }
+    #endif
 
     /// True when `url` is a plugin link; ClientShell then shows 添加插件 for it.
     func take(_ url: URL) -> Bool {

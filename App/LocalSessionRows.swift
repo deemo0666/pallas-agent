@@ -22,6 +22,66 @@ enum DrawerPalette {
     static let onPill = ChatColors.adaptive(0xffffff, 0x172335)
 }
 
+/// One grid for everything in the drawer: marks (icons, faces, the check while choosing) stand in a column with its
+/// middle at 42, words start at 68, and what follows them (time, dot, +) ends on one line at the right.
+enum DrawerGrid {
+    static let edge: CGFloat = 16, mark: CGFloat = 44, words: CGFloat = 68, end: CGFloat = 30, row: CGFloat = 48
+}
+
+/// An icon in the drawer's icon column.
+struct DrawerMark: View {
+    let symbol: String
+    var body: some View {
+        Image(systemName: symbol).font(.system(size: 17, weight: .medium)).foregroundStyle(ChatColors.ink)
+            .frame(width: DrawerGrid.mark, height: DrawerGrid.mark).contentShape(Rectangle()).accessibilityHidden(true)
+    }
+}
+
+/// One line on the drawer's grid.
+struct DrawerLine<Mark: View, Words: View, End: View>: View {
+    var height = DrawerGrid.row
+    @ViewBuilder var mark: () -> Mark
+    @ViewBuilder var words: () -> Words
+    @ViewBuilder var end: () -> End
+
+    var body: some View {
+        HStack(spacing: 0) {
+            mark().frame(width: DrawerGrid.mark).padding(.trailing, DrawerGrid.words - DrawerGrid.mark - 20)
+            words().frame(maxWidth: .infinity, alignment: .leading)
+            end()
+        }
+        .padding(.leading, 20).padding(.trailing, DrawerGrid.edge)
+        .foregroundStyle(ChatColors.ink).frame(minHeight: height).contentShape(Rectangle())
+    }
+}
+
+/// Nothing follows the words: they still end on the grid's line.
+struct DrawerNoEnd: View {
+    var body: some View { Color.clear.frame(width: DrawerGrid.end - DrawerGrid.edge, height: 1) }
+}
+
+extension DrawerLine where End == DrawerNoEnd {
+    init(height: CGFloat = DrawerGrid.row, @ViewBuilder mark: @escaping () -> Mark, @ViewBuilder words: @escaping () -> Words) {
+        self.init(height: height, mark: mark, words: words) { DrawerNoEnd() }
+    }
+}
+
+/// The dot at a line's end (at work, unread), its middle under the + of the section titles.
+struct DrawerDot: View {
+    let busy: Bool
+    var body: some View {
+        Group { if busy { DrawerBusyDot() } else { Circle().fill(ChatColors.ink.opacity(0.55)).frame(width: 7, height: 7) } }
+            .frame(width: 16)
+    }
+}
+
+/// A pressed line of the drawer takes the open conversation's fill, lighter.
+struct DrawerRowStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.background(DrawerRowFill(on: configuration.isPressed).opacity(0.6))
+    }
+}
+
 extension View {
     /// A whole-width row of the drawer's list that draws itself: no inset, fill or separator from the list.
     func drawerListRow() -> some View {
@@ -37,49 +97,43 @@ struct DrawerEyebrow: View {
         Text(text).font(.footnote.weight(.semibold)).foregroundStyle(ChatColors.muted)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityAddTraits(.isHeader)
-            .listRowInsets(EdgeInsets(top: 18, leading: 32, bottom: 6, trailing: 32))
+            .listRowInsets(EdgeInsets(top: 10, leading: DrawerGrid.words, bottom: 4, trailing: DrawerGrid.end))
             .listRowSeparator(.hidden).listRowBackground(Color.clear)
     }
 }
 
-/// The title over the drawer's side chats: 旁聊, then 无痕旁聊 as a quiet icon the colour of the title. The list's own
-/// settings (order, 已归档) are in the title's long-press menu. The same while the engine starts, when it does nothing
-/// yet ([live] false), so the column does not change.
+/// The title over the drawer's side chats: 对话, then a + that starts one; held down, it offers 无痕对话 as well. The
+/// list's own settings (order, 已归档) are in the title's long-press menu. The same while the engine starts, when it does
+/// nothing yet ([live] false), so the column does not change.
 struct DrawerSideChatsHeader: View {
     var incognito: (() -> Void)?
-    /// 新旁聊: a + after 无痕旁聊, as 群聊 has its +.
+    /// 新对话: a + as 房间 has its +.
     var newChat: (() -> Void)?
     var live = true
 
     var body: some View {
-        HStack(spacing: 0) {
-            DrawerSectionTitle(symbol: "bubble.left.and.bubble.right", title: String(localized: "旁聊"))
-            Spacer(minLength: 0)
-            if let incognito {
-                Button(action: incognito) {
-                    Image(systemName: "eye.slash").font(.system(size: 14, weight: .medium)).foregroundStyle(ChatColors.muted)
-                        .frame(width: 40, height: 32).contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel("无痕旁聊").accessibilityIdentifier("drawerNewIncognito")
-                    .padding(.trailing, newChat == nil ? 20 : 0)
-            }
+        DrawerSectionTitle(symbol: "bubble.left.and.bubble.right", title: String(localized: "drawer.chats", defaultValue: "对话")) {
             if let newChat {
-                Button(action: newChat) {
-                    Image(systemName: "plus").font(.system(size: 15, weight: .medium)).foregroundStyle(ChatColors.muted)
-                        .frame(width: 40, height: 32).contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel("新旁聊").accessibilityIdentifier("newDrawerConversation")
-                    .padding(.trailing, 20)
+                Group {
+                    if let incognito {
+                        Menu {
+                            Button(action: newChat) { Label("新对话", systemImage: "plus.bubble") }
+                            Button(action: incognito) { Label("无痕对话", systemImage: "eye.slash") }.accessibilityIdentifier("drawerNewIncognito")
+                        } label: { DrawerMark(symbol: "plus") } primaryAction: { newChat() }
+                    } else { Button(action: newChat) { DrawerMark(symbol: "plus") } }
+                }.buttonStyle(.plain).accessibilityLabel("新对话").accessibilityIdentifier("newDrawerConversation")
             }
-        }.frame(minHeight: 32).padding(.bottom, 8).allowsHitTesting(live)
+        }.allowsHitTesting(live)
     }
 }
 
-/// The drawer's side chats as it last showed them (`DrawerFace`), drawn while the engine starts: the same title, card,
+/// The drawer's side chats as it last showed them (`DrawerFace`), drawn while the engine starts: the same title,
 /// rows and times as the live list, which takes over when it arrives.
 struct DrawerFaceRows: View {
     let face: DrawerFace
     let current: String?
     let incognito: Bool
-    /// 群聊, above the title in the same list, as in the live one.
+    /// 房间, above the title in the same list, as in the live one.
     var lead: AnyView? = nil
     let open: (String) -> Void
 
@@ -91,7 +145,7 @@ struct DrawerFaceRows: View {
                 if !face.pinned.isEmpty {
                     DrawerEyebrow(String(localized: "置顶"))
                     rows(face.pinned)
-                    if !face.rest.isEmpty { DrawerCardGap() }
+                    if !face.rest.isEmpty { DrawerPinnedEnd() }
                 }
                 rows(face.rest)
             }
@@ -100,14 +154,14 @@ struct DrawerFaceRows: View {
     }
 
     private func rows(_ list: [DrawerFace.Row]) -> some View {
-        ForEach(Array(list.enumerated()), id: \.element.id) { index, row in
+        ForEach(list, id: \.id) { row in
             Button { open(row.id) } label: {
                 DrawerSessionLabel(title: row.title, current: row.id == current, time: ConversationSearchView.dateLabel(row.updated))
             }
             .foregroundStyle(ChatColors.ink)
-            .listRowInsets(EdgeInsets(top: 0, leading: 32, bottom: 0, trailing: 32))
+            .listRowInsets(EdgeInsets(top: 0, leading: DrawerGrid.words, bottom: 0, trailing: DrawerGrid.end))
             .listRowSeparator(.hidden)
-            .listRowBackground(DrawerRowFill(on: row.id == current, card: true, first: index == 0, last: index == list.count - 1))
+            .listRowBackground(DrawerRowFill(on: row.id == current))
             .accessibilityIdentifier("hostSession-" + row.id)
         }
     }
@@ -131,10 +185,10 @@ struct IncognitoNote: View {
     }
 }
 
-/// The space between two cards in the drawer's list (置顶, then the rest).
-struct DrawerCardGap: View {
+/// Where 置顶 ends and the rest begins.
+struct DrawerPinnedEnd: View {
     var body: some View {
-        Color.clear.frame(height: 16)
+        Rectangle().fill(ChatColors.ink.opacity(0.09)).frame(height: 1).padding(.leading, DrawerGrid.words).padding(.trailing, DrawerGrid.end).padding(.vertical, 8)
             .listRowInsets(EdgeInsets()).listRowSeparator(.hidden).listRowBackground(Color.clear)
             .accessibilityHidden(true)
     }
@@ -157,31 +211,15 @@ struct DrawerBusyDot: View {
 /// The soft fill behind the open (or chosen) conversation.
 struct DrawerRowFill: View {
     let on: Bool
-    /// A row of a card (the drawer's 旁聊): white, the card's top corners on its first row and bottom corners on its
-    /// last, a hairline above every row but the first.
-    var card = false
-    var first = false
-    var last = false
     var body: some View {
-        if card {
-            let shape = UnevenRoundedRectangle(topLeadingRadius: first ? 24 : 0, bottomLeadingRadius: last ? 24 : 0,
-                                               bottomTrailingRadius: last ? 24 : 0, topTrailingRadius: first ? 24 : 0, style: .continuous)
-            shape.fill(ChatColors.chip)
-                .overlay { shape.fill(on ? ChatColors.selected : Color.clear) }
-                .overlay(alignment: .top) {
-                    if !first { Rectangle().fill(ChatColors.line).frame(height: 0.5).padding(.leading, 16) }
-                }
-                .padding(.horizontal, 16)
-        } else {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(on ? ChatColors.selected : Color.clear)
-                .padding(.horizontal, 10)
-        }
+        RoundedRectangle(cornerRadius: 18, style: .continuous)
+            .fill(on ? ChatColors.selected : Color.clear)
+            .padding(.horizontal, DrawerGrid.edge)
     }
 }
 
 /// One conversation row: the title (bold when it is the open one), then 待确认 / a breathing dot / an unread dot. A check slides in
-/// before the title while choosing.
+/// in the icon column while choosing.
 struct DrawerSessionLabel: View {
     let title: String
     var current = false
@@ -193,15 +231,21 @@ struct DrawerSessionLabel: View {
     var time: String? = nil
     /// 无痕旁聊: the dashed 「无痕」 tag after the title.
     var incognito = false
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
+        // Very large text: the title takes two lines and the time goes under it.
+        let large = typeSize.isAccessibilitySize
+        let shown = marker == nil && selection == nil ? time.map { Text(verbatim: $0).font(.footnote).foregroundStyle(ChatColors.muted) } : nil
         HStack(spacing: 0) {
-            if let selected = selection { DrawerCheck(on: selected).padding(.trailing, 10) }
-            HStack(spacing: 6) {
-                Text(verbatim: title).font(.body.weight(current && selection == nil ? .semibold : .regular))
-                    .foregroundStyle(ChatColors.ink).lineLimit(1)
-                if incognito { IncognitoTag() }
-            }.frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(verbatim: title).font(.body.weight(current && selection == nil ? .semibold : .regular))
+                        .foregroundStyle(ChatColors.ink).lineLimit(large ? 2 : 1)
+                    if incognito { IncognitoTag() }
+                }
+                if large { shown }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, large ? 8 : 0)
             if pinned {
                 Image(systemName: "pin.fill").font(.system(size: 11)).foregroundStyle(ChatColors.muted)
                     .padding(.leading, 8).accessibilityHidden(true)
@@ -209,15 +253,15 @@ struct DrawerSessionLabel: View {
             switch marker {
             case .pending(let text):
                 Text(text).font(.footnote.weight(.medium)).foregroundStyle(SettingsStyle.warning).padding(.leading, 10)
-            case .running: DrawerBusyDot().padding(.leading, 10)
-            case .unread: Circle().fill(ChatColors.muted).frame(width: 7, height: 7).padding(.leading, 10)
-            case nil:
-                if let time, selection == nil {
-                    Text(verbatim: time).font(.footnote).foregroundStyle(ChatColors.muted).padding(.leading, 10)
-                }
+            case .running: DrawerDot(busy: true).padding(.leading, 10)
+            case .unread: DrawerDot(busy: false).padding(.leading, 10)
+            case nil: if !large { shown?.padding(.leading, 10) }
             }
         }
-        .padding(.leading, indent).frame(minHeight: 50).contentShape(Rectangle())
+        .padding(.leading, indent).frame(minHeight: DrawerGrid.row).contentShape(Rectangle())
+        .overlay(alignment: .leading) {
+            if let selected = selection { DrawerCheck(on: selected).offset(x: 42 - DrawerGrid.words - 10) }
+        }
     }
 
     static func spoken(_ title: String, marker: DrawerMarker?, pinned: Bool) -> String {
@@ -232,7 +276,7 @@ struct DrawerCheck: View {
         ZStack {
             if on {
                 Circle().fill(ChatColors.ink)
-                Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(ChatColors.panel)
+                Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(ChatColors.sidebar)
             } else {
                 Circle().strokeBorder(ChatColors.muted.opacity(0.55), lineWidth: 1.5)
             }
@@ -293,7 +337,7 @@ struct DrawerSelectionBar: View {
         Button(action: action) {
             VStack(spacing: 2) {
                 Image(systemName: symbol).font(.system(size: 19))
-                Text(label).font(.system(size: 11)).lineLimit(1)
+                Text(label).scaledFont(11).lineLimit(1).minimumScaleFactor(0.5)
             }.frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
                 .foregroundStyle(destructive ? DrawerPalette.danger : ChatColors.ink)
         }.buttonStyle(.plain).disabled(!enabled).opacity(enabled ? 1 : 0.38).accessibilityLabel(label)
@@ -312,10 +356,10 @@ struct DrawerNoticeBar: View {
     var body: some View {
         if let current = notice {
             HStack(spacing: 12) {
-                Text(current.text).font(.subheadline).foregroundStyle(ChatColors.panel).lineLimit(2)
+                Text(current.text).font(.subheadline).foregroundStyle(ChatColors.page).lineLimit(2)
                 Spacer(minLength: 0)
                 if let undo = current.undo {
-                    Button("撤销") { undo(); notice = nil }.font(.subheadline.weight(.semibold)).foregroundStyle(ChatColors.panel)
+                    Button("撤销") { undo(); notice = nil }.font(.subheadline.weight(.semibold)).foregroundStyle(ChatColors.page)
                 }
             }
             .padding(.horizontal, 16).padding(.vertical, 12)
@@ -354,10 +398,10 @@ struct DrawerSkeleton: View {
     @State private var dim = false
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Capsule().fill(ChatColors.muted.opacity(0.14)).frame(width: 28, height: 8).padding(.top, 19).padding(.bottom, 9)
+            Capsule().fill(ChatColors.wash.opacity(0.14)).frame(width: 28, height: 8).padding(.top, 19).padding(.bottom, 9)
             ForEach([0.72, 0.5, 0.64, 0.42, 0.58], id: \.self) { width in
                 GeometryReader { box in
-                    Capsule().fill(ChatColors.muted.opacity(0.14)).frame(width: box.size.width * width, height: 10)
+                    Capsule().fill(ChatColors.wash.opacity(0.14)).frame(width: box.size.width * width, height: 10)
                         .frame(maxHeight: .infinity, alignment: .center)
                 }.frame(height: 44)
             }
@@ -365,20 +409,24 @@ struct DrawerSkeleton: View {
         .opacity(dim ? 0.55 : 1)
         .onAppear { withAnimation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true)) { dim = true } }
         .accessibilityElement(children: .ignore).accessibilityLabel("正在加载对话…")
-        .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+        .listRowInsets(EdgeInsets(top: 0, leading: DrawerGrid.words, bottom: 0, trailing: DrawerGrid.end))
         .listRowBackground(Color.clear).listRowSeparator(.hidden)
     }
 }
 
-/// A drawer section's title (全部对话, 群聊): a muted mark and the name in semibold.
-struct DrawerSectionTitle: View {
+/// A drawer section's title (房间, 对话): its mark, its name, and what the section offers (+) at the end.
+struct DrawerSectionTitle<End: View>: View {
     let symbol: String
     let title: String
+    @ViewBuilder let end: () -> End
+
     var body: some View {
-        // A section title above a card, as on the settings page; `symbol` is no longer drawn.
-        Text(verbatim: title).font(.footnote.weight(.semibold)).foregroundStyle(ChatColors.muted).lineLimit(1)
-            .padding(.horizontal, 32).frame(minHeight: 32)
-            .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
+        DrawerLine {
+            DrawerMark(symbol: symbol)
+        } words: {
+            Text(verbatim: title).font(.body.weight(.semibold)).lineLimit(1).accessibilityAddTraits(.isHeader)
+        } end: { end() }
+        .padding(.top, 14)
     }
 }
 
@@ -416,7 +464,7 @@ struct DrawerListSheet: View {
     }
 }
 
-/// A sheet's title bar over a grouped list on the panel colour.
+/// A sheet's title bar over a grouped list on the page colour.
 struct DrawerSheetFrame<Content: View>: View {
     let title: String
     @ViewBuilder var content: () -> Content
@@ -424,52 +472,7 @@ struct DrawerSheetFrame<Content: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             Text(title).font(.headline).foregroundStyle(ChatColors.ink).padding(.horizontal, 20).padding(.top, 24).padding(.bottom, 4)
                 .accessibilityAddTraits(.isHeader)
-            List { content() }.scrollContentBackground(.hidden).foregroundStyle(ChatColors.ink)
-        }.background(ChatColors.panel.ignoresSafeArea()).presentationDragIndicator(.visible).presentationCornerRadius(28)
-    }
-}
-
-/// 「重命名对话」 as a sheet, for callers outside the drawer.
-struct SessionNameEditor: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var newTitle: String
-    @State private var saving = false
-    @State private var error: String?
-    let save: (String) async throws -> Void
-
-    init(title: String, save: @escaping (String) async throws -> Void) {
-        self.save = save
-        _newTitle = State(initialValue: title)
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                if let error { Text(error).foregroundStyle(.red) }
-                HStack {
-                    TextField("对话标题", text: $newTitle)
-                    if !newTitle.isEmpty {
-                        Button { newTitle = "" } label: {
-                            Label("清除", systemImage: "xmark.circle.fill").labelStyle(.iconOnly)
-                        }.buttonStyle(.borderless).foregroundStyle(.secondary)
-                    }
-                }
-            }
-                .navigationTitle("重命名对话")
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("保存") {
-                            saving = true
-                            Task {
-                                defer { saving = false }
-                                do { try await save(String(newTitle.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))); dismiss() }
-                                catch { self.error = error.localizedDescription }
-                            }
-                        }
-                            .disabled(newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                }
-        }.disabled(saving).interactiveDismissDisabled(saving).presentationDetents([.medium])
+            SettingsList { content() }.foregroundStyle(ChatColors.ink)
+        }.background(ChatColors.page.ignoresSafeArea()).presentationDragIndicator(.visible).presentationCornerRadius(28)
     }
 }

@@ -1,10 +1,6 @@
 import CryptoKit
 import Network
-#if os(macOS)
-import AppKit
-#else
 import SafariServices
-#endif
 import SwiftUI
 
 @MainActor
@@ -343,14 +339,8 @@ final class DeepSeekAccount: ObservableObject {
             let deviceKey = credentialKey == Self.key ? "deepseek-device-id" : credentialKey + "/device"
             var device = try Vault.read(deviceKey)
             if device.isEmpty { device = UUID().uuidString; try Vault.save(device, account: deviceKey) }
-            #if os(macOS)
-            let version = ProcessInfo.processInfo.operatingSystemVersion
-            let model = "Mac"
-            let osVersion = "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
-            #else
             let model = UIDevice.current.model
             let osVersion = UIDevice.current.systemVersion
-            #endif
             let data = try await post("auth_exchange", ["code": code, "code_verifier": verifier, "redirect_uri": redirect,
                 "device_id": device, "device_model": model, "os_version": osVersion])
             guard attempt == id else { respond(connection, ok: false); return }
@@ -397,13 +387,11 @@ final class DeepSeekAccount: ObservableObject {
     private func fail(_ message: String) { cancel(); status = message }
 }
 
-#if os(iOS)
 struct AccountBrowser: UIViewControllerRepresentable {
     let url: URL
     func makeUIViewController(context: Context) -> SFSafariViewController { SFSafariViewController(url: url) }
     func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
 }
-#endif
 
 /// DeepSeek 账号 on the iPhone: sign in through the browser so 本机引擎 chats on the
 /// account's balance; signed in, the account, its balance, and the platform's 充值 and
@@ -427,23 +415,12 @@ struct DeepSeekAccountPage: View {
             Button("取消", role: .cancel) {}
             Button("退出登录", role: .destructive) { Task { await account.logout() } }
         } message: { Text("退出后，正在使用账号模型的任务会中断。") }
-        #if os(macOS)
-        .onChange(of: account.page) { _, url in
-            guard let url, !NSWorkspace.shared.open(url) else { return }
-            account.cancel()
-            account.status = String(localized: "没能开始登录，请稍后再试。")
-        }
-        .sheet(item: $platformPage, onDismiss: { Task { await account.refreshBalance() } }) { page in
-            BrowserView(initialURL: page.url).desktopSheet(width: 740, height: 540)
-        }
-        #else
         .sheet(isPresented: Binding(get: { account.page != nil }, set: { if !$0, account.page != nil { account.cancel() } })) {
             if let url = account.page { AccountBrowser(url: url).ignoresSafeArea() }
         }
         .sheet(item: $platformPage, onDismiss: { Task { await account.refreshBalance() } }) { page in
             AccountBrowser(url: page.url).ignoresSafeArea()
         }
-        #endif
         .task { await account.verifySavedLogin() }
     }
 
@@ -516,10 +493,11 @@ struct DeepSeekAccountPage: View {
                 Text("可用余额").font(.subheadline).foregroundStyle(ChatColors.muted)
                 let totals = balance.totals
                 if totals.isEmpty {
-                    Text(verbatim: DeepSeekAccount.Wallet(currency: "CNY", amount: 0).text).font(.system(size: 34, weight: .semibold).monospacedDigit())
+                    Text(verbatim: DeepSeekAccount.Wallet(currency: "CNY", amount: 0).text).scaledFont(34, weight: .semibold).monospacedDigit()
+                        .minimumScaleFactor(0.6).lineLimit(1)
                 } else {
                     ForEach(totals) { wallet in
-                        Text(verbatim: wallet.text).font(.system(size: 34, weight: .semibold).monospacedDigit())
+                        Text(verbatim: wallet.text).scaledFont(34, weight: .semibold).monospacedDigit()
                             .minimumScaleFactor(0.6).lineLimit(1)
                     }
                 }

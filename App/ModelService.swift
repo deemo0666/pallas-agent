@@ -3,12 +3,7 @@
 
 import Foundation
 import Network
-#if os(macOS)
-import SwiftUI
-import UniformTypeIdentifiers
-#else
 import UIKit
-#endif
 
 @MainActor
 enum ModelService {
@@ -80,11 +75,6 @@ enum ModelService {
         let key = try Vault.read(base)
         guard !key.isEmpty else { throw HostError(String(localized: "请先配置第三方接入。")) }
         let expected = String(Int.random(in: 10000...99999))
-        #if os(macOS)
-        let sample = Text(expected).font(.system(size: 60, weight: .medium, design: .monospaced))
-            .foregroundStyle(.black).frame(width: 260, height: 90).background(.white)
-        let png = ImageRenderer(content: sample).cgImage.flatMap { RasterFrames.encode($0, as: .png) }
-        #else
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         let image = UIGraphicsImageRenderer(size: CGSize(width: 260, height: 90), format: format).image { context in
@@ -95,7 +85,6 @@ enum ModelService {
             ])
         }
         let png = image.pngData()
-        #endif
         guard let png else { throw HostError(String(localized: "无法生成读图测试。")) }
         let responses = ThirdPartyChannel.responses(base)
         var request = URLRequest(url: endpoint.appendingPathComponent(responses ? "responses" : "chat/completions"))

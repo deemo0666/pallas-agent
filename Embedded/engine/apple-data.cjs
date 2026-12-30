@@ -43,7 +43,7 @@ const TOOLS = [
     },
   },
   {
-    // Signed-in Gmail / Outlook (设置 › 连接器); the phone app makes the calls. Not on the Mac.
+    // Signed-in Gmail / Outlook (日历与邮箱); the phone app makes the calls. Not on the Mac.
     name: 'email', prompt: P.email, phoneOnly: true,
     parameters: {
       action: { ...text, required: true, enum: ['accounts', 'search', 'read', 'send'] },
@@ -102,7 +102,6 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
               send({ appleDataRequest: id, sessionId: session?.id, tool: tool.name, args: clean(args),
                 ...(['number', 'string'].includes(typeof turn) ? { turn: `${session.id}#${turn}` } : {}),
                 ...(desktop ? { approval: approvalPolicy(exec.agent?.session) } : {}),
-                ...(require('./full-auto.cjs').isOn(exec.agent?.session?.id) ? { auto: true } : {}),
                 permission: require('./permission.cjs').permissionOf(session) });
             } catch (error) { finish(error); }
           });

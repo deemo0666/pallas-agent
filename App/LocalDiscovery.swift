@@ -11,10 +11,6 @@ import Network
 enum BonjourCatalog {
     struct Entry { let type: String; let category: String; let summary: String; let browseOnly: Bool }
 
-    /// Computers running the Pallas Agent pairing plugin (`Tools/HostPairing/advertise.js`).
-    static let pallasHost = "_pallas-host._tcp"
-
-
     static var categories: [String] { Array(Set(entries.map(\.category))).sorted() + ["other"] }
 
     /// What Info.plist declares, in its order.
@@ -78,11 +74,7 @@ enum LanBrowse {
             denied = true
         }
         guard denied else { return nil }
-        #if os(macOS)
-        return LanError.macPermission
-        #else
         return LanError.iosPermission
-        #endif
     }
 
     /// Everything seen on `type` within `seconds`, sorted by name.
@@ -203,44 +195,5 @@ final class Once<T>: @unchecked Sendable {
         continuation = nil
         lock.unlock()
         waiting?.resume(with: result)
-    }
-}
-
-// MARK: - Computers running the pairing plugin
-
-/// A computer the pairing plugin publishes on this network.
-struct PallasHost: Identifiable, Equatable {
-    let name: String
-    /// Its SSH host key fingerprint, as a pairing code carries it.
-    let pin: String
-    var id: String { pin }
-}
-
-enum PallasHostFinder {
-    /// Computers that answer `_pallas-host._tcp` now. Empty when local network access is off.
-    static func find(seconds: Double = 2) async -> [PallasHost] { await look(seconds: seconds).hosts }
-
-    /// The same, and whether iOS refused the search because 本地网络 is off for this app.
-    static func look(seconds: Double = 2) async -> (hosts: [PallasHost], denied: Bool) {
-        let found: (services: [LanService], warning: String?)
-        do { found = try await LanBrowse.browse(type: BonjourCatalog.pallasHost, seconds: seconds) }
-        catch { return ([], (error as? LanError)?.code == "authorization_denied") }
-        var seen = Set<String>()
-        let hosts = found.services.compactMap { service -> PallasHost? in
-            guard service.txt["v"] == "1", let pin = service.txt["pin"], !pin.isEmpty, seen.insert(pin).inserted else { return nil }
-            return PallasHost(name: service.name, pin: pin)
-        }
-        return (hosts, false)
-    }
-
-    /// The IPv4 address and port where the computer with this host key answers now, if it is on this network.
-    static func locate(pin: String, seconds: Double = 2.5) async -> (address: String, port: Int)? {
-        guard let found = try? await LanBrowse.browse(type: BonjourCatalog.pallasHost, seconds: seconds) else { return nil }
-        for service in found.services where service.txt["pin"] == pin {
-            guard let path = try? await LanBrowse.connectOnce(to: service.endpoint, parameters: LanBrowse.tcp(ipv4: true), seconds: 4),
-                  case let .hostPort(host, port)? = path.remoteEndpoint, case let .ipv4(address) = host else { continue }
-            return (address.rawValue.map(String.init).joined(separator: "."), Int(port.rawValue))
-        }
-        return nil
     }
 }

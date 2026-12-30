@@ -11,16 +11,36 @@ final class TaskActivity {
     /// When our Live Activity shows. iOS shows its own for the background task in any case.
     /// `always`: for the whole turn. `asking`: only while a key step waits. `off`: never.
     enum Mode: String { case always, asking, off }
-    static var mode: Mode { Mode(rawValue: UserDefaults.standard.string(forKey: "taskActivityMode") ?? "") ?? .always }
+    nonisolated static let modeKey = "taskActivityMode"
+    static var mode: Mode { Mode(rawValue: UserDefaults.standard.string(forKey: modeKey) ?? "") ?? .always }
+    /// iOS lets Pallas Agent show Live Activities (设置 › Pallas Agent › 实时活动).
+    static var allowedBySystem: Bool { ActivityAuthorizationInfo().areActivitiesEnabled }
+    /// Ours shows for the whole of a turn: the switch is on and iOS allows it.
+    static var shownForTurns: Bool { mode == .always && allowedBySystem }
 
-    private var activity: Activity<PallasTaskAttributes>?
+    /// The turn's Live Activity is up (Lock Screen, Dynamic Island). It ends with the turn, and before that when
+    /// the person takes it off the Lock Screen or turns Live Activities off.
+    private(set) var showing = false {
+        didSet { if showing != oldValue { showingChanged?(showing) } }
+    }
+    /// Told when `showing` changes: what must not go on without the Live Activity stops there.
+    var showingChanged: ((Bool) -> Void)?
+
+    /// The 实时活动 switch on the 手机操控 page: on is `always`, off is `off` and takes down what is shown.
+    func show(_ on: Bool) {
+        UserDefaults.standard.set((on ? Mode.always : .off).rawValue, forKey: Self.modeKey)
+        if !on { dismiss() }
+    }
+
+    private var activity: Activity<PallasTaskAttributes>? { didSet { follow() } }
+    private var following: Task<Void, Never>?
     private var title = ""
     private var state = PallasTaskAttributes.ContentState(step: "", progress: 0)
     private var steps = 0
     private var status = PallasRecentTask.Status.done
     /// The buttons' intents: run in the app they call these, run in PallasWidgets they signal.
     func install() {
-        PallasIntentHandlers.answer = { token, allowed, owner in self.answerShown(token: token, allowed: allowed, owner: owner) }
+        PallasIntentHandlers.answer = { token, allowed in self.answerShown(token: token, allowed: allowed) }
     }
 
     /// A turn took the phone. Pallas Agent is in front, which iOS requires to start a Live Activity.
@@ -30,34 +50,34 @@ final class TaskActivity {
         steps = 0
         state = .init(step: String(localized: "开始操作"), progress: 0.02)
         record(.running)
-        if Self.mode == .always || (Self.mode == .asking && PhoneConfirmation.mode == .faceID) { request() }
+        if Self.mode == .always { request() }
     }
 
 
     /// Puts the question and its buttons on the Live Activity. False when none can carry it,
     /// and the question goes out as a notification instead.
-    func ask(_ step: String, token: UUID, owner: Bool = false) async -> Bool {
+    func ask(_ step: String, token: UUID) async -> Bool {
         guard Self.mode != .off else { return false }
-        state.asking = step
+        // The activity shows two lines and carries 4 KB in all; the banner and Pallas Agent have the whole text.
+        state.asking = step.count > 200 ? step.prefix(200) + "…" : step
         state.token = token.uuidString
-        state.owner = owner ? true : nil
         record(.asking)
         if activity == nil { request() }
         guard let activity, activity.activityState == .active else {
             state.asking = nil
             state.token = nil
-            state.owner = nil
             return false
         }
         await activity.update(ActivityContent(state: state, staleDate: nil),
-                              alertConfiguration: AlertConfiguration(title: "要继续这一步吗？", body: LocalizedStringResource(stringLiteral: step), sound: .default))
+                              alertConfiguration: AlertConfiguration(title: "要继续这一步吗？", body: LocalizedStringResource(stringLiteral: state.asking ?? step), sound: .default))
         return true
     }
 
-    private func answerShown(token: String, allowed: Bool, owner: Bool) {
+    private func answerShown(token: String, allowed: Bool) {
         let resolved = token.isEmpty ? (state.token ?? "") : token
-        guard !resolved.isEmpty, resolved == state.token, !(allowed && state.owner == true && !owner) else { return }
-        PhoneConfirmation.shared.respond(token: resolved, allowed: allowed, authenticated: owner)
+        guard !resolved.isEmpty, resolved == state.token else { return }
+        UITrace.note("phone step answered on the Live Activity: \(allowed ? "allowed" : "not allowed")")
+        PhoneConfirmation.shared.respond(token: resolved, allowed: allowed)
     }
 
     /// The question for `token` was answered, timed out or dropped.
@@ -65,16 +85,23 @@ final class TaskActivity {
         guard state.token == token.uuidString else { return }
         state.asking = nil
         state.token = nil
-        state.owner = nil
-        if Self.mode == .asking && PhoneConfirmation.mode != .faceID { dismiss() } else { push() }
+        if Self.mode == .asking { dismiss() } else { push() }
         record(.running)
+    }
+
+    /// The computers that get this screen's pictures now, by name: the Live Activity shows an eye and who.
+    func watched(by names: [String]) {
+        let now = names.isEmpty ? nil : names.formatted(.list(type: .and, width: .short))
+        guard now != state.watching else { return }
+        state.watching = now
+        push()
     }
 
     /// The turn handed the phone back.
     func end(stopped: Bool) {
         state.asking = nil
         state.token = nil
-        state.owner = nil
+        state.watching = nil
         state.progress = 1
         if stopped { state.step = String(localized: "已停止") }
         record(stopped ? .stopped : .done)
@@ -91,6 +118,25 @@ final class TaskActivity {
                                             content: ActivityContent(state: state, staleDate: nil), pushType: nil)
         } catch {
             Log.engine.notice("live activity not started: \(error.localizedDescription, privacy: .public)")
+            #if DEBUG
+            UITrace.note("live activity not started: \(error)")
+            #endif
+        }
+    }
+
+    /// Keeps `showing` true for as long as the current activity is active.
+    private func follow() {
+        following?.cancel()
+        guard let activity else {
+            showing = false
+            return
+        }
+        showing = activity.activityState == .active
+        following = Task { [weak self] in
+            for await state in activity.activityStateUpdates {
+                guard !Task.isCancelled, let self, self.activity?.id == activity.id else { return }
+                self.showing = state == .active
+            }
         }
     }
 

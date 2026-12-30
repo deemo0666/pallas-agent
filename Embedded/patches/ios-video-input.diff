@@ -1,0 +1,39 @@
+--- a/node_modules/@deepseek-ai/dsh-llm/lib/index.js
++++ b/node_modules/@deepseek-ai/dsh-llm/lib/index.js
+@@ -2446,7 +2446,10 @@
+ 					...resolvedConfig
+ 				};
+ 				let projectedMessages = resolvedOptions.messages;
+-				if (projectedMessages.some((message) => contentHasFile(message.content))) projectedMessages = projectFilesToText(projectedMessages, (ref) => this.fileReadPath(ref));
++				if (projectedMessages.some((message) => contentHasFile(message.content))) {
++					projectedMessages = projectFilesToText(projectedMessages, (ref) => this.fileReadPath(ref));
++					if (isAgentLoopRequest(options)) globalThis[Symbol.for("dsh.ios.videoInput")]?.capture(resolvedOptions.messages, projectedMessages);
++				}
+ 				if (modelInfo.inputModalities !== void 0 && !modelInfo.inputModalities.includes("image") && projectedMessages.some((message) => contentHasImage(message.content))) projectedMessages = projectImagesForTextModel(projectedMessages);
+ 				const projectedTools = projectToolUpdates(projectedMessages, resolvedOptions.tools, modelInfo.toolUpdate, resolvedOptions.toolHistory);
+ 				projectedMessages = projectedTools.messages;
+--- a/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js
++++ b/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js
+@@ -2124,6 +2124,8 @@
+ 			const apiKey = await this.config.resolveApiKey(options.provider, profile);
+ 			const consumer = new AbortController();
+ 			const upstream = options.signal === void 0 ? consumer.signal : AbortSignal.any([options.signal, consumer.signal]);
++			// The native export has its own cancellation and timeout. Start the network watchdog afterward.
++			const video = await globalThis[Symbol.for("dsh.ios.videoInput")]?.prepare(options, model, this.config.resolveAttachments, upstream);
+ 			const streamIdleTimeoutMs = profile.streamIdleTimeoutMs;
+ 			const watchdog = __addDisposableResource(env_1, idleWatchdog(upstream, streamIdleTimeoutMs, "LLM_STREAM_IDLE_TIMEOUT"), false);
+ 			try {
+@@ -2176,3 +2178,4 @@
++					...video && { onPayload: video.onPayload },
+ 					...profileOptions(profile, reasoning, apiKey),
+ 					...options.temperature === void 0 ? {} : { temperature: options.temperature },
+ 					...options.maxTokens === void 0 ? {} : { maxTokens: options.maxTokens },
+@@ -2197,6 +2200,7 @@
+ 							pending.catch(() => {});
+ 							let timer;
+ 							const late = new Promise((_, reject) => {
+-								timer = setTimeout(() => reject(new LlmError("pi-ai no response within 45 s", "TIMEOUT")), 45e3);
++								const seconds = video?.hasVideo ? 180 : 45;
++								timer = setTimeout(() => reject(new LlmError("pi-ai no response within " + seconds + " s", "TIMEOUT")), seconds * 1e3);
+ 							});
+ 							try {

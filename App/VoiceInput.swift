@@ -8,9 +8,7 @@
 import AVFoundation
 import Speech
 import SwiftUI
-#if os(iOS)
 import UIKit
-#endif
 
 /// Where the finger is while holding the mic.
 enum TalkZone: Equatable {
@@ -27,6 +25,9 @@ enum TalkZone: Equatable {
 @MainActor
 final class VoiceLive: ObservableObject {
     @Published var transcript = ""
+    /// How much of `transcript`'s end (UTF-16) is the recognizer's current guess, which it may still change. Set
+    /// before `transcript`, so whoever reads it on a change of `transcript` reads the two together.
+    var guessTail = 0
     /// Recent input levels, 0…1, newest last.
     @Published var levels: [CGFloat] = Array(repeating: 0, count: VoiceRecorder.bars)
 }
@@ -75,6 +76,8 @@ final class VoiceRecorder: ObservableObject {
     private var ending = false
     private var started = Date()
     private var levelAt = Date.distantPast
+    /// The meter's level: rises fast and falls slowly (Telegram's 14 and 3.5 a second), so it holds a word's peak.
+    private var meter: CGFloat = 0
     /// The recognizer said its last word (or gave up).
     private var settled = false
     private var interruption: NSObjectProtocol?
@@ -100,7 +103,7 @@ final class VoiceRecorder: ObservableObject {
     /// session away from it and silence the call both ways.
     static var microphoneBusy: () -> Bool = { false }
     static var supported: Bool {
-        if #available(iOS 26, macOS 26, *) { return true }
+        if #available(iOS 26, *) { return true }
         return false
     }
 
@@ -109,8 +112,9 @@ final class VoiceRecorder: ObservableObject {
     func begin(hints: [String]) async -> Start {
         guard held, !Task.isCancelled else { return .released }
         guard !active else { return ending ? .released : .recording }
-        guard #available(iOS 26, macOS 26, *) else { return .unavailable }
+        guard #available(iOS 26, *) else { return .unavailable }
         guard !Self.microphoneBusy() else { return .microphoneBusy }
+        FeatureUse.note("voice")
         generation += 1
         let mine = generation
         let file: URL?
@@ -127,7 +131,7 @@ final class VoiceRecorder: ObservableObject {
             UITrace.note("voice no supported locale")
             return .unavailable
         }
-        let transcriber = Self.transcriber(locale)
+        var transcriber = Self.transcriber(locale)
         let asset = await AssetInventory.status(forModules: [transcriber])
         guard wantsRecording(mine) else { return .released }
         switch asset {
@@ -136,9 +140,14 @@ final class VoiceRecorder: ObservableObject {
             UITrace.note("voice locale unsupported \(locale.identifier)")
             return .unavailable
         case .supported, .downloading:
+            // As Telegram's: another region's model of the same language already on the phone writes now, while the
+            // one asked for downloads for next time.
             UITrace.note("voice model missing \(locale.identifier)")
             Self.install(transcriber)
-            return .downloading
+            guard let standIn = await Self.installedStandIn(for: locale) else { return .downloading }
+            guard wantsRecording(mine) else { return .released }
+            UITrace.note("voice stand-in \(standIn.identifier)")
+            transcriber = Self.transcriber(standIn)
         @unknown default:
             return .unavailable
         }
@@ -151,8 +160,10 @@ final class VoiceRecorder: ObservableObject {
         guard !Self.microphoneBusy() else { return .microphoneBusy }
         guard !active else { return .recording }
 
+        live.guessTail = 0
         live.transcript = ""
         live.levels = Array(repeating: 0, count: Self.bars)
+        meter = 0
         settledText = []
         guess = ""
         ending = false
@@ -213,13 +224,11 @@ final class VoiceRecorder: ObservableObject {
         let ok = testFeed != nil ? true : await withCheckedContinuation { continuation in
             queue.async { [audio] in
                 do {
-                    #if os(iOS)
                     let session = AVAudioSession.sharedInstance()
                     // .default, not .measurement: keep the microphone's own gain and noise handling, as
                     // the system's dictation does. Quiet or slightly distant speech is lost without them.
                     try session.setCategory(.record, mode: .default, options: [.duckOthers, .allowBluetoothHFP])
                     try session.setActive(true, options: .notifyOthersOnDeactivation)
-                    #endif
                     let input = audio.inputNode
                     let format = input.outputFormat(forBus: 0)
                     guard format.sampleRate > 0, format.channelCount > 0 else { throw CocoaError(.featureUnsupported) }
@@ -255,13 +264,8 @@ final class VoiceRecorder: ObservableObject {
         }
         UITrace.note("voice recording locale=\(locale.identifier)")
 
-        #if os(macOS)
-        let interruptionName = Notification.Name.AVAudioEngineConfigurationChange
-        let interruptionObject: AnyObject? = audio
-        #else
         let interruptionName = AVAudioSession.interruptionNotification
         let interruptionObject: AnyObject? = nil
-        #endif
         interruption = NotificationCenter.default.addObserver(forName: interruptionName, object: interruptionObject, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.active else { return }
@@ -279,9 +283,8 @@ final class VoiceRecorder: ObservableObject {
         return .recording
     }
 
-    /// Asks for the microphone and speech recognition if never asked (on switching to voice), so the
-    /// first hold already records, and fetches the speech model if this phone lacks it. False when
-    /// either permission is refused.
+    /// Asks for the microphone if never asked (on switching to voice), so the first hold already records, and
+    /// fetches the speech model if this phone lacks it. False when the microphone is refused.
     func prepare() async -> Bool {
         #if DEBUG
         let suppliedAudio = prerecorded != nil
@@ -289,7 +292,7 @@ final class VoiceRecorder: ObservableObject {
         let suppliedAudio = false
         #endif
         if !suppliedAudio, !(await askPermissions()) { return false }
-        if #available(iOS 26, macOS 26, *), let locale = await recognitionLocale() {
+        if #available(iOS 26, *), let locale = await recognitionLocale() {
             let transcriber = Self.transcriber(locale)
             let status = await AssetInventory.status(forModules: [transcriber])
             if status == .supported || status == .downloading { Self.install(transcriber) }
@@ -300,26 +303,15 @@ final class VoiceRecorder: ObservableObject {
     private func wantsRecording(_ id: Int) -> Bool { held && generation == id && !Task.isCancelled }
 
     private func checkPermissions() async -> Start? {
-        #if os(macOS)
-        let unasked = AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
-        #else
-        let unasked = AVAudioApplication.shared.recordPermission == .undetermined || SFSpeechRecognizer.authorizationStatus() == .notDetermined
-        #endif
+        let unasked = AVAudioApplication.shared.recordPermission == .undetermined
         if unasked { return await askPermissions() ? .askedPermission : .denied }
         return Self.allowed ? nil : .denied
     }
 
     private func askPermissions() async -> Bool {
-        #if os(macOS)
-        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            return await AVCaptureDevice.requestAccess(for: .audio)
-        }
-        #else
+        // Only the microphone: SpeechAnalyzer's on-device transcribers are not speech recognition in the permission's
+        // sense (Apple: that permission "only applies to speech recognition using SFSpeechRecognizer").
         if AVAudioApplication.shared.recordPermission == .undetermined { _ = await AVAudioApplication.requestRecordPermission() }
-        if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
-            _ = await withCheckedContinuation { continuation in SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) } }
-        }
-        #endif
         return Self.allowed
     }
 
@@ -339,7 +331,7 @@ final class VoiceRecorder: ObservableObject {
         }
         ending = true
         feed?.end()
-        if #available(iOS 26, macOS 26, *), let analyzer = analyzerObject as? SpeechAnalyzer {
+        if #available(iOS 26, *), let analyzer = analyzerObject as? SpeechAnalyzer {
             Task { try? await analyzer.finalizeAndFinishThroughEndOfInput() }
         }
         // The last words arrive after the audio ends; give the recognizer a moment.
@@ -378,6 +370,7 @@ final class VoiceRecorder: ObservableObject {
             guess = text
         }
         let joined = Self.join(settledText + [guess])
+        live.guessTail = guess.utf16.count
         if joined != live.transcript { live.transcript = joined }
     }
 
@@ -388,18 +381,16 @@ final class VoiceRecorder: ObservableObject {
         queue.async { [audio] in
             audio.inputNode.removeTap(onBus: 0)
             if audio.isRunning { audio.stop() }
-            #if os(iOS)
             if !keepSessionActive {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
-            #endif
         }
     }
 
     private func stopAnalyzer() {
         feed?.end()
         reading?.cancel()
-        if #available(iOS 26, macOS 26, *), let analyzer = analyzerObject as? SpeechAnalyzer { Task { await analyzer.cancelAndFinishNow() } }
+        if #available(iOS 26, *), let analyzer = analyzerObject as? SpeechAnalyzer { Task { await analyzer.cancelAndFinishNow() } }
     }
 
     /// Pieces in order. The recognizer spaces its own words; this only keeps two Latin words from
@@ -443,11 +434,13 @@ final class VoiceRecorder: ObservableObject {
     private func push(_ level: CGFloat) {
         guard recording else { return }
         let now = Date()
-        guard now.timeIntervalSince(levelAt) >= 0.05 else { return }
+        let dt = now.timeIntervalSince(levelAt)
+        guard dt >= 0.05 else { return }
         levelAt = now
+        meter += (level - meter) * CGFloat(min(1, min(dt, 0.1) * (level > meter ? 14 : 3.5)))
         var levels = live.levels
         levels.removeFirst()
-        levels.append(level)
+        levels.append(meter)
         live.levels = levels
     }
 
@@ -478,34 +471,26 @@ final class VoiceRecorder: ObservableObject {
     #if DEBUG
     /// `-voiceTestAudio <file in Documents>`: device UI tests speak from a file, not the room.
     private static var testAudio: URL? {
-        #if os(iOS)
         guard let name = UserDefaults.standard.string(forKey: "voiceTestAudio"), !name.isEmpty else { return nil }
         let url = URL.documentsDirectory.appending(path: name)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
-        #else
-        return nil
-        #endif
     }
     #endif
 
-    /// Both permissions granted: a short press is then a slip, not the first-time permission ask.
+    /// The microphone granted: a short press is then a slip, not the first-time permission ask.
     nonisolated static var allowedNow: Bool {
-        #if os(macOS)
-        AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-        #else
-        AVAudioApplication.shared.recordPermission == .granted && SFSpeechRecognizer.authorizationStatus() == .authorized
-        #endif
+        AVAudioApplication.shared.recordPermission == .granted
     }
 
     static var allowed: Bool { allowedNow }
 
     /// The system's dictation model, with punctuation and live guesses while speaking.
-    @available(iOS 26, macOS 26, *)
+    @available(iOS 26, *)
     private static func transcriber(_ locale: Locale) -> DictationTranscriber {
         DictationTranscriber(locale: locale, preset: .progressiveShortDictation)
     }
 
-    @available(iOS 26, macOS 26, *)
+    @available(iOS 26, *)
     private func recognitionLocale() async -> Locale? {
         #if DEBUG
         if let testLocale { return await DictationTranscriber.supportedLocale(equivalentTo: testLocale) }
@@ -514,7 +499,7 @@ final class VoiceRecorder: ObservableObject {
     }
 
     /// Fetches the speech model in the background; the next press uses it.
-    @available(iOS 26, macOS 26, *)
+    @available(iOS 26, *)
     private static func install(_ transcriber: DictationTranscriber) {
         guard !installing else { return }
         installing = true
@@ -531,14 +516,35 @@ final class VoiceRecorder: ObservableObject {
         }
     }
 
-    /// The phone's languages in order, Chinese first when it is one of them, else Chinese.
-    @available(iOS 26, macOS 26, *)
+    /// The language of the keyboard last up in a composer (`primaryLanguage`, "zh-Hans", "en-US"), as Telegram's
+    /// dictation starts from: the language the person is writing in now.
+    static var keyboardLanguage: String?
+
+    /// The keyboard's language first, then the phone's languages in order.
+    @available(iOS 26, *)
     static func locale() async -> Locale? {
-        let candidates = Locale.preferredLanguages.map { Locale(identifier: $0) } + [Locale.current]
+        let candidates = [keyboardLanguage].compactMap { $0 }.map { Locale(identifier: $0) }
+            + Locale.preferredLanguages.map { Locale(identifier: $0) } + [Locale.current]
         for candidate in candidates {
             if let locale = await DictationTranscriber.supportedLocale(equivalentTo: candidate) { return locale }
         }
         return nil
+    }
+
+    /// A model already on the phone for [locale]'s language and script, when its own is not: the same region first,
+    /// then the phone's region, then any (Telegram's order).
+    @available(iOS 26, *)
+    static func installedStandIn(for locale: Locale) async -> Locale? {
+        func kind(_ locale: Locale) -> (language: String?, script: String?) {
+            let full = Locale.Language(identifier: Locale.Language(identifier: locale.identifier).maximalIdentifier)
+            return (full.languageCode?.identifier, full.script?.identifier)
+        }
+        let wanted = kind(locale)
+        let installed = await DictationTranscriber.installedLocales
+            .filter { let other = kind($0); return other.language == wanted.language && other.script == wanted.script }
+            .sorted { $0.identifier < $1.identifier }
+        let region = locale.region?.identifier, home = Locale.current.region?.identifier
+        return installed.first { $0.region?.identifier == region } ?? installed.first { $0.region?.identifier == home } ?? installed.first
     }
 }
 
@@ -562,7 +568,7 @@ struct HoldToTalkBar: View {
             }
         }
         .frame(maxWidth: .infinity, minHeight: 40)
-        .background((pressed || live) ? Color.accentColor.opacity(0.16) : ChatColors.muted.opacity(0.08),
+        .background((pressed || live) ? Color.accentColor.opacity(0.16) : ChatColors.wash.opacity(0.08),
                     in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .animation(Motion.std(Motion.quick), value: pressed)
         .contentShape(Rectangle())
@@ -575,9 +581,7 @@ struct HoldToTalkBar: View {
                         recorder.handsFree = false
                         recorder.held = true
                         recorder.origin = value.startLocation
-                        #if os(iOS)
                         SidePanelSwipe.paused = true
-                        #endif
                         begin()
                         return
                     }
@@ -585,9 +589,7 @@ struct HoldToTalkBar: View {
                     let next = recorder.zone(at: value.location)
                     if next != recorder.zone {
                         recorder.zone = next
-                        #if os(iOS)
                         UISelectionFeedbackGenerator().selectionChanged()
-                        #endif
                     }
                 }
                 .onEnded { _ in release() }
@@ -595,9 +597,7 @@ struct HoldToTalkBar: View {
         .onChange(of: recorder.recording) { _, recording in
             if !recording {
                 pressed = false
-                #if os(iOS)
                 SidePanelSwipe.paused = false
-                #endif
             }
         }
         .onChange(of: touching) { _, now in if !now && pressed { release() } }
@@ -615,9 +615,7 @@ struct HoldToTalkBar: View {
         guard pressed else { return }
         pressed = false
         recorder.held = false
-        #if os(iOS)
         SidePanelSwipe.paused = false
-        #endif
         end(recorder.zone)
     }
 }
@@ -672,7 +670,7 @@ struct TalkTarget: View {
             Image(systemName: kind == .cancel ? "xmark" : "pencil")
                 .font(.system(size: 17, weight: .semibold)).frame(width: 36, height: 36)
                 .foregroundStyle(on ? (kind == .cancel ? Color.white : ChatColors.onAccent) : ChatColors.ink)
-                .background(on ? tint : ChatColors.muted.opacity(0.12), in: Circle())
+                .background(on ? tint : ChatColors.wash.opacity(0.12), in: Circle())
                 .scaleEffect(on ? 1.12 : 1)
                 .animation(Motion.thumbSpring, value: on)
                 .composerControlFrame()
@@ -703,21 +701,106 @@ struct TalkWave: View {
     }
 }
 
-/// Over the composer while talking: the words so far, once there are any.
+/// Over the composer while talking: the words so far, once there are any, in dictation ink.
 struct TalkPreview: View {
     @ObservedObject var live: VoiceLive
     var cancelling = false
+    @State private var ink = DictationInk()
+    @State private var inked = ""
 
     var body: some View {
         if !live.transcript.isEmpty {
-            Text(live.transcript).font(.body).foregroundStyle(cancelling ? ChatColors.muted : ChatColors.ink)
+            TimelineView(.animation(paused: cancelling || !ink.fresh(at: CACurrentMediaTime()))) { _ in
+                Text(cancelling ? AttributedString(live.transcript) : ink.styled(live.transcript, guessTail: live.guessTail, at: CACurrentMediaTime()))
+            }
+            .font(.body).foregroundStyle(cancelling ? ChatColors.muted : ChatColors.ink)
                 .strikethrough(cancelling, color: ChatColors.muted)
                 .lineLimit(6).truncationMode(.head)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .chatCard()
                 .padding(.horizontal, 12).padding(.bottom, 6)
                 .accessibilityIdentifier("talkPreview")
+                .onChange(of: live.transcript, initial: true) { _, now in
+                    ink.update(from: inked, to: now, at: CACurrentMediaTime())
+                    inked = now
+                }
         }
+    }
+}
+
+/// Telegram's dictation ink: new words fade in over 0.32 s and cool from the accent colour to the text's over 0.8 s,
+/// and the recognizer's current guess (the end it may still change) stays dim until it settles.
+struct DictationInk {
+    static let fadeIn: CFTimeInterval = 0.32
+    static let cooling: CFTimeInterval = 0.8
+    static let guessAlpha: CGFloat = 0.5
+    /// When each UTF-16 unit of the text came in; never decreasing.
+    private(set) var births: [CFTimeInterval] = []
+
+    /// The text before dictation: all of it old.
+    init(settled text: String = "") { births = Array(repeating: -.infinity, count: text.utf16.count) }
+
+    /// The text went from [old] to [new]: what follows their common start (whole characters) is new now.
+    mutating func update(from old: String, to new: String, at now: CFTimeInterval) {
+        var same = 0
+        var o = old.startIndex, n = new.startIndex
+        while o < old.endIndex, n < new.endIndex, old[o] == new[n] {
+            same += old[o].utf16.count
+            o = old.index(after: o); n = new.index(after: n)
+        }
+        var kept = Array(births.prefix(same))
+        if kept.count < same { kept += Array(repeating: -.infinity, count: same - kept.count) }
+        births = kept + Array(repeating: now, count: max(0, new.utf16.count - same))
+    }
+
+    func fresh(at now: CFTimeInterval) -> Bool { births.last.map { now - $0 < Self.cooling } ?? false }
+
+    /// Where the words still fading or cooling begin.
+    func firstFresh(at now: CFTimeInterval) -> Int {
+        var index = births.count
+        while index > 0, now - births[index - 1] < Self.cooling { index -= 1 }
+        return index
+    }
+
+    /// How warm (1 = accent) and how opaque a unit born at [birth] is now.
+    static func look(_ birth: CFTimeInterval, at now: CFTimeInterval) -> (heat: CGFloat, alpha: CGFloat) {
+        let age = max(0, now - birth)
+        return (CGFloat(1 - min(1, age / cooling)), CGFloat(min(1, age / fadeIn)))
+    }
+
+    /// Runs of units that look alike now: same birth, same side of the guess.
+    func runs(length: Int, guessTail: Int, from start: Int) -> [(range: Range<Int>, birth: CFTimeInterval, guess: Bool)] {
+        guard births.count == length else { return [] }
+        let guessStart = max(0, length - guessTail)
+        var out: [(Range<Int>, CFTimeInterval, Bool)] = []
+        var index = start
+        while index < length {
+            var end = index + 1
+            while end < length, births[end] == births[index], (end >= guessStart) == (index >= guessStart) { end += 1 }
+            out.append((index..<end, births[index], index >= guessStart))
+            index = end
+        }
+        return out
+    }
+
+    /// [text] with each run's colour, for SwiftUI.
+    func styled(_ text: String, guessTail: Int, at now: CFTimeInterval) -> AttributedString {
+        let length = text.utf16.count
+        let start = min(firstFresh(at: now), max(0, length - guessTail))
+        guard births.count == length, start < length else { return AttributedString(text) }
+        let utf16 = text.utf16
+        func piece(_ range: Range<Int>) -> String {
+            String(utf16[utf16.index(utf16.startIndex, offsetBy: range.lowerBound)..<utf16.index(utf16.startIndex, offsetBy: range.upperBound)]) ?? ""
+        }
+        var result = AttributedString(piece(0..<start))
+        for run in runs(length: length, guessTail: guessTail, from: start) {
+            let look = Self.look(run.birth, at: now)
+            var part = AttributedString(piece(run.range))
+            part.foregroundColor = ChatColors.ink.mix(with: .accentColor, by: Double(look.heat))
+                .opacity(Double(look.alpha * (run.guess ? Self.guessAlpha : 1)))
+            result += part
+        }
+        return result
     }
 }
 
@@ -732,7 +815,7 @@ final class AnalyzerFeed: @unchecked Sendable {
     private var format: AVAudioFormat?
     private var converter: AVAudioConverter?
 
-    @available(iOS 26, macOS 26, *)
+    @available(iOS 26, *)
     func start(format: AVAudioFormat, input: AsyncStream<AnalyzerInput>.Continuation) {
         lock.withLock {
             finish?()

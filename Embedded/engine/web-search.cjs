@@ -246,7 +246,7 @@ function claudeChannel(ctx, route) {
   return typeof profile.apiKeyEnv === 'string' && profile.apiKeyEnv !== '' ? profile : undefined;
 }
 
-async function hasClaudeKey(ctx, profile) {
+async function hasKey(ctx, profile) {
   try { return (await ctx.get('credentials')?.describe(profile.apiKeyEnv))?.configured === true; } catch { return false; }
 }
 
@@ -349,6 +349,7 @@ async function searchClaude(ctx, profile, request, signal) {
   }
 }
 
+
 /** Register the provider on the app-owned engine's web service. */
 function attach(ctx) {
   ctx.inject(['web'], webCtx => {
@@ -362,7 +363,7 @@ function attach(ctx) {
           if (!llmProvider) return false;
           if (isDeepSeekRoute(webCtx, llmProvider)) return (await deepseek()?.ready?.(llmProvider)) ?? false;
           const claude = claudeChannel(webCtx, llmProvider);
-          if (claude) return hasClaudeKey(webCtx, claude);
+          if (claude) return hasKey(webCtx, claude);
           return hasOpenAIKey(webCtx, llmProvider);
         },
         search: async (request, signal) => {

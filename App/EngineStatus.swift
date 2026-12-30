@@ -57,7 +57,6 @@ enum EngineRunState: Equatable {
     case stopped(String?)
 }
 
-#if os(iOS)
 extension EmbeddedEngine {
     /// Where the engine stands, from its own state and this run's log. Probes the listener (one
     /// HEAD request to 127.0.0.1); never starts anything.
@@ -94,7 +93,6 @@ extension EmbeddedEngine {
         return nil
     }
 }
-#endif
 
 extension EngineRunState {
     var label: String {
@@ -122,17 +120,7 @@ extension EngineRunState {
 
 /// 本机引擎状态.
 struct EngineStatusPage: View {
-    #if os(macOS)
-    @ObservedObject var chat: MacConversation
-    @AppStorage(MacLocalEngine.enabledKey) private var enabled = true
-
-    private var available: Bool { chat.engine.available }
-    private var inUse: Bool { chat.isLocal || chat.connectingToLocal }
-    private var connected: Bool { chat.connected }
-    private var refreshKey: String { "\(chat.conversation.phase)/\(chat.connecting)/\(enabled)" }
-    private let symbol = "desktopcomputer"
-    #else
-    @ObservedObject var remote: Conversation
+    let remote: Conversation
     @Environment(\.shellActions) private var shell
     @AppStorage("embeddedHostSelected") private var embedded = true
     @State private var working = false
@@ -145,7 +133,6 @@ struct EngineStatusPage: View {
     private var connected: Bool { remote.phase == .ready || remote.phase == .replying }
     private var refreshKey: String { "\(remote.phase)/\(embedded)" }
     private let symbol = "iphone"
-    #endif
 
     @State private var state: EngineRunState?
     @State private var log: [AppLogLine] = []
@@ -176,20 +163,14 @@ struct EngineStatusPage: View {
 
             if let state { actions(state) }
 
-            #if os(iOS)
             if let actionError {
                 Section { Text(verbatim: displayError(actionError)).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
                     .listRowBackground(ChatColors.chip)
             }
-            #endif
 
             Section {
                 NavigationLink {
-                    #if os(macOS)
-                    DiagnosticsPage(chat: chat)
-                    #else
                     DiagnosticsPage(remote: remote)
-                    #endif
                 } label: {
                     SettingsRowLabel(symbol: "stethoscope", title: String(localized: "诊断"), chevron: false, tinted: false)
                 }.accessibilityIdentifier("engineDiagnostics")
@@ -220,21 +201,11 @@ struct EngineStatusPage: View {
     }
 
     private func refresh() async {
-        #if os(macOS)
-        async let events = AppLogReader.recent(categories: ["engine"])
-        let updated = await chat.engine.runState()
-        guard !Task.isCancelled else { return }
-        state = updated
-        let recent = await events
-        guard !Task.isCancelled else { return }
-        log = recent
-        #else
         let events = await AppLogReader.recent(categories: ["engine"])
         let updated = await engine.runState(log: events)
         guard !Task.isCancelled else { return }
         log = events
         state = updated
-        #endif
     }
 
     private func displayError(_ message: String) -> String {
@@ -248,77 +219,35 @@ struct EngineStatusPage: View {
                 Text("这个安装包不能在本机运行。可以在「我的电脑」里连接一台电脑来用。").font(.callout)
             }.listRowBackground(ChatColors.chip)
         case .disabled:
-            #if os(iOS)
             Section {
                 Text("在设置里打开「本机运行」后，就能切到本机。").font(.callout)
             }.listRowBackground(ChatColors.chip)
-            #else
-            EmptyView()
-            #endif
         case .failed(let message), .stopped(let message?):
             Section {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("实际错误").font(.footnote.weight(.semibold)).foregroundStyle(ChatColors.muted)
                     Text(verbatim: displayError(message)).font(.callout.monospaced()).textSelection(.enabled).accessibilityIdentifier("engineError")
-                    #if os(iOS)
                     if let explained = EmbeddedEngine.explain(message), explained != message {
                         Text(explained).font(.callout)
                     }
-                    #endif
                 }.padding(.vertical, 4)
-                #if os(macOS)
-                connectButton(String(localized: "重新连接"), symbol: "arrow.clockwise", id: "engineReconnect")
-                #else
                 reopenGuide
-                #endif
             }.listRowBackground(ChatColors.chip)
         case .stopped(nil):
             Section {
-                #if os(macOS)
-                connectButton(String(localized: "启动并切到本机"), symbol: symbol, id: "engineSwitch")
-                #else
                 reopenGuide
-                #endif
             }.listRowBackground(ChatColors.chip)
         case .notStarted, .starting, .running:
             Section {
                 if inUse && connected, case .running(_, true) = state {
                     Label("正在使用本机", systemImage: "checkmark.circle").foregroundStyle(SettingsStyle.ok)
                 } else {
-                    #if os(macOS)
-                    macActions(state)
-                    #else
                     iosActions(state)
-                    #endif
                 }
             }.listRowBackground(ChatColors.chip)
         }
     }
 
-    #if os(macOS)
-    @ViewBuilder private func macActions(_ state: EngineRunState) -> some View {
-        switch state {
-        case .starting:
-            ProgressView().controlSize(.small)
-        case .running(_, false):
-            connectButton(String(localized: "重启本机引擎"), symbol: "arrow.clockwise", restart: true, id: "engineReconnect")
-        case .running:
-            connectButton(inUse ? String(localized: "重新连接") : String(localized: "切到本机"),
-                          symbol: inUse ? "arrow.clockwise" : symbol,
-                          id: inUse ? "engineReconnect" : "engineSwitch")
-        default:
-            connectButton(String(localized: "启动并切到本机"), symbol: symbol, id: "engineSwitch")
-        }
-    }
-
-    private func connectButton(_ title: String, symbol: String, restart: Bool = false, id: String) -> some View {
-        Button {
-            chat.reconnectLocal(restart: restart)
-        } label: {
-            Label(title, systemImage: symbol)
-        }.disabled(!chat.canConnect || !enabled).accessibilityIdentifier(id)
-    }
-    #else
     @ViewBuilder private func iosActions(_ state: EngineRunState) -> some View {
         if inUse {
             actionButton(String(localized: "重新连接"), symbol: "arrow.clockwise", resume: true, id: "engineReconnect")
@@ -341,7 +270,7 @@ struct EngineStatusPage: View {
     private func actionButton(_ title: String, symbol: String, resume: Bool, id: String) -> some View {
         Button {
             Task {
-                guard let use = shell.useEngine else { actionError = String(localized: "这里没法切换，请从侧栏的「切换设备」选择本机。"); return }
+                guard let use = shell.useEngine else { actionError = String(localized: "这里没法切换，请到「我的设备」切回本机。"); return }
                 working = true
                 actionError = await use(resume)
                 working = false
@@ -355,5 +284,4 @@ struct EngineStatusPage: View {
             }
         }.disabled(working).accessibilityIdentifier(id)
     }
-    #endif
 }

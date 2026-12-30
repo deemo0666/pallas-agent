@@ -1,0 +1,21 @@
+--- a/node_modules/@deepseek-ai/dsh-tool-fs/lib/index.js
++++ b/node_modules/@deepseek-ai/dsh-tool-fs/lib/index.js
+@@ -251,6 +251,7 @@
+ 	globalThis[Symbol.for("dsh.ios.macTool")]?.(ctx, defineTool);
+ 	globalThis[Symbol.for("dsh.ios.lanTool")]?.(ctx, defineTool);
+ 	globalThis[Symbol.for("dsh.ios.memoryTool")]?.(ctx, defineTool);
++	globalThis[Symbol.for("dsh.ios.documentTool")]?.(ctx);
+ 	ctx.systemPrompt.section({
+ 		name: "tool:read",
+ 		order: ctx.systemPrompt.getSectionOrder("TOOL_READ"),
+@@ -361,7 +362,9 @@
+ 				}
+ 			}
+ 			const { target, info } = await resolveRegularReadTarget(ctx, exec, input.filePath);
+-			const window = await buildWindow(info.size === void 0 || info.size >= caps.streamMinSize ? await ctx.fs.streamText(target, exec.signal) : [await ctx.fs.readText(target, exec.signal)], {
++			// Pallas Agent: a PDF reads as the text of its pages (documents.cjs); the phone has no PDF tools.
++			const pdfText = process.platform === "ios" ? await globalThis[Symbol.for("dsh.ios.documentText")]?.(ctx.fs.processPath(target), exec.signal) : void 0;
++			const window = await buildWindow(pdfText !== void 0 ? [pdfText] : info.size === void 0 || info.size >= caps.streamMinSize ? await ctx.fs.streamText(target, exec.signal) : [await ctx.fs.readText(target, exec.signal)], {
+ 				offset: input.offset,
+ 				limit: input.limit,
+ 				maxLineLength: caps.maxLineLength,

@@ -1,7 +1,4 @@
 import SwiftUI
-#if os(macOS)
-import AppKit
-#endif
 
 // MARK: - Settings building blocks
 
@@ -20,12 +17,11 @@ struct LineGlyph: View {
     var size: CGFloat = 18
 
     private var asset: String? {
+        // UIKit takes what follows a dot for a file extension, so 「clock.arrow.circlepath」 would find `Line/clock`,
+        // which SwiftUI then does not draw under the full name. Our own icons have no dot in their names.
+        guard !name.contains(".") else { return nil }
         let path = "Line/" + name
-        #if os(macOS)
-        return NSImage(named: NSImage.Name(path)) == nil ? nil : path
-        #else
         return UIImage(named: path) == nil ? nil : path
-        #endif
     }
 
     var body: some View {
@@ -67,6 +63,22 @@ struct SettingsDivider: View {
     }
 }
 
+/// A row's title and what it is set to: side by side, or the value under the title when the text is too large for one line.
+struct TitleAndValue<Title: View, Value: View>: View {
+    var spacing: CGFloat = 12
+    @ViewBuilder let title: Title
+    @ViewBuilder let value: Value
+    @Environment(\.dynamicTypeSize) private var size
+
+    var body: some View {
+        if size.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 2) { title; value }.frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack(spacing: spacing) { title; Spacer(minLength: 8); value }
+        }
+    }
+}
+
 /// A settings row: icon, title (and a line under it), the current value, chevron.
 struct SettingsRowLabel: View {
     var symbol: String? = nil
@@ -90,18 +102,20 @@ struct SettingsRowLabel: View {
                     LineGlyph(name: symbol).foregroundStyle(danger ? Color.red : ChatColors.muted).frame(width: 30, height: 30)
                 }
             }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).fontWeight(selected ? .semibold : .regular).foregroundStyle(danger ? Color.red : ChatColors.ink)
-                if let subtitle {
-                    Text(subtitle).font(.caption).foregroundStyle(ChatColors.muted).fixedSize(horizontal: false, vertical: true)
+            TitleAndValue {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).fontWeight(selected ? .semibold : .regular).foregroundStyle(danger ? Color.red : ChatColors.ink)
+                    if let subtitle {
+                        Text(subtitle).font(.caption).foregroundStyle(ChatColors.muted).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-            }
-            Spacer(minLength: 8)
-            if let value {
-                HStack(spacing: 6) {
-                    if let dot { Circle().fill(dot).frame(width: 9, height: 9) }
-                    Text(value).foregroundStyle(valueColor ?? ChatColors.muted).lineLimit(1)
-                }.font(.subheadline)
+            } value: {
+                if let value {
+                    HStack(spacing: 6) {
+                        if let dot { Circle().fill(dot).frame(width: 9, height: 9) }
+                        Text(value).foregroundStyle(valueColor ?? ChatColors.muted).lineLimit(1)
+                    }.font(.subheadline)
+                }
             }
             if chevron {
                 Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(ChatColors.muted.opacity(0.6))
@@ -148,7 +162,7 @@ struct SettingsSegmented<Value: Hashable>: View {
                 Button { selection = option.0 } label: {
                     Text(option.1).font(.subheadline.weight(selected ? .semibold : .regular))
                         .foregroundStyle(selected ? ChatColors.ink : ChatColors.muted.opacity(enabled(option.0) ? 1 : 0.4))
-                        .lineLimit(1).minimumScaleFactor(0.8).padding(.horizontal, expand ? 4 : 10)
+                        .lineLimit(1).minimumScaleFactor(0.5).padding(.horizontal, expand ? 4 : 10)
                         .frame(maxWidth: expand ? .infinity : nil, minHeight: 30)
                         .background {
                             if selected {
@@ -224,23 +238,70 @@ struct SettingsCard<Content: View>: View {
     }
 }
 
+/// A list on a page of ours: the page colour under it, the card colour behind every row. A row or section that sets
+/// its own `listRowBackground` keeps it. A bare `List` or `Form` brings the system's colours instead, which are black
+/// and grey beside our pages in dark mode.
 struct SettingsList<Content: View>: View {
     @ViewBuilder let content: Content
 
     var body: some View {
-        #if os(macOS)
-        Form { content }.formStyle(.grouped)
-        #else
-        List { content }.groupedList()
-        #endif
+        List { Group { content }.listRowBackground(ChatColors.chip) }.groupedList().pageFill()
+    }
+}
+
+/// [SettingsList] for a form: fields, pickers and what is saved from the bar.
+struct SettingsForm<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        Form { Group { content }.listRowBackground(ChatColors.chip) }.pageFill()
+    }
+}
+
+extension EnvironmentValues {
+    /// The page is shown under the bar on Pallas's page, where its icon stands for its title.
+    @Entry var underPallasBar = false
+}
+
+/// A page's title; none under the bar on Pallas's page.
+struct PageTitle: ViewModifier {
+    let title: String
+    var large = false
+    @Environment(\.underPallasBar) private var underBar
+
+    func body(content: Content) -> some View {
+        if underBar { content.navigationTitle(Text(verbatim: "")).navigationBarTitleDisplayMode(.inline) }
+        else if large { content.navigationTitle(title).navigationBarTitleDisplayMode(.large) }
+        else { content.navigationTitle(title) }
     }
 }
 
 extension View {
+    /// The one page colour, in place of the system's under a list or form.
+    func pageFill() -> some View {
+        scrollContentBackground(.hidden).background(ChatColors.page.ignoresSafeArea())
+    }
+
     /// The look every settings page shares.
-    func settingsPage(_ title: String) -> some View {
-        self.foregroundStyle(ChatColors.ink).scrollContentBackground(.hidden)
-            .background(ChatColors.page.ignoresSafeArea()).navigationTitle(title)
+    func settingsPage(_ title: String, large: Bool = false) -> some View {
+        self.foregroundStyle(ChatColors.ink).pageFill().modifier(PageTitle(title: title, large: large))
+    }
+}
+
+/// What is wrong on a settings page, as a list row of its own: a triangle and the sentence on the warning tint.
+struct SettingsNotice: View {
+    let text: String
+    /// Behind it: also for a notice outside a list, in a card of its own.
+    static var fill: some View { ChatColors.chip.overlay(SettingsStyle.warning.opacity(0.12)) }
+
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Label {
+            Text(verbatim: text).frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+        } icon: { Image(systemName: "exclamationmark.triangle") }
+            .font(.subheadline).foregroundStyle(SettingsStyle.warning)
+            .listRowBackground(Self.fill)
     }
 }
 
@@ -253,7 +314,7 @@ struct HostEmptyState: View {
     var body: some View {
         VStack(spacing: 8) {
             Image(systemName: symbol).font(.system(size: 28)).foregroundStyle(ChatColors.muted.opacity(0.75))
-                .frame(width: 58, height: 58).background(ChatColors.muted.opacity(0.1), in: RoundedRectangle(cornerRadius: 16))
+                .frame(width: 58, height: 58).background(ChatColors.wash.opacity(0.1), in: RoundedRectangle(cornerRadius: 16))
             Text(title).font(.headline).foregroundStyle(ChatColors.ink).multilineTextAlignment(.center)
             if let message { Text(message).font(.subheadline).foregroundStyle(ChatColors.muted).multilineTextAlignment(.center) }
             if let action { Button(action.0, action: action.1).prominentButton().padding(.top, 6) }

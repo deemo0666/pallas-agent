@@ -56,14 +56,6 @@ struct PallasAvatar: View {
         .accessibilityHidden(true)
     }
 
-    /// How far in from the left of its square a lively portrait's leftmost fur sits, for lining things up with the cat
-    /// rather than its square: the body layer's fur starts 9.5 px into its 280 px picture, drawn at 1.5× on the
-    /// 420 × 444 board, which is fitted to the square as `portrait` draws it.
-    static func furInset(_ size: CGFloat) -> CGFloat {
-        let scale = min(size / 420, size / 444)
-        return (size - 420 * scale) / 2 + 14 * scale
-    }
-
     private func portrait(still: Bool, seated: Bool) -> some View {
         TimelineView(PallasCatSchedule(offset: offset, lively: lively, breathing: mood == .working,
                                       settleUntil: change.at.addingTimeInterval(0.8), paused: still)) { context in
@@ -92,6 +84,37 @@ struct PallasAvatar: View {
                                     lively: lively, still: still, shades: shades)
                 }
             }
+        }
+    }
+}
+
+/// The seated cat's outline with a rim around it, for a layer that follows the cat instead of a circle. Traced from the
+/// portrait's 420 × 444 drawing board; its frame is the portrait's with a ninth of its side added on each edge.
+struct PallasOutline: InsettableShape {
+    /// The portrait's side to this shape's.
+    static let portrait: CGFloat = 0.82
+    private var inset: CGFloat = 0
+    private static let points: [(CGFloat, CGFloat)] = [
+        (431, 250), (441, 291), (450, 337), (446, 386), (423, 429), (385, 458), (339, 474), (294, 480), (251, 481),
+        (210, 481), (169, 481), (126, 480), (81, 474), (35, 458), (-3, 429), (-26, 386), (-30, 337), (-21, 291),
+        (-11, 250), (-3, 212), (1, 174), (9, 134), (28, 98), (59, 71), (95, 51), (132, 36), (171, 26),
+        (210, 23), (249, 26), (288, 36), (325, 51), (361, 71), (392, 98), (411, 134), (419, 174), (423, 212)]
+
+    func inset(by amount: CGFloat) -> PallasOutline { var shape = self; shape.inset += amount; return shape }
+
+    func path(in rect: CGRect) -> Path {
+        let side = max(0, min(rect.width, rect.height) - 2 * inset), scale = side * Self.portrait / 444
+        let at = Self.points.map { CGPoint(x: rect.midX + ($0.0 - 210) * scale, y: rect.midY + ($0.1 - 222) * scale) }
+        let n = at.count
+        // A smooth closed line through every point (Catmull-Rom).
+        return Path { path in
+            path.move(to: at[0])
+            for i in 0..<n {
+                let a = at[(i + n - 1) % n], b = at[i], c = at[(i + 1) % n], d = at[(i + 2) % n]
+                path.addCurve(to: c, control1: CGPoint(x: b.x + (c.x - a.x) / 6, y: b.y + (c.y - a.y) / 6),
+                              control2: CGPoint(x: c.x - (d.x - b.x) / 6, y: c.y - (d.y - b.y) / 6))
+            }
+            path.closeSubpath()
         }
     }
 }

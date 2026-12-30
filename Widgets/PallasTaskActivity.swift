@@ -14,6 +14,7 @@ struct PallasTaskActivity: Widget {
                     Spacer(minLength: 4)
                     Text(verbatim: context.attributes.title).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 }
+                if let names = context.state.watching { WatchingMark(names: names) }
                 TaskStepView(state: context.state)
             }
             .padding(16)
@@ -29,10 +30,17 @@ struct PallasTaskActivity: Widget {
                     Text(verbatim: context.attributes.header).font(.subheadline.weight(.semibold)).lineLimit(1)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    TaskStepView(state: context.state).padding(.horizontal, 4)
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let names = context.state.watching { WatchingMark(names: names) }
+                        TaskStepView(state: context.state)
+                    }
+                    .padding(.horizontal, 4)
                 }
             } compactLeading: {
-                Image(systemName: "hand.tap.fill")
+                HStack(spacing: 4) {
+                    Image(systemName: "hand.tap.fill")
+                    if context.state.watching != nil { Image(systemName: "eye.fill").foregroundStyle(.green) }
+                }
             } compactTrailing: {
                 if context.state.asking != nil {
                     Image(systemName: "questionmark.circle.fill").foregroundStyle(.orange)
@@ -40,9 +48,30 @@ struct PallasTaskActivity: Widget {
                     ProgressView(value: context.state.progress).progressViewStyle(.circular).frame(width: 18, height: 18)
                 }
             } minimal: {
-                Image(systemName: context.state.asking == nil ? "hand.tap.fill" : "questionmark.circle.fill")
+                // One glyph fits: a question waiting for an answer first, then that somebody watches.
+                if context.state.asking != nil {
+                    Image(systemName: "questionmark.circle.fill")
+                } else if context.state.watching != nil {
+                    Image(systemName: "eye.fill").foregroundStyle(.green)
+                } else {
+                    Image(systemName: "hand.tap.fill")
+                }
             }
         }
+    }
+}
+
+/// A computer gets this screen's pictures now: an eye and its name.
+private struct WatchingMark: View {
+    let names: String
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "eye.fill")
+            Text(verbatim: names).lineLimit(1)
+        }
+        .font(.footnote.weight(.medium))
+        .foregroundStyle(.green)
     }
 }
 
@@ -59,12 +88,8 @@ private struct TaskStepView: View {
                         Text("不允许").frame(maxWidth: .infinity)
                     }
                     .tint(.gray)
-                    Group {
-                        if state.owner == true {
-                            Button(intent: AllowOwnerStepIntent(token: token)) { Text("允许").frame(maxWidth: .infinity) }
-                        } else {
-                            Button(intent: AllowStepIntent(token: token)) { Text("允许").frame(maxWidth: .infinity) }
-                        }
+                    Button(intent: AllowStepIntent(token: token)) {
+                        Text("允许").frame(maxWidth: .infinity)
                     }
                     .tint(.blue)
                 }
@@ -75,15 +100,6 @@ private struct TaskStepView: View {
                 HStack(spacing: 8) {
                     Text(verbatim: state.step).font(.body).lineLimit(1)
                     Spacer(minLength: 4)
-                    #if !APP_STORE
-                    Button(intent: StopPhoneActivityIntent()) {
-                        Label("停止", systemImage: "stop.circle.fill")
-                            .labelStyle(.iconOnly)
-                            .font(.title3)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.red)
-                    #endif
                 }
                 ProgressView(value: state.progress).tint(.blue)
             }

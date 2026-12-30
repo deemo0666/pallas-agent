@@ -1,7 +1,5 @@
 import Foundation
-#if os(iOS)
 import UIKit
-#endif
 
 /// The native side of the model's `run_shortcut` tool.
 @MainActor
@@ -12,6 +10,7 @@ final class ShortcutRunner {
         let shortcutRequest: UUID
         let args: Args
         let approval: String?
+        var permission: String? = nil
         struct Args: Decodable, Sendable {
             let name: String
             let input: String?
@@ -25,7 +24,6 @@ final class ShortcutRunner {
         case failure(code: String, message: String)
     }
 
-    #if os(iOS)
     private struct Waiting {
         let id: UUID
         let resume: (Outcome) -> Void
@@ -37,6 +35,7 @@ final class ShortcutRunner {
     private static let grace: Duration = .seconds(3)
 
     private var waiting: Waiting?
+    private var authorizing: [UUID: Task<Outcome, Never>] = [:]
     private var leftApp = false
 
     private init() {
@@ -48,24 +47,19 @@ final class ShortcutRunner {
             MainActor.assumeIsolated { ShortcutRunner.shared.cameBack() }
         }
     }
-    #elseif os(macOS)
-    private let mac: MacShortcutRunner
-
-    init(executable: URL = URL(fileURLWithPath: "/usr/bin/shortcuts"), timeout: Duration = .seconds(600)) {
-        mac = MacShortcutRunner(executable: executable, timeout: timeout)
-    }
-    #endif
 
     /// The answer text for one request; failures become `{ok:false, error:{code,message}}` too.
     func perform(_ request: Request) async -> String {
         let name = request.args.name.trimmingCharacters(in: .whitespacesAndNewlines)
         var envelope: [String: Any] = ["tool": "run_shortcut", "timestamp": ISO8601DateFormatter().string(from: Date())]
-        let outcome: Outcome
-        #if os(macOS)
-        outcome = await mac.run(request, name: name)
-        #elseif os(iOS)
-        outcome = await run(id: request.shortcutRequest, name: name, input: request.args.input)
-        #endif
+        let id = request.shortcutRequest
+        let job = Task {
+            await run(id: id, name: name, input: request.args.input,
+                      permission: ConversationPermission(request.permission, approval: request.approval))
+        }
+        authorizing[id] = job
+        defer { authorizing[id] = nil }
+        let outcome = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
         switch outcome {
         case .output(let output):
             envelope["ok"] = true
@@ -80,15 +74,12 @@ final class ShortcutRunner {
 
     /// The engine stopped the tool call; nothing reads the answer any more.
     func cancel(_ id: UUID) {
-        #if os(macOS)
-        mac.cancel(id)
-        #elseif os(iOS)
+        authorizing[id]?.cancel()
+        PhoneConfirmation.shared.cancel(id)
         guard let waiting, waiting.id == id else { return }
         finish(.cancelled)
-        #endif
     }
 
-    #if os(iOS)
     /// `dshlocal://shortcut-done?id=…&status=success|error|cancel` from the Shortcuts app.
     @discardableResult
     func handle(_ url: URL) -> Bool {
@@ -107,7 +98,7 @@ final class ShortcutRunner {
         return true
     }
 
-    private func run(id: UUID, name: String, input: String?) async -> Outcome {
+    private func run(id: UUID, name: String, input: String?, permission: ConversationPermission) async -> Outcome {
         guard !name.isEmpty else { return .missingName }
         guard let probe = URL(string: "shortcuts://"), UIApplication.shared.canOpenURL(probe) else {
             return .unavailable
@@ -118,6 +109,13 @@ final class ShortcutRunner {
         guard let url = Self.url(id: id, name: name, input: input) else {
             return .invalidLink
         }
+        do {
+            try await PermissionCenter.authorize(String(localized: "运行快捷指令「\(name)」"), level: .change,
+                                                 permission: permission, owner: id)
+        } catch let error as AppleData.Failure {
+            return .failure(code: error.code, message: error.message)
+        } catch { return .cancelled }
+        guard UIApplication.shared.applicationState == .active else { return .needsForeground }
         if waiting != nil { finish(.superseded) }
         Log.engine.notice("run_shortcut opening Shortcuts")
         return await withCheckedContinuation { continuation in
@@ -169,5 +167,4 @@ final class ShortcutRunner {
         }
         return URL(string: "shortcuts://x-callback-url/run-shortcut?" + parts.joined(separator: "&"))
     }
-    #endif
 }

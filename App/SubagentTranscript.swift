@@ -27,11 +27,12 @@ struct SubagentTranscript: View {
                         ToolRowView(step: step, status: Self.status(step), host: host)
                     } else {
                         MessageBubble(text: item.text, outgoing: item.outgoing, font: typeSize.font, share: {}, showActions: false, readOnly: true)
+                            .environment(\.replyFiles, ReplyFiles(host: host, session: host.sessionID, folder: nil))
                     }
                 }
             }.padding(.horizontal, 16).padding(.vertical, 12)
         }
-        .background(ChatColors.canvas.ignoresSafeArea())
+        .background(ChatColors.page.ignoresSafeArea())
         .navigationTitle(node.label).inlineNavigationTitle()
         .accessibilityIdentifier("subagentTranscript")
         .task(id: node.id) {
@@ -44,7 +45,7 @@ struct SubagentTranscript: View {
         .refreshable { await load() }
     }
 
-    private static func status(_ step: ChatStep) -> ToolStatus {
+    static func status(_ step: ChatStep) -> ToolStatus {
         switch step.state {
         case "running": .running
         case "ok": .succeeded
@@ -62,7 +63,7 @@ struct SubagentTranscript: View {
                 if let sequence = message.sequence { ids[sequence] = message.id }
             }
             try Task.checkCancellation()
-            items = Self.messages(events).map { message in
+            items = Self.messages(Self.own(events)).map { message in
                 var next = message
                 if let seq = next.sequence, let id = ids[seq] { next.id = id }
                 return next
@@ -75,6 +76,36 @@ struct SubagentTranscript: View {
             issue = nil
         } catch { issue = HostError.explain(error) }
         loaded = true
+    }
+
+    /// A subagent's own part of [events]: one forked from a conversation begins with all that was said and done there
+    /// before, up to the last mark of that.
+    static func own(_ events: [Object]) -> [Object] {
+        let mark = events.lastIndex { $0["type"] as? String == "session/end-seed" && ($0["data"] as? Object)?["inherited"] as? Bool == true }
+        return mark.map { Array(events[($0 + 1)...]) } ?? events
+    }
+
+    /// All of that part: [newest] and the pages before it, read with [older] by the seq they end before, back to where it begins.
+    static func own(newest: Object, older: (Int) async throws -> Object) async throws -> [Object] {
+        var page = newest, before = Int.max, found: [Object] = []
+        while true {
+            let (events, more) = try Conversation.olderEvents(in: page, before: before), mine = own(events)
+            found = mine + found
+            guard more, mine.count == events.count, let first = events.first?["seq"] as? Int else { return found }
+            try Task.checkCancellation()
+            before = first
+            page = try await older(first)
+        }
+    }
+
+    /// The same of the subagent [session] that [parent] started.
+    static func ownRecord(on host: Harness, session: String, parent: String) async throws -> [Object] {
+        let newest = try await host.snapshot(session: session, maxMessages: 800, parent: parent)
+        return try await own(newest: newest) { before in
+            guard let cursor = newest["cursor"] as? Int else { throw HostError(String(localized: "没能读取更早的消息，稍后再试。")) }
+            return try await host.call("session/page", ["address": Harness.address(session: session, parent: parent),
+                "beforeSeq": before, "throughSeq": cursor, "maxMessages": 800])
+        }
     }
 
     /// The task and messages it received, its replies, and its tool calls with their results.

@@ -2,6 +2,8 @@
 // writes with the `memory` tool and that every new conversation reads once, at its start.
 //   USER.md    what the model knows about the person      (4,000 characters at most)
 //   MEMORY.md  notes the model keeps for itself            (8,000 characters at most)
+// Entries on how to be with the person (group "manner", 相处经验 on Pallas's page) stand in either file and are counted
+// apart from both: 2,000 characters together, so they and what is known about the person do not push each other out.
 // Entries are separated by a line holding only 「§」 and start with the day they were written:
 // 「[2026-11-12] 回复尽量简短」. Characters are counted as Unicode code points, the same on the
 // Swift side (unicodeScalars). The memory page in the app reads and writes the same files.
@@ -10,11 +12,18 @@
 // and reach the prompt of the next conversation, so the prompt (and its cache) does not change under a
 // running conversation. The
 // snapshot of each conversation is kept in snapshots.json so a conversation picked up again after the
-// app was closed still sees the same text. The owner's rules (RULES.md) are runtime context instead:
-// an edit reaches every conversation at its next step, appended after the history, the cache intact.
+// app was closed still sees the same text. Pallas's character (SOUL.md, the person's own words) is runtime
+// context instead: an edit reaches every conversation at its next step, appended after the history, the cache intact.
+//
+// entries.json holds what the app's pages show about an entry beyond its text, by the entry's text:
+// the group it sits in (关于你's 身边的人, 学会的's topics), who put it there (the person asked, the
+// review heard it, the person typed it), and whether the person has yet to see it (新记下的). It also
+// holds the review's few sentences about the person and what the person took out as wrong, which the
+// review never writes back. The model never reads this file; only the engine writes it.
 const fs = require('node:fs');
 const path = require('node:path');
 const P = require('./prompts/memory.cjs');
+const persona = require('./prompts/persona.cjs');
 /** A session the app marks private: no memory in its prompt, no memory tool. */
 const hidden = id => Boolean(globalThis[Symbol.for('dsh.ios.privateSession')]?.(id));
 /** Builds without itemised memory keep the two files only. */
@@ -29,7 +38,16 @@ const TARGETS = {
   user: { file: 'USER.md', limit: 4000, title: P.titles.user },
   memory: { file: 'MEMORY.md', limit: 8000, title: P.titles.memory },
 };
+/** What has a size of its own: each file without its entries on how to be with the person, and those of both together. */
+const ROOMS = { ...TARGETS, manner: { limit: 2000, title: P.titles.manner } };
 const SNAPSHOT_KEEP = 64;
+/** Where an entry sits on the pages: its group, and for a skill the topic ("skill/Vinted"). */
+const GROUPS = {
+  user: ['self', 'people', 'matters', 'things', 'accounts', 'habits', 'manner'],
+  memory: ['manner', 'skill', 'note'],
+};
+/** How many of the things the person took out as wrong are remembered. */
+const REJECTED_KEEP = 60;
 
 /** Code points, as the limits count them. */
 function length(text) {
@@ -61,6 +79,15 @@ function body(entry) {
 /** What the limit counts: the entries and the separators between them, not the final newline. */
 function used(entries) {
   return length(entries.join(SEPARATOR));
+}
+
+/** Which of ROOMS an entry of [target] counts in; [record] is what entries.json holds about it. */
+const roomOf = (target, record) => (record?.group === 'manner' ? 'manner' : target);
+/** The entries of [files] ({user, memory}) by the room they count in; [records]: {user, memory} → entry text → record. */
+function rooms(files, records) {
+  const result = { user: [], memory: [], manner: [] };
+  for (const target of ['user', 'memory']) for (const entry of files[target]) result[roomOf(target, records?.[target]?.[body(entry)])].push(entry);
+  return result;
 }
 
 // Characters that do not show on screen and can hide text from the person reading the memory page.
@@ -109,6 +136,53 @@ function refusalOfFile(text, target) {
   return undefined;
 }
 
+/** How alike two entries read, 0…1, by the pairs of characters they share. */
+function alike(a, b) {
+  const pairs = text => { const chars = Array.from(text.replace(/\s+/g, '')); return new Set(chars.slice(1).map((c, i) => chars[i] + c)); };
+  const x = pairs(a), y = pairs(b);
+  if (x.size === 0 || y.size === 0) return 0;
+  let shared = 0;
+  for (const pair of x) if (y.has(pair)) shared++;
+  return shared / (x.size + y.size - shared);
+}
+
+/** "people" or "skill/Vinted" as {group, topic}; undefined when [value] names no group of [target]. */
+function place(target, value) {
+  if (typeof value !== 'string') return undefined;
+  const [first, ...rest] = value.trim().split('/');
+  const group = first.trim().toLowerCase();
+  if (!GROUPS[target]?.includes(group)) return undefined;
+  const topic = Array.from(rest.join('/').replace(/\s+/g, ' ').trim()).slice(0, 40).join('');
+  return group === 'skill' && topic && !refusal(topic) ? { group, topic } : { group };
+}
+
+/** The pages' paragraphs as entries.json holds them (memory-summary.cjs), or nothing for what is no such record. */
+function summaryOf(value) {
+  if (!value || typeof value !== 'object' || typeof value.language !== 'string' || typeof value.basis !== 'string') return undefined;
+  const text = key => (typeof value[key] === 'string' ? value[key] : '');
+  const pages = ['about', 'character', 'learned'];
+  const bases = Object.fromEntries(pages.filter(page => typeof value.bases?.[page] === 'string').map(page => [page, value.bases[page]]));
+  return { language: value.language, basis: value.basis, bases, at: Number(value.at) || 0, ...Object.fromEntries(pages.map(page => [page, text(page)])) };
+}
+
+/** What entries.json holds, from whatever [value] was read: maps of records, the pages' paragraphs, the rejected list. */
+function notesOf(value) {
+  const records = map => Object.fromEntries(Object.entries(map && typeof map === 'object' && !Array.isArray(map) ? map : {})
+    .filter(([, record]) => record && typeof record === 'object' && !Array.isArray(record)));
+  return {
+    user: records(value?.user), memory: records(value?.memory),
+    summary: summaryOf(value?.summary),
+    rejected: (Array.isArray(value?.rejected) ? value.rejected : []).filter(row => typeof row?.text === 'string' && row.text),
+  };
+}
+
+/** [record] moved to [where] ({group, topic}); a group without a topic drops the old one. */
+function placed(record, where) {
+  if (!where) return record;
+  const { topic: _, ...rest } = record;
+  return { ...rest, group: where.group, ...(where.topic ? { topic: where.topic } : {}) };
+}
+
 function writeAtomic(file, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
@@ -143,15 +217,19 @@ class MemoryStore {
 
   file(target) { return path.join(this.dir, TARGETS[target].file); }
 
-  /** The owner's own rules (RULES.md, written in settings) as they wrote them, at most 4,000 characters. */
-  ownerRulesText() {
-    const file = path.join(this.dir, 'RULES.md');
+  /** A file only the person writes, on Pallas's page, as they wrote it: at most 4,000 characters. */
+  personWrote(name) {
+    const file = path.join(this.dir, name);
     try { if (!fs.lstatSync(file).isFile()) return ''; } catch { return ''; }
     return Array.from(readText(file).trim()).slice(0, 4000).join('');
   }
-  ownerRules() {
-    const rules = this.ownerRulesText();
-    return rules ? P.ownerRules(rules) : '';
+  /** What the person wants of Pallas in their own words, or '': its character, or the rules from before there was one. */
+  ownerText() { return this.personWrote('SOUL.md') || this.personWrote('RULES.md'); }
+  /** Pallas's character as every conversation is told it: the person's, or the usual one with any older rules. */
+  character() {
+    const own = this.personWrote('SOUL.md'), rules = own ? '' : this.personWrote('RULES.md');
+    if (own) return persona.own(own);
+    return rules ? persona.character + '\n\n' + P.ownerRules(rules) : persona.character;
   }
 
   entries(target) { return parse(readText(this.file(target))); }
@@ -178,8 +256,56 @@ class MemoryStore {
     this.saveSources(all);
   }
 
-  header(target, entries) {
-    const spec = TARGETS[target];
+  /**
+   * entries.json: {user: {"<entry body>": {group, topic, origin, fresh, at}}, memory: {…}, rejected: [{target, text, at}],
+   * summary: {language, basis, bases, at, about, character, learned}} (the pages' paragraphs, memory-summary.cjs).
+   */
+  notes() { return notesOf(readJSON(path.join(this.dir, 'entries.json'), {})); }
+  /** Saves [value], without the records of entries that are no longer in the files. */
+  saveNotes(value) {
+    const next = { user: {}, memory: {}, rejected: (value.rejected ?? []).slice(-REJECTED_KEEP) };
+    for (const target of ['user', 'memory']) {
+      const live = new Set(this.entries(target).map(body));
+      for (const [text, record] of Object.entries(value[target] ?? {})) if (live.has(text)) next[target][text] = record;
+    }
+    const summary = summaryOf(value.summary);
+    if (summary && (this.entries('user').length || this.entries('memory').length)) next.summary = summary;
+    writeAtomic(path.join(this.dir, 'entries.json'), JSON.stringify(next));
+  }
+  /**
+   * The entry [text] was written by the person's wish: asked for in a conversation ([origin] "said", new to
+   * them until they have seen it) or typed in the app ("typed"). It keeps the place of the entry it replaces
+   * ([was]) unless [group] names one, and something like it that was taken out as wrong may come back.
+   */
+  wrote(target, text, { origin, was, group } = {}) {
+    const all = this.notes();
+    if (text !== undefined) {
+      const old = (was !== undefined ? all[target][was] : undefined) ?? all[target][text] ?? {};
+      const kept = old.group ? { group: old.group, ...(old.topic ? { topic: old.topic } : {}) } : {};
+      all[target][text] = { ...placed(kept, place(target, group)), origin, ...(origin === 'said' ? { fresh: true } : {}), at: this.now().getTime() };
+      all.rejected = all.rejected.filter(row => alike(row.text, text) < 0.6);
+    }
+    this.saveNotes(all);
+  }
+  /** The person has seen the entry [text]: it is no longer new. */
+  seen(target, text) {
+    const all = this.notes();
+    if (all[target][text]) delete all[target][text].fresh;
+    this.saveNotes(all);
+  }
+  /** The person said [text] is wrong: the review never writes it back (dream.cjs). */
+  rejected(target, text) {
+    const all = this.notes();
+    delete all[target][text];
+    all.rejected = [...all.rejected.filter(row => row.text !== text), { target, text, at: this.now().getTime() }];
+    this.saveNotes(all);
+  }
+
+  /** The entries of both files by the room they count in. */
+  rooms() { return rooms({ user: this.entries('user'), memory: this.entries('memory') }, this.notes()); }
+  /** How full [room] is with [entries] in it. */
+  header(room, entries) {
+    const spec = ROOMS[room];
     const count = used(entries);
     return P.header(spec.title, Math.round(count / spec.limit * 100), grouped(count), grouped(spec.limit));
   }
@@ -191,6 +317,7 @@ class MemoryStore {
     if (!spec) throw new Error(P.errors.target);
     const action = args.action;
     const entries = this.entries(target);
+    const notes = this.notes();
     const content = typeof args.content === 'string' ? args.content.trim() : '';
     const needle = typeof args.old_text === 'string' ? args.old_text.trim() : '';
     if (action === 'add' || action === 'patch') {
@@ -199,12 +326,17 @@ class MemoryStore {
       if (why) throw new Error(P.errors.refused(why));
     }
     let next;
+    let was;
     if (action === 'add') {
-      if (entries.some(entry => body(entry) === content)) return `${P.results.already(spec.title)}\n${this.header(target, entries)}`;
+      if (entries.some(entry => body(entry) === content)) {
+        const room = roomOf(target, notes[target][content]);
+        return `${P.results.already(spec.title)}\n${this.header(room, this.rooms()[room])}`;
+      }
       next = [...entries, `[${today(this.now())}] ${content}`];
     } else if (action === 'patch' || action === 'remove') {
       if (!needle) throw new Error(P.errors.oldText);
       const index = this.locate(entries, needle);
+      was = body(entries[index]);
       if (action === 'remove') next = entries.toSpliced(index, 1);
       else {
         if (entries.some((entry, i) => i !== index && body(entry) === content)) throw new Error(P.errors.duplicate);
@@ -213,12 +345,17 @@ class MemoryStore {
     } else {
       throw new Error(P.errors.action);
     }
-    const count = used(next);
-    if (count > spec.limit) {
-      throw new Error(P.errors.full(spec.title, grouped(count), grouped(spec.limit), grouped(count - spec.limit)));
-    }
+    // The room it counts in goes by the group it will be filed under (`wrote`). Taking an entry out always fits.
+    const record = action === 'remove' ? notes[target][was] : placed(notes[target][was] ?? {}, place(target, args.group));
+    const room = roomOf(target, record);
+    const files = { user: this.entries('user'), memory: this.entries('memory'), [target]: next };
+    const inRoom = rooms(files, { ...notes, [target]: { ...notes[target], ...(action !== 'remove' && { [content]: record }) } })[room];
+    const { title, limit } = ROOMS[room], count = used(inRoom);
+    if (action !== 'remove' && count > limit) throw new Error(P.errors.full(title, grouped(count), grouped(limit), grouped(count - limit)));
     this.write(target, next);
-    return `${P.results.done(action, spec.title)}\n${this.header(target, next)}`;
+    // What the pages show about it; a failure here never fails the call: the file write stands.
+    try { this.wrote(target, action === 'remove' ? undefined : content, { origin: 'said', was, group: args.group }); } catch {}
+    return `${P.results.done(action, spec.title)}\n${this.header(room, inRoom)}`;
   }
 
   /** The one entry [needle] picks out; throws when none or several do. */
@@ -238,9 +375,10 @@ class MemoryStore {
 
   /** The two files as the prompt shows them. */
   render() {
+    const own = this.rooms();
     return ['user', 'memory'].map(target => {
       const entries = this.entries(target);
-      return `${this.header(target, entries)}\n${entries.length ? entries.join(SEPARATOR) : '(empty)'}`;
+      return `${this.header(target, own[target])}\n${entries.length ? entries.join(SEPARATOR) : '(empty)'}`;
     }).join('\n\n');
   }
 
@@ -358,11 +496,32 @@ exports.create = function create(send, home = process.env.DSH_HOME, { phone = fa
       if (keep.length !== entries.length) store.write(target, keep);
     }
     store.saveSources(all);
-    try { fs.rmSync(path.join(store.dir, 'snapshots.json'), { force: true }); store.cache = undefined; } catch {}
-    try { fs.rmSync(path.join(store.dir, 'backup'), { recursive: true, force: true }); } catch {}
+    try { store.saveNotes(store.notes()); } catch {}
+    dropCopies();
     return removed;
   }
-  const dreaming = require('./dream.cjs').install(send, store, home);
+  /** Copies that could still hold a forgotten entry: each conversation's snapshot and the review's backup. */
+  function dropCopies() {
+    try { fs.rmSync(path.join(store.dir, 'snapshots.json'), { force: true }); store.cache = undefined; } catch {}
+    try { fs.rmSync(path.join(store.dir, 'backup'), { recursive: true, force: true }); } catch {}
+  }
+  /**
+   * The person said the entry [text] is wrong (不对，忘掉): it leaves its file with the items that say it and
+   * the copies that hold it, a review under way writes nothing, and no later review writes it back.
+   * Answers whether the entry was there.
+   */
+  function deny(target, text) {
+    dreaming.invalidate();
+    const entries = store.entries(target);
+    const keep = entries.filter(entry => body(entry) !== text);
+    if (keep.length !== entries.length) store.write(target, keep);
+    try { for (const item of items.containing(text)) items.remove(item.id); } catch {}
+    store.rejected(target, text);
+    store.noteSources(target, undefined, undefined);
+    dropCopies();
+    return keep.length !== entries.length;
+  }
+  const dreaming = require('./dream.cjs').install(send, store, home, { phone });
   // The review skips what the person had forgotten.
   const reaction = payload => {
     if (items.reaction(payload)) {
@@ -379,7 +538,7 @@ exports.create = function create(send, home = process.env.DSH_HOME, { phone = fa
       require('./web-search.cjs').attach(ctx);
       ctx.systemPrompt.context?.({
         name: 'ios:assistant-name', order: 225, required: true,
-        text: () => require('./prompts/persona.cjs').chosenName(require('./ui-names.cjs').assistantName()),
+        text: () => persona.chosenName(require('./ui-names.cjs').assistantName()),
         interpolate: false,
       });
       ctx.systemPrompt.section({
@@ -389,11 +548,12 @@ exports.create = function create(send, home = process.env.DSH_HOME, { phone = fa
         interpolate: false,
       });
     }
-    // Read at every step but sent only when it changed, after the history: an edit in settings applies
-    // at once without rewriting the system prompt (and its cache) of every conversation.
+    // Read at every step but sent only when it changed, after the history: an edit on Pallas's page applies
+    // at once without rewriting the system prompt (and its cache) of every conversation. The name is older than
+    // the character: conversations already under way know it.
     ctx.systemPrompt.context?.({
       name: 'pallas:owner-rules', order: 226, required: true,
-      text: () => store.ownerRules(), interpolate: false,
+      text: () => store.character(), interpolate: false,
     });
     ctx.systemPrompt.section({
       name: phone ? 'ios:memory' : 'pallas:memory',
@@ -410,6 +570,7 @@ exports.create = function create(send, home = process.env.DSH_HOME, { phone = fa
         target: { type: 'string', required: true, enum: ['user', 'memory'], description: P.params.target },
         content: { type: 'string', description: P.params.content },
         old_text: { type: 'string', description: P.params.old_text },
+        group: { type: 'string', description: P.params.group },
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{type: 'text', text: value}] },
       async execute(args, exec) {
@@ -430,7 +591,7 @@ exports.create = function create(send, home = process.env.DSH_HOME, { phone = fa
   function reply(message) {
   }
 
-  return { store, register, dreaming, items, erase, reply, revision, reaction };
+  return { store, register, dreaming, items, erase, deny, reply, revision, reaction };
 };
 
 exports.install = function install(send, home) {
@@ -447,4 +608,4 @@ exports.install = function install(send, home) {
   };
 };
 
-Object.assign(exports, { MemoryStore, TARGETS, parse, serialize, body, used, length, refusal, refusalOfFile, writeAtomic, promptSection, today, SEPARATOR });
+Object.assign(exports, { MemoryStore, TARGETS, ROOMS, GROUPS, roomOf, rooms, parse, serialize, body, used, length, refusal, refusalOfFile, writeAtomic, promptSection, today, alike, place, placed, SEPARATOR });

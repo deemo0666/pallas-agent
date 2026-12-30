@@ -6,11 +6,7 @@ import Combine
 import Observation
 import QuartzCore
 import SwiftUI
-#if os(macOS)
-import AppKit
-#else
 import UIKit
-#endif
 
 enum PerformanceMode: String, CaseIterable, Identifiable {
     case auto, full, light
@@ -70,20 +66,12 @@ final class PerformanceSettings {
     }
 
     static var systemPrefersReducedMotion: Bool {
-        #if os(macOS)
-        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        #else
         UIAccessibility.isReduceMotionEnabled
-        #endif
     }
 
     @MainActor func observeSystem() {
         guard systemUpdates == nil else { return }
-        #if os(macOS)
-        let motion = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
-        #else
         let motion = NotificationCenter.default.publisher(for: UIAccessibility.reduceMotionStatusDidChangeNotification)
-        #endif
         let thermal = NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)
         let power = NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)
         systemUpdates = Publishers.Merge3(thermal, power, motion).receive(on: RunLoop.main).sink { [weak self] _ in
@@ -144,15 +132,9 @@ struct PerformanceRuntime: ViewModifier {
                 }
             }
             .task { settings.observeSystem() }
-            #if os(macOS)
-            .background {
-                if settings.refresh == .max && scenePhase == .active { MacDisplayRefresh() }
-            }
-            #endif
     }
 }
 
-#if os(iOS)
 /// 最高: while the app is in front, a display link asks for 120 Hz on every frame.
 @MainActor
 final class RefreshRateHold {
@@ -175,6 +157,37 @@ final class RefreshRateHold {
             link?.invalidate()
             link = nil
         }
+    }
+}
+
+/// One rate for the whole of one motion. Left to itself the system starts the message list's glide at 120 Hz and drops
+/// to 60 as it slows, in the middle of the same movement, which reads as a stutter (iPhone 17 Pro, 2026-12-21). While a motion
+/// runs a display link asks for the panels' rate; it is gone once the motion is over, so nothing at rest costs power.
+@MainActor
+final class MotionPace {
+    static let shared = MotionPace()
+    private var link: CADisplayLink?
+    private var until: CFTimeInterval = 0
+
+    private final class Target: NSObject {
+        @MainActor @objc func step(_ link: CADisplayLink) { MotionPace.shared.step() }
+    }
+
+    /// A motion that takes [duration] begins now.
+    func hold(_ duration: TimeInterval) {
+        guard !PerformanceSettings.shared.reduceMotion else { return }
+        until = max(until, CACurrentMediaTime() + duration)
+        guard link == nil else { return }
+        let link = CADisplayLink(target: Target(), selector: #selector(Target.step(_:)))
+        link.preferredFrameRateRange = PerformanceSettings.shared.panelFrameRange
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    private func step() {
+        guard CACurrentMediaTime() > until else { return }
+        link?.invalidate()
+        link = nil
     }
 }
 
@@ -205,14 +218,10 @@ final class RefreshProbe: NSObject {
 
     @objc private func step(_ link: CADisplayLink) { count += 1 }
 }
-#endif
 
 struct PerformanceSettingsPage: View {
     @Bindable private var settings = PerformanceSettings.shared
     @State private var measured: Int?
-    #if os(macOS)
-    @State private var maximum: Int?
-    #endif
 
     var body: some View {
         List {
@@ -264,28 +273,14 @@ struct PerformanceSettingsPage: View {
     }
 
     private var screenRate: some View {
-        #if os(macOS)
-        let maximum = self.maximum
-        #else
         let maximum: Int? = UIScreen.main.maximumFramesPerSecond
-        #endif
         return LabeledContent("屏幕") {
             if let maximum {
                 Text(String(localized: "最高 \(maximum) Hz") + (measured.map { String(localized: " · 请求最高时实测 \($0) Hz") } ?? ""))
             }
         }
         .accessibilityIdentifier("performanceScreenRate")
-        #if os(macOS)
-        .background {
-            MacDisplayRefresh { maximum, measured in
-                self.maximum = maximum
-                self.measured = measured
-            }
-            .id(settings.lowPower)
-        }
-        #else
         .task { measured = await RefreshProbe().measure() }
-        #endif
     }
 
     private var modeFooter: String? {

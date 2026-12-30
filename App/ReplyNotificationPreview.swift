@@ -3,7 +3,7 @@ import Foundation
 enum ReplyNotificationPreview {
     /// The first sentence of a reply, without Markdown marks, at most 80 characters.
     static func firstSentence(_ reply: String?) -> String? {
-        guard let reply else { return nil }
+        guard var reply else { return nil }
         var fenced = false
         for raw in reply.split(whereSeparator: \.isNewline) {
             var line = raw.trimmingCharacters(in: .whitespaces)

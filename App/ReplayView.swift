@@ -64,12 +64,8 @@ struct ReplayView: View {
                 }
             }
             dock
-        }.background(ChatColors.canvas.ignoresSafeArea()).foregroundStyle(ChatColors.ink)
-        #if os(macOS)
-        .sheet(item: $activePicture) { picture($0) }
-        #else
+        }.background(ChatColors.page.ignoresSafeArea()).foregroundStyle(ChatColors.ink)
         .fullScreenCover(item: $activePicture) { picture($0) }
-        #endif
         .task(id: playing && !full && scene == .active && activePicture == nil) {
             guard playing, !full, scene == .active, activePicture == nil else { return }
             let clock = ContinuousClock()
@@ -95,7 +91,7 @@ struct ReplayView: View {
             HStack(spacing: 8) {
                 ChatIcon(label: String(localized: "返回"), symbol: "chevron.left") { dismiss() }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(verbatim: document.title).font(.system(size: 15, weight: .semibold)).lineLimit(1)
+                    Text(verbatim: document.title).scaledFont(15, weight: .semibold).lineLimit(1)
                     if !subtitle.isEmpty {
                         Text(subtitle).font(.caption2.monospacedDigit()).foregroundStyle(ChatColors.muted).lineLimit(1)
                     }

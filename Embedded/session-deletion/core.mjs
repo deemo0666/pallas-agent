@@ -175,8 +175,7 @@ export function createDeletionSeam(storage, { acquire, parseGeneration, notFound
             if (await hooks.inspectTasks()) throw failure('session-related');
             const stored = await storage.requireStoredLog(id);
             if (stored.events.some((event) => event.type === 'team/task' || event.type === 'subagent/catalog')) throw failure('session-related');
-            const goal = stored.events.filter((event) => event.type === 'goal/change').at(-1)?.data?.goal;
-            if (goal?.phase === 'active') throw failure('session-active');
+            // A goal that was never ended is no reason to keep it: whatever was at work, `prepare` refused or has stopped.
           }
           const files = await logFiles(dir);
           if (!retry) await writeMarker(id, dir); // Durable point of no return; retry completes cleanup.

@@ -48,8 +48,6 @@ struct SSHConnectionReport: Codable, Equatable {
     var steps: [Step] = []
     var failure: SSHStage?
     var failureMessage: String?
-
-    var succeeded: Bool { finished != nil && failure == nil }
 }
 
 /// The latest report per saved host, kept on this phone (UserDefaults) so the
@@ -297,7 +295,6 @@ enum RemoteDSH {
     }
 
     static let marker = "@dshlocal"
-    static let stateDirectory = "$HOME/.dsh-local/remote"
 
     // MARK: Scripts (POSIX sh)
 
@@ -534,4 +531,3 @@ enum RemoteDSH {
         try parseStart(try await run(client, startScript(command: command, directory: directory), timeout: 90), command: command)
     }
 }
-

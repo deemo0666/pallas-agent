@@ -1,9 +1,5 @@
 import SwiftUI
-#if os(macOS)
-import AppKit
-#else
 import UIKit
-#endif
 
 // MARK: - What the caret is typing
 
@@ -168,13 +164,6 @@ struct PaletteItem: Identifiable, Equatable {
 /// DSH's file reference grammar: `@path`; whitespace switches to `@"path"`; a quoted folder keeps its
 /// quote open after the slash, as the official completion writes it. Nil for paths it cannot carry.
 enum MentionText {
-    /// Start a reference at the end of a draft, or continue its unfinished reference.
-    static func triggerSuffix(after draft: String) -> String {
-        if PaletteQuery.at(draft, caret: draft.utf16.count)?.kind == .mention { return "" }
-        if let last = draft.last, !last.isWhitespace { return " @" }
-        return "@"
-    }
-
     static func file(_ path: String, directory: Bool, keepQuote: Bool = false) -> String? {
         let text = directory ? path + "/" : path
         guard text.range(of: #"[\u0000-\u001f\u007f-\u009f"]"#, options: .regularExpression) == nil else { return nil }
@@ -218,16 +207,10 @@ enum MentionText {
 /// Lets the palette edit the draft's text view directly (outside SwiftUI's update), at the caret.
 @MainActor
 final class DraftEditorHandle {
-    #if os(macOS)
-    weak var view: NSTextView?
-    var text: String? { view?.string }
-    var selection: NSRange? { view?.selectedRange() }
-    #else
     weak var view: UITextView?
     var changed: ((UITextView) -> Void)?
     var text: String? { view?.text }
     var selection: NSRange? { view?.selectedRange }
-    #endif
 
     /// Replaces `range` (UTF-16) with `text` and puts the caret after it.
     @discardableResult
@@ -237,13 +220,6 @@ final class DraftEditorHandle {
         guard range.location >= 0, range.location <= length,
               range.length >= 0, range.length <= length - range.location else { return false }
         let caret = NSRange(location: range.location + text.utf16.count, length: 0)
-        #if os(macOS)
-        guard !view.hasMarkedText(), let storage = view.textStorage,
-              view.shouldChangeText(in: range, replacementString: text) else { return false }
-        storage.replaceCharacters(in: range, with: text)
-        view.setSelectedRange(caret)
-        view.didChangeText()
-        #else
         guard view.markedTextRange == nil,
               let start = view.position(from: view.beginningOfDocument, offset: range.location),
               let end = view.position(from: start, offset: range.length),
@@ -251,7 +227,6 @@ final class DraftEditorHandle {
         view.replace(span, withText: text)
         view.selectedRange = caret
         changed?(view)
-        #endif
         return true
     }
 }
@@ -327,7 +302,10 @@ final class ComposerPalette: ObservableObject {
     func close(keepDismissal: Bool = false) {
         if !keepDismissal, let query { dismissed = query }
         showingEmptyReferences = false
-        query = nil; sections = []; loading = false
+        // Closing what is already closed announces nothing: the chat screen is not drawn again for it (each send does this).
+        if query != nil { query = nil }
+        if !sections.isEmpty { sections = [] }
+        if loading { loading = false }
         lookup?.cancel(); generation += 1
     }
 
@@ -518,11 +496,7 @@ struct ComposerPaletteView: View {
 
     /// Rows are 44 (48 with a detail line); section titles 22.
     private var listHeight: CGFloat {
-        #if os(macOS)
-        let rows = palette.sections.flatMap(\.items).count * 44
-        #else
         let rows = palette.sections.flatMap(\.items).reduce(0) { $0 + ($1.detail == nil ? 44 : 48) }
-        #endif
         return CGFloat(rows + (palette.sections.count > 1 ? palette.sections.count * 22 : 0) + 6)
     }
 
@@ -530,22 +504,13 @@ struct ComposerPaletteView: View {
         Button { pick(item) } label: {
             HStack(spacing: 10) {
                 Image(systemName: item.symbol).font(.system(size: 14)).foregroundStyle(ChatColors.muted).frame(width: 22)
-                #if os(macOS)
-                Text(verbatim: item.title).font(.subheadline.weight(.medium)).foregroundStyle(ChatColors.ink).lineLimit(1)
-                #else
                 VStack(alignment: .leading, spacing: 1) {
                     Text(verbatim: item.title).font(.subheadline.weight(.medium)).foregroundStyle(ChatColors.ink).lineLimit(1)
                     if let detail = item.detail {
                         Text(verbatim: detail).font(.caption).foregroundStyle(ChatColors.muted).lineLimit(1).truncationMode(.middle)
                     }
                 }
-                #endif
                 Spacer(minLength: 0)
-                #if os(macOS)
-                if let detail = item.detail, item.kind == .file || item.kind == .folder {
-                    Text(verbatim: detail).font(.caption).foregroundStyle(ChatColors.muted).lineLimit(1).truncationMode(.middle)
-                }
-                #endif
                 if item.runs { Image(systemName: "return").font(.caption).foregroundStyle(ChatColors.tertiary) }
             }.padding(.horizontal, 16).frame(minHeight: 44).contentShape(Rectangle())
                 .background(selection == item.id ? Color.accentColor.opacity(0.15) : .clear)

@@ -3,9 +3,7 @@
 // 报告只写下面列出的字段；API Key、令牌和登录信息不写进去，错误里带出来的也会打码。
 
 import SwiftUI
-#if os(iOS)
 import UIKit
-#endif
 
 /// The fields a report may carry, collected once.
 struct DiagnosticsReport {
@@ -23,13 +21,7 @@ struct DiagnosticsReport {
     var errors: [AppLogLine] = []
 
     private static var systemVersion: String {
-        #if os(macOS)
-        let version = ProcessInfo.processInfo.operatingSystemVersion
-        let release = "macOS \(version.majorVersion).\(version.minorVersion)"
-        return version.patchVersion == 0 ? release : release + ".\(version.patchVersion)"
-        #else
         UIDevice.current.systemName + " " + UIDevice.current.systemVersion
-        #endif
     }
 
     static var machine: String {
@@ -38,14 +30,6 @@ struct DiagnosticsReport {
         return withUnsafeBytes(of: &info.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
     }
 
-    #if os(macOS)
-    @MainActor static func collect(_ chat: MacConversation) async -> DiagnosticsReport {
-        let state = await chat.engine.runState()
-        let remote = chat.conversation
-        return await collect(engine: state, kind: chat.connectionKind,
-                             phase: chat.connecting ? .connecting : remote.phase, notice: remote.notice)
-    }
-    #else
     /// How the conversation in use is connected, from what the shell saved (no address).
     @MainActor private static func kind(_ remote: Conversation) -> String {
         let defaults = UserDefaults.standard
@@ -59,7 +43,6 @@ struct DiagnosticsReport {
         let state = await EmbeddedEngine.shared.runState(log: engineLog)
         return await collect(engine: state, kind: kind(remote), phase: remote.phase, notice: remote.notice)
     }
-    #endif
 
     @MainActor private static func collect(engine: EngineRunState, kind: String, phase: Conversation.Phase,
                                            notice: String?) async -> DiagnosticsReport {
@@ -135,15 +118,8 @@ struct DiagnosticsReport {
 }
 
 struct DiagnosticsPage: View {
-    #if os(macOS)
-    @ObservedObject var chat: MacConversation
-    @AppStorage(MacLocalEngine.enabledKey) private var localEnabled = true
-    @State private var refreshCount = 0
-    private var refreshKey: String { "\(chat.conversation.phase)/\(chat.connecting)/\(localEnabled)/\(refreshCount)" }
-    #else
-    @ObservedObject var remote: Conversation
+    let remote: Conversation
     private var refreshKey: String { "\(remote.phase)" }
-    #endif
     @State private var report: DiagnosticsReport?
     @State private var preview: ReportPreview?
 
@@ -201,32 +177,15 @@ struct DiagnosticsPage: View {
         }
         .settingsPage(String(localized: "诊断"))
         .inlineNavigationTitle()
-        #if os(macOS)
-        .toolbar {
-            ToolbarItem {
-                Button("刷新", systemImage: "arrow.clockwise") { refreshCount += 1 }
-                    .accessibilityIdentifier("diagnosticsRefresh")
-            }
-        }
-        #else
         .refreshable { await refresh() }
-        #endif
         .task(id: refreshKey) { await refresh() }
         .sheet(item: $preview) {
-            #if os(macOS)
-            DiagnosticsReportSheet(text: $0.text, chat: chat)
-            #else
             DiagnosticsReportSheet(text: $0.text, remote: remote)
-            #endif
         }
     }
 
     private func refresh() async {
-        #if os(macOS)
-        let updated = await DiagnosticsReport.collect(chat)
-        #else
         let updated = await DiagnosticsReport.collect(remote)
-        #endif
         guard !Task.isCancelled else { return }
         report = updated
     }
@@ -235,24 +194,16 @@ struct DiagnosticsPage: View {
 /// The report as text, with 复制 and 放进新对话.
 private struct DiagnosticsReportSheet: View {
     let text: String
-    #if os(macOS)
-    @ObservedObject var chat: MacConversation
-    @Environment(\.openWindow) private var openWindow
-    @State private var openingDraft = false
-    @State private var draftError: String?
-    private var canAsk: Bool { chat.canChangeSession && !openingDraft }
-    #else
-    @ObservedObject var remote: Conversation
+    let remote: Conversation
     @Environment(\.shellActions) private var shell
     private var canAsk: Bool { remote.connection != nil && (remote.phase == .ready || remote.phase == .replying) }
-    #endif
     @Environment(\.dismiss) private var dismiss
     @State private var copied = false
 
     var body: some View {
         NavigationStack {
             content
-                .background(ChatColors.panel.ignoresSafeArea())
+                .background(ChatColors.page.ignoresSafeArea())
                 .navigationTitle("诊断报告").inlineNavigationTitle()
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } } }
         }.presentationCornerRadius(28)
@@ -279,38 +230,17 @@ private struct DiagnosticsReportSheet: View {
                     Label("放进新对话（不发送）", systemImage: "bubble.left.and.text.bubble.right").frame(maxWidth: .infinity, minHeight: 44)
                 }.prominentButton().buttonBorderShape(.capsule).disabled(!canAsk)
                     .accessibilityIdentifier("diagnosticsAskAI")
-                #if os(macOS)
-                if let draftError {
-                    Text(verbatim: draftError).font(.callout).foregroundStyle(.red)
-                }
-                #else
                 if !canAsk {
                     Text("连接后才能交给 AI。").font(.caption).foregroundStyle(ChatColors.muted)
                 }
-                #endif
             }.padding(.horizontal, 16).padding(.vertical, 12)
         }
     }
 
     private func placeDraft() {
         let draft = DiagnosticsReport.askPrompt + text
-        #if os(macOS)
-        guard canAsk else { return }
-        openingDraft = true
-        draftError = nil
-        Task {
-            defer { openingDraft = false }
-            guard await chat.openSession(initialDraft: draft) else {
-                draftError = chat.conversation.notice.map(DiagnosticsReport.redacted) ?? String(localized: "没能打开这个对话。")
-                return
-            }
-            dismiss()
-            openWindow(id: "pallas")
-        }
-        #else
         remote.startDraft(draft)
         dismiss()
         shell.returnToChat()
-        #endif
     }
 }

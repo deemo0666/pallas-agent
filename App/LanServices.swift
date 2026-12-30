@@ -1,17 +1,13 @@
 import Foundation
 import Network
-#if os(iOS)
 import UIKit
-#endif
 
 /// The model's `lan_services` tool (Embedded/engine/lan.cjs): browse and resolve Bonjour services,
 /// forward a loopback port to one, and publish a local server. Every request is a JSON
 /// object with `action`; the answer is the JSON text the model reads.
 @MainActor
 final class LanServices {
-    #if os(iOS)
     static let shared = LanServices()
-    #endif
 
     /// The most items open at once.
     static let limit = 32
@@ -21,7 +17,6 @@ final class LanServices {
     private var items: [String: LanItem] = [:]
     private var order: [String] = []
     private var counter = 0
-    #if os(iOS)
     private var inBackground = false
 
     /// Whether a service is published now; Pallas stays alive in the background while one is.
@@ -36,12 +31,12 @@ final class LanServices {
             MainActor.assumeIsolated { LanServices.shared.foreground() }
         }
     }
-    #endif
 
     struct Request: Decodable, Sendable {
         let lanRequest: UUID
         let args: Args
         let approval: String?
+        var permission: String? = nil
         struct Args: Decodable, Sendable {
             let action: String
             let type: String?
@@ -60,14 +55,38 @@ final class LanServices {
 
     typealias AuthorizeAdvertisement = (String, UInt16) async throws -> Void
 
+    private var publishing: [UUID: Task<String, Never>] = [:]
+
+    func perform(_ request: Request) async -> String {
+        let id = request.lanRequest
+        let task = Task {
+            await perform(request.args) { name, port in
+                let step = String(localized: "在本地网络发布「\(name)」，端口 \(Int(port))")
+                try await PermissionCenter.authorize(step, level: .outward,
+                    permission: ConversationPermission(request.permission, approval: request.approval), owner: id)
+            }
+        }
+        publishing[id] = task
+        defer { publishing[id] = nil }
+        return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+    }
+
+    func cancel(_ id: UUID) {
+        publishing[id]?.cancel()
+        PhoneConfirmation.shared.cancel(id)
+    }
+
     /// The answer text for one request; failures become `{ok:false, error:{code,message}}` too.
-    func perform(_ args: Request.Args, authorizeAdvertisement: AuthorizeAdvertisement = { _, _ in }) async -> String {
+    func perform(_ args: Request.Args, authorizeAdvertisement: AuthorizeAdvertisement = { _, _ in throw AppleData.Failure.denied }) async -> String {
         var envelope: [String: Any] = ["tool": "lan_services", "action": args.action,
                                        "timestamp": ISO8601DateFormatter().string(from: Date())]
         do {
             try Task.checkCancellation()
             envelope["data"] = try await run(args, authorizeAdvertisement: authorizeAdvertisement)
             envelope["ok"] = true
+        } catch let error as AppleData.Failure {
+            envelope["ok"] = false
+            envelope["error"] = ["code": error.code, "message": error.message]
         } catch let error as LanError {
             envelope["ok"] = false
             envelope["error"] = ["code": error.code, "message": error.message]
@@ -104,11 +123,7 @@ final class LanServices {
             throw LanError.badType
         }
         guard BonjourCatalog.declared.contains(type) else {
-            #if os(macOS)
-            throw LanError.undeclaredType
-            #else
             throw LanError.typeNotDeclared(type)
-            #endif
         }
         if tcpOnly, type.hasSuffix("._udp") {
             throw LanError.tcpRequired(type)
@@ -262,13 +277,9 @@ final class LanServices {
         try await authorize(name, serverPort)
         try Task.checkCancellation()
         let id = try nextID("adv")
-        #if os(iOS)
         guard let hostPort = await GuestForward.open(serverPort) else {
             throw LanError.guestUnavailable(serverPort)
         }
-        #else
-        let hostPort = serverPort
-        #endif
         let item = LanItem.advertisement(id: id, type: type, name: name, txt: txt, guestPort: serverPort, hostPort: hostPort)
         let result = try await start(item)
         return result
@@ -296,9 +307,7 @@ final class LanServices {
         var result: [String: Any] = ["advertisements": open.filter(\.isAdvertisement).map { $0.report() },
                                      "forwards": open.filter { !$0.isAdvertisement }.map { $0.report() },
                                      "declared_types": BonjourCatalog.declared]
-        #if os(iOS)
         result["app_in_background"] = inBackground
-        #endif
         return result
     }
 
@@ -349,7 +358,6 @@ final class LanServices {
         return false
     }
 
-    #if os(iOS)
     /// iOS takes a suspended app's listeners: start the failed ones again.
     private func foreground() {
         inBackground = false
@@ -357,10 +365,8 @@ final class LanServices {
             Task { try? await item.start() }
         }
     }
-    #endif
 }
 
-#if os(iOS)
 /// Finds `dsh_guest_forward` in DshSystem (Embedded/native/guest.m), loaded once the engine runs.
 enum GuestForward {
     private typealias Function = @convention(c) (UInt16, UInt16) -> UInt16
@@ -385,7 +391,6 @@ enum GuestForward {
         DispatchQueue.global(qos: .utility).async { _ = function?(0, hostPort) }
     }
 }
-#endif
 
 /// One open forward or advertisement: a listener and the connections it pipes.
 @MainActor
@@ -500,9 +505,6 @@ final class LanItem {
                 guard self.listener === listener else { throw CancellationError() }
                 try await Task.sleep(for: .milliseconds(100))
             }
-            #if os(macOS)
-            guard confirmed else { throw LanError.unconfirmed }
-            #endif
         }
     }
 
@@ -520,9 +522,7 @@ final class LanItem {
         listener = nil
         for pipe in pipes.values { pipe.cancel() }
         pipes.removeAll()
-        #if os(iOS)
         if case let .advertisement(_, _, _, _, hostPort) = kind { GuestForward.close(hostPort) }
-        #endif
     }
 
     private static let maxPipes = 64
@@ -535,11 +535,7 @@ final class LanItem {
         case let .forward(target, interface, _, _):
             outbound = NWConnection(to: target, using: LanBrowse.tcp(interface: interface))
         case let .advertisement(_, _, _, _, hostPort):
-            #if os(macOS)
-            let host: NWEndpoint.Host = "localhost"
-            #else
             let host: NWEndpoint.Host = .ipv4(.loopback)
-            #endif
             outbound = NWConnection(to: .hostPort(host: host, port: NWEndpoint.Port(rawValue: hostPort)!), using: .tcp)
         }
         let pipe = Splice(inbound, outbound)
@@ -567,10 +563,8 @@ final class LanItem {
             if let localPort {
                 out["local_port"] = Int(localPort)
                 out["address"] = "127.0.0.1:\(localPort)"
-                #if os(iOS)
                 // Linux reaches the phone's loopback through QEMU's gateway.
                 out["linux_address"] = "10.0.2.2:\(localPort)"
-                #endif
             }
             if let lastPath { out["last_path"] = LanBrowse.describe(lastPath) }
         case let .advertisement(type, name, txt, serverPort, hostPort):
@@ -578,12 +572,8 @@ final class LanItem {
             out["type"] = type
             out["requested_name"] = name
             out["name"] = registeredName ?? name
-            #if os(iOS)
             out["guest_port"] = Int(serverPort)
             out["host_port"] = Int(hostPort)
-            #else
-            out["server_port"] = Int(serverPort)
-            #endif
             out["txt"] = txt
             if let port = listener?.port?.rawValue { out["listener_port"] = Int(port) }
             if state == .ready && !confirmed { out["warning"] = AppPrompts.registrationPending }
@@ -591,9 +581,7 @@ final class LanItem {
         if let lastError { out["last_error"] = lastError }
         if state == .failed {
             out["failed_reason"] = failedReason ?? "unknown"
-            #if os(iOS)
             out["restarts_on_foreground"] = restartsOnForeground
-            #endif
         }
         return out
     }

@@ -178,7 +178,7 @@ private struct DiffCounts: View {
 /// 对话详情: the head (title, rounds, steps, changed files) over capsule tabs —
 /// 轨迹 / 改动 / 文件 / 进度 / 上下文, plus 子代理 once the conversation sent one out.
 struct SessionDetailsView: View {
-    @ObservedObject var chat: Conversation
+    let chat: Conversation
     let host: Harness
     let close: () -> Void
     private let initialTab: SessionTab
@@ -192,6 +192,7 @@ struct SessionDetailsView: View {
     @State private var revision = 0
     @State private var planWanted: Bool?
     @State private var planIssue: String?
+    @State private var compacting = false
 
     init(chat: Conversation, host: Harness, initial: SessionTab, close: @escaping () -> Void) {
         self.chat = chat; self.host = host; self.close = close
@@ -243,9 +244,8 @@ struct SessionDetailsView: View {
             case .subagents: subagents
             }
         }
-        .groupedList().scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
+        .groupedList().scrollContentBackground(.hidden).background(ChatColors.page.ignoresSafeArea())
         .inlineNavigationTitle()
-        #if os(iOS)
         .toolbar {
             if EmbeddedEngine.shared.hasTerminal(host) {
                 ToolbarItem(placement: .screenLeading) {
@@ -254,7 +254,6 @@ struct SessionDetailsView: View {
                 }
             }
         }
-        #endif
         .navigationDestination(item: $viewing) { node in SubagentTranscript(host: host, node: node) }
         .task(id: revision) { await loadProjections() }
         .task { await loadLineage() }
@@ -433,7 +432,20 @@ struct SessionDetailsView: View {
                     return label + HostPanelFormat.tokens(count)
                 }
                 if !parts.isEmpty { Text(parts.joined(separator: " · ")).font(.caption.monospacedDigit()).foregroundStyle(ChatColors.muted) }
-                if fraction > 0.85 { Text("对话长度快满了，可以在输入框下方压缩对话").font(.caption).foregroundStyle(.orange) }
+                if fraction >= 0.5 {
+                    Button {
+                        compacting = true
+                        Task {
+                            if await chat.compactConversation() { revision += 1 }
+                            compacting = false
+                        }
+                    } label: {
+                        HStack {
+                            Text("压缩对话")
+                            if compacting { Spacer(); ProgressView() }
+                        }
+                    }.disabled(compacting || chat.phase != .ready || chat.messages.isEmpty).accessibilityIdentifier("compactConversation")
+                }
             } else {
                 Text("发送消息后显示").foregroundStyle(ChatColors.muted)
             }
@@ -502,7 +514,7 @@ struct SessionDetailsView: View {
 /// One round on 轨迹: 第 N 轮, its state, the prompt and its step count; open, its tool calls.
 private struct SessionTurnCard: View {
     let trace: SessionTurnTrace
-    @ObservedObject var chat: Conversation
+    let chat: Conversation
     let host: Harness
     @State var expanded: Bool
 
@@ -561,7 +573,7 @@ private struct SessionDiffPage: View {
                 } header: { if file.diffs.count > 1 { Text("第 \(index + 1) 次改动") } }
                 .listRowBackground(ChatColors.chip)
             }
-        }.scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
+        }.scrollContentBackground(.hidden).background(ChatColors.page.ignoresSafeArea())
             .navigationTitle("对话改动").inlineNavigationTitle()
     }
 }
@@ -669,7 +681,7 @@ struct HostSubagentRows: View {
             Button { if node.openable { open(node) } } label: {
                 HStack(spacing: 10) {
                     Text(String(node.label.prefix(1)).uppercased()).font(.subheadline.weight(.semibold)).foregroundStyle(ChatColors.ink)
-                        .frame(width: 30, height: 30).background(ChatColors.muted.opacity(0.14), in: Circle())
+                        .frame(width: 30, height: 30).background(ChatColors.wash.opacity(0.14), in: Circle())
                     VStack(alignment: .leading, spacing: 2) {
                         Text(verbatim: node.label).foregroundStyle(ChatColors.ink).lineLimit(1)
                         Text([node.modeLabel, node.children.isEmpty ? nil : String(localized: "\(node.children.count) 个下级")].compactMap { $0 }.joined(separator: " · "))

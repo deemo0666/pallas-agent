@@ -20,6 +20,8 @@ struct ScheduleItem: Identifiable {
     var expression: String? { raw["expression"] as? String }
     var everySeconds: Int? { (raw["everySeconds"] as? NSNumber)?.intValue }
     var updatedAt: Any { raw["updatedAt"] ?? NSNull() }
+    /// Turned off by the person, to be turned on again; one that has run its course is neither this nor `active`.
+    var paused: Bool { raw["status"] as? String == "paused" }
     var recurring: Bool { ["every", "daily", "weekly", "cron", "rrule"].contains(kind) }
     var lastScheduledDelivery: Date? {
         ((raw["lastDelivery"] as? Object)?["scheduledAt"] as? String).flatMap(ScheduleText.parseDate)
@@ -65,6 +67,15 @@ struct ScheduleItem: Identifiable {
             if flat["status"] == nil { flat["status"] = "active" }
             return ScheduleItem(flat)
         }
+    }
+
+    /// Turns it on or off on [host] and answers how it stands then. Off, it keeps its rule, notes and runs.
+    @MainActor func set(active on: Bool, on host: Harness) async throws -> ScheduleItem {
+        FeatureUse.note("automation_pause")
+        let value = try await host.call("schedule/edit", ["id": id, "action": "update", "patch": ["active": on], "expectedUpdatedAt": updatedAt])
+        if let code = value["code"] as? String { throw HostError(ScheduleText.editError(code), code: "edit") }
+        guard let updated = ScheduleItem((value["record"] as? Object).map { record in value.merging(record) { mine, _ in mine } } ?? value) else { throw HostError(String(localized: "没能保存。"), code: "edit") }
+        return updated
     }
 
     /// Include the saved occurrence and two more for the repeat rules the client can calculate.
@@ -150,6 +161,49 @@ struct ScheduleDraft: Equatable {
                 draft.year = parts.year ?? draft.year; draft.month = parts.month ?? draft.month; draft.day = parts.day ?? draft.day
                 draft.hour = parts.hour ?? 9; draft.minute = parts.minute ?? 0; draft.second = parts.second ?? 0
             }
+        }
+        return draft
+    }
+
+    /// A rule as Pallas writes them (iCalendar: DTSTART, then RRULE), read into the builder, its times those of [zone]. Nil
+    /// for one the builder has no words for: every other week, the second Tuesday, a number of times.
+    static func from(rrule: String, zone: String) -> Self? {
+        let lines = rrule.split(whereSeparator: \.isNewline)
+        guard let start = lines.first(where: { $0.hasPrefix("DTSTART") })?.split(separator: ":", maxSplits: 1), start.count == 2,
+              let rule = lines.first(where: { $0.hasPrefix("RRULE:") })?.dropFirst(6) else { return nil }
+        let parts = Dictionary(rule.split(separator: ";").compactMap { part -> (String, String)? in
+            let pair = part.split(separator: "=", maxSplits: 1)
+            return pair.count == 2 ? (String(pair[0]), String(pair[1])) : nil
+        }, uniquingKeysWith: { first, _ in first })
+        guard Set(parts.keys).isSubset(of: ["FREQ", "INTERVAL", "BYDAY", "BYMONTHDAY", "WKST"]), let every = Int(parts["INTERVAL"] ?? "1"), every > 0 else { return nil }
+        // Its own clock, then that of [zone]: the day may be another one there.
+        var own = Calendar(identifier: .gregorian), there = own
+        own.timeZone = start[1].hasSuffix("Z") ? .gmt : start[0].split(separator: "=").last.flatMap { TimeZone(identifier: String($0)) } ?? .current
+        there.timeZone = TimeZone(identifier: zone) ?? .current
+        let digits = start[1].filter(\.isNumber).compactMap(\.wholeNumberValue)
+        guard digits.count == 14 else { return nil }
+        func number(_ range: Range<Int>) -> Int { digits[range].reduce(0) { $0 * 10 + $1 } }
+        guard let at = own.date(from: DateComponents(year: number(0..<4), month: number(4..<6), day: number(6..<8), hour: number(8..<10), minute: number(10..<12), second: number(12..<14))) else { return nil }
+        let here = there.dateComponents([.year, .month, .day, .hour, .minute, .second, .weekday], from: at)
+        let shift = ScheduleText.iso(here.weekday ?? 1) - ScheduleText.iso(own.component(.weekday, from: at))
+        var draft = Self(timeZone: zone)
+        draft.hour = here.hour ?? 0; draft.minute = here.minute ?? 0; draft.second = here.second ?? 0
+        switch parts["FREQ"] {
+        case "HOURLY", "MINUTELY":
+            guard parts["BYDAY"] == nil, parts["BYMONTHDAY"] == nil else { return nil }
+            draft.kind = .interval; draft.unit = parts["FREQ"] == "HOURLY" ? .hour : .minute; draft.interval = every
+        case "DAILY", "WEEKLY":
+            guard every == 1, parts["BYMONTHDAY"] == nil else { return nil }
+            let names = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"], days = parts["BYDAY"]?.split(separator: ",").map { names.firstIndex(of: String($0)).map { $0 + 1 } }
+            guard days?.contains(nil) != true else { return nil }
+            if parts["FREQ"] == "DAILY", days == nil { draft.kind = .daily; break }
+            draft.kind = .weekly
+            draft.weekdays = Set((days?.compactMap { $0 } ?? [ScheduleText.iso(own.component(.weekday, from: at))]).map { ($0 - 1 + shift + 7) % 7 + 1 })
+        case "MONTHLY":
+            let days = parts["BYMONTHDAY"]?.split(separator: ",").map { Int($0) ?? 0 } ?? [own.component(.day, from: at)]
+            guard every == 1, shift == 0, parts["BYDAY"] == nil, days.allSatisfy({ (1...31).contains($0) }) else { return nil }
+            draft.kind = .monthly; draft.monthDays = Set(days)
+        default: return nil
         }
         return draft
     }
@@ -479,9 +533,9 @@ enum ScheduleText {
         return fractional.date(from: text) ?? ISO8601DateFormatter().date(from: text)
     }
 
-    /// The rule of a stored task; 0.2.2's `rrule` reads 「自定义」.
+    /// The rule of a stored task; 「自定义」 for an `rrule` that has no short words.
     static func rule(_ task: ScheduleItem) -> String {
-        task.kind == "rrule" ? String(localized: "自定义") : ScheduleDraft.from(task, deviceZone: task.timeZone ?? "UTC", now: .now).ruleText
+        task.kind == "rrule" ? (task.raw["rrule"] as? String).flatMap { ScheduleDraft.from(rrule: $0, zone: TimeZone.current.identifier) }?.ruleText ?? String(localized: "自定义") : ScheduleDraft.from(task, deviceZone: task.timeZone ?? "UTC", now: .now).ruleText
     }
 
     /// `今天 09:00`, `明天 09:00`, `昨天 21:15`, `10月25日 09:00`, `2025年1月3日 09:00` in the phone's zone.
@@ -517,6 +571,7 @@ enum ScheduleText {
     static func summary(_ task: ScheduleItem, now: Date = .now) -> String {
         let rule = rule(task)
         if task.active { return task.scheduledAt.map { rule + String(localized: " · 下次 ") + when($0, now: now) } ?? rule }
+        if task.paused { return rule + String(localized: " · ") + String(localized: "已暂停") }
         return task.lastDeliveredAt.map { String(localized: "已结束 · ") + when($0, now: now) + String(localized: " 运行过") } ?? String(localized: "已结束")
     }
 
@@ -570,7 +625,7 @@ enum ScheduleText {
         case "not_future": String(localized: "选一个以后的时间")
         case "frequency_too_high": String(localized: "间隔至少 1 分钟")
         case "time_out_of_range": String(localized: "时间超出范围")
-        case "subagent_session": String(localized: "这个对话收不到自动化任务")
+        case "subagent_session": String(localized: "这个对话收不到自动化")
         default: String(localized: "没能保存")
         }
     }
@@ -605,7 +660,7 @@ struct HostTasks: View {
             if let tasks {
                 if tasks.isEmpty {
                     Section {
-                        HostEmptyState(symbol: "calendar.badge.clock", title: String(localized: "还没有自动化任务"), message: String(localized: "到点自动发进对话，替你跑一遍"),
+                        HostEmptyState(symbol: "calendar.badge.clock", title: String(localized: "还没有自动化"), message: String(localized: "到点自动发进对话，替你跑一遍"),
                                        action: (String(localized: "新建任务"), { creating = true }))
                     }.listRowBackground(Color.clear)
                 } else {
@@ -622,13 +677,13 @@ struct HostTasks: View {
                         Picker("筛选", selection: $filter) {
                             Text("全部 \(tasks.count)").tag(Filter.all)
                             Text("已开启 \(tasks.filter(\.active).count)").tag(Filter.active)
-                            Text("已结束 \(tasks.filter { !$0.active }.count)").tag(Filter.ended)
+                            Text("已停 \(tasks.filter { !$0.active }.count)").tag(Filter.ended)
                         }.pickerStyle(.segmented)
                     }.listRowBackground(ChatColors.chip)
                     if shown.isEmpty {
                         Section {
                             HostEmptyState(symbol: "magnifyingglass", title: !query.trimmingCharacters(in: .whitespaces).isEmpty ? String(localized: "没有匹配的任务")
-                                           : filter == .active ? String(localized: "没有开启中的任务") : String(localized: "没有已结束的任务"))
+                                           : filter == .active ? String(localized: "没有开启中的任务") : String(localized: "没有停下的自动化"))
                         }.listRowBackground(Color.clear)
                     } else {
                         Section {
@@ -651,13 +706,13 @@ struct HostTasks: View {
                 }
             } else if let issue {
                 Section {
-                    HostEmptyState(symbol: "exclamationmark.triangle", title: String(localized: "没能读取自动化任务"), message: issue, action: (String(localized: "重试"), { revision += 1 }))
+                    HostEmptyState(symbol: "exclamationmark.triangle", title: String(localized: "没能读取自动化"), message: issue, action: (String(localized: "重试"), { revision += 1 }))
                 }.listRowBackground(Color.clear)
             } else {
                 Section { ProgressView().frame(maxWidth: .infinity) }.listRowBackground(Color.clear)
             }
         }
-        .groupedList().scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
+        .groupedList().scrollContentBackground(.hidden).background(ChatColors.page.ignoresSafeArea())
         .toolbar {
             ToolbarItem(placement: .screenLeading) {
                 Button { creating = true } label: { Image(systemName: "plus") }.accessibilityLabel("新建")
@@ -711,11 +766,7 @@ struct HostTasks: View {
 
     private func write(_ all: [String: [String]]) throws {
         let data = try JSONEncoder().encode(all)
-        #if os(macOS)
-        try data.write(to: file, options: .atomic)
-        #else
         try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        #endif
     }
 
     func notes(_ id: String) throws -> [String] { try all()[id] ?? [] }
@@ -752,7 +803,43 @@ struct HostTasks: View {
     }
 }
 
-/// One task: rule, instruction, 做法备注, 编辑任务, 立即运行, 运行记录 and 删除任务.
+/// One automation's page opened by its id (from 任务 › 定时): reads the catalog for it, then shows its page.
+struct ScheduleOpener: View {
+    let host: Harness
+    let id: String
+    let open: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var task: ScheduleItem?
+    @State private var titles: [String: String]?
+    @State private var missing = false
+
+    var body: some View {
+        Group {
+            if let task {
+                ScheduleDetailPage(host: host, task: task, titles: titles, notesStore: host.localEngineHome.map(TaskNotes.init(home:)), open: open) {}
+            } else if missing {
+                HostEmptyState(symbol: "calendar.badge.clock", title: String(localized: "这个任务已经不在了"))
+            } else {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .background(ChatColors.page.ignoresSafeArea())
+        .task {
+            let rows = try? await host.rpcValue("schedule/catalog", args: [:]) as? [Any]
+            task = (rows ?? []).compactMap(ScheduleItem.init).first { $0.id == id }
+            missing = task == nil
+            if let data = try? await host.sessionList() {
+                titles = Dictionary((data["items"] as? [Object] ?? []).compactMap { item -> (String, String)? in
+                    guard let id = item["sessionId"] as? String else { return nil }
+                    return (id, ((item["projections"] as? Object)?["values"] as? Object)?["title"] as? String ?? "")
+                }, uniquingKeysWith: { first, _ in first })
+            }
+        }
+    }
+}
+
+/// One automation: what it is to do, whether it is on and when it runs, what its runs found, and what the person taught
+/// it. 编辑, 立即运行 and 删除 are in the menu; on this phone the bar at the foot says more about it.
 private struct ScheduleDetailPage: View {
     let host: Harness
     @State var task: ScheduleItem
@@ -767,99 +854,77 @@ private struct ScheduleDetailPage: View {
     @State private var notice: String?
     @State private var sentTo: String?
     @State private var history: [Object]?
-    @State private var historyMissing: String?
     @State private var historyError: String?
-    @State private var retention: (days: Int, records: Int?)?
     @State private var attempt = 0
     private struct Note: Identifiable { let id = UUID(); var text: String }
     @State private var notes: [Note] = []
     @State private var savedNotes: [String] = []
     @State private var notesIssue: String?
-    @State private var clearingNotes = false
     @FocusState private var noteFocus: UUID?
+    @FocusState private var saying: Bool
+
+    private var title: String { task.title.isEmpty ? String(localized: "未命名任务") : task.title }
+    /// Its runs are in this phone's own records, with what each found; another computer only tells when they were.
+    private var kept: Bool {
+        false
+    }
 
     var body: some View {
-        let rule = ScheduleText.rule(task)
-        List {
-            Section {
-                HStack(spacing: 14) {
-                    Image(systemName: task.recurring ? "arrow.triangle.2.circlepath" : "alarm").font(.system(size: 24))
-                        .foregroundStyle(task.active ? ChatColors.onAccent : ChatColors.muted)
-                        .frame(width: 56, height: 56).background(task.active ? Color.accentColor : ChatColors.muted.opacity(0.12), in: Circle())
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(verbatim: task.title.isEmpty ? String(localized: "未命名任务") : task.title).font(.title3.weight(.semibold)).lineLimit(2)
-                        Text(task.active ? "已开启" : "已结束").font(.subheadline).foregroundStyle(ChatColors.muted)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(verbatim: title).font(.title2.weight(.bold)).padding(.horizontal, 4)
+                Text(verbatim: task.prompt).font(.callout).lineSpacing(4).foregroundStyle(ChatColors.muted).textSelection(.enabled)
+                    .padding(.horizontal, 4).padding(.top, 6).padding(.bottom, 18)
+                if let notice {
+                    SettingsCard {
+                        HStack {
+                            Text(verbatim: notice)
+                            Spacer()
+                            if let sentTo { Button("查看") { open(sentTo) } }
+                        }.padding(.horizontal, 16).frame(minHeight: SettingsStyle.rowHeight)
                     }
                 }
-                HStack(spacing: 12) {
-                    stat(rule, String(localized: "运行"))
-                    if task.active, let next = task.scheduledAt { stat(ScheduleText.when(next), String(localized: "下次")) }
-                    else if let last = task.lastDeliveredAt { stat(ScheduleText.when(last), String(localized: "上次")) }
+                SettingsCard {
+                    if task.usesTarget, task.active || task.paused {
+                        Toggle(isOn: Binding(get: { task.active }, set: { turn($0) })) { Text(task.active ? "开着" : "已暂停") }
+                            .tint(SettingsStyle.ok).disabled(busy).padding(.horizontal, 16).frame(minHeight: SettingsStyle.rowHeight).accessibilityIdentifier("scheduleOn")
+                        SettingsDivider()
+                    }
+                    Button { editing = true } label: {
+                        HStack(spacing: 10) {
+                            Text(verbatim: ScheduleText.rule(task)).foregroundStyle(ChatColors.ink)
+                            Spacer(minLength: 8)
+                            Text(verbatim: timing).font(.subheadline).foregroundStyle(ChatColors.muted)
+                        }.padding(.horizontal, 16).frame(minHeight: SettingsStyle.rowHeight).contentShape(Rectangle())
+                    }.buttonStyle(SettingsRowStyle()).disabled(busy || !task.active).accessibilityIdentifier("scheduleRule")
+                    if let zone = task.timeZone, zone != TimeZone.current.identifier {
+                        SettingsDivider()
+                        LabeledContent("时区", value: ScheduleText.zoneLabel(zone)).padding(.horizontal, 16).frame(minHeight: SettingsStyle.rowHeight)
+                    }
                 }
-            }.listRowBackground(Color.clear)
-            if let notice {
-                Section {
-                    HStack {
-                        Text(notice)
-                        Spacer()
-                        if let sentTo { Button("查看") { open(sentTo) } }
-                    }
-                }.listRowBackground(ChatColors.chip)
-            }
-            Section("规则") {
-                LabeledContent("规则", value: rule)
-                if task.active, let next = task.scheduledAt { LabeledContent("下次", value: ScheduleText.when(next)) }
-                if let last = task.lastDeliveredAt { LabeledContent("上次", value: ScheduleText.when(last)) }
-                if let zone = task.timeZone { LabeledContent("时区", value: ScheduleText.zoneLabel(zone)) }
-                linkedChat
-            }.listRowBackground(ChatColors.chip)
-            Section("指令") { Text(verbatim: task.prompt).textSelection(.enabled).lineSpacing(3) }.listRowBackground(ChatColors.chip)
-            if notesStore != nil { notesSection }
-            Section {
-                if task.active { Button { editing = true } label: { Label("编辑任务", systemImage: "pencil") }.disabled(busy) }
-                Button { runNow() } label: { Label("立即运行", systemImage: "play.fill") }.disabled(busy)
-            }.listRowBackground(ChatColors.chip)
-            Section {
-                if let history {
-                    if history.isEmpty {
-                        Label(historyMissing == nil ? "还没有运行过" : "记录不可用", systemImage: "clock.arrow.circlepath").foregroundStyle(ChatColors.muted)
-                    }
-                    ForEach(Array(history.enumerated()), id: \.offset) { _, run in
-                        VStack(alignment: .leading, spacing: 2) {
-                            let ran = (run["deliveredAt"] as? String).flatMap(ScheduleText.parseDate)
-                            let planned = (run["scheduledAt"] as? String).flatMap(ScheduleText.parseDate)
-                            let late = ran.flatMap { ran in planned.map { Int(ran.timeIntervalSince($0) / 60) } } ?? 0
-                            let paused = ran.map { PAKernel.isPaused(task: task.id, deliveredAt: $0) } ?? false
-                            Text((ran.map { ScheduleText.when($0) } ?? "—") + (late >= 1 ? String(localized: " · 晚了 \(late) 分钟") : "")
-                                 + (paused ? String(localized: " · 打开后才完成") : ""))
-                            if let line = (run["prompt"] as? String)?.split(separator: "\n").first {
-                                Text(verbatim: String(line)).font(.caption).foregroundStyle(ChatColors.muted).lineLimit(1)
-                            }
-                        }
-                    }
-                } else if let historyError {
-                    Button { attempt += 1 } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("没能读取运行记录")
-                            Text(historyError + String(localized: " · 重试")).font(.caption).foregroundStyle(ChatColors.muted)
-                        }
-                    }
-                } else { ProgressView().frame(maxWidth: .infinity) }
-            } header: { Text("运行记录") }.listRowBackground(ChatColors.chip)
-            Section {
-                Button(role: .destructive) { deleting = true } label: { Label("删除任务", systemImage: "trash") }.disabled(busy)
-            }.listRowBackground(ChatColors.chip)
+                SettingsCard(title: String(localized: "结果")) {
+                    delivered
+                }
+                if notesStore != nil { notesCard }
+            }.padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 24).frame(maxWidth: 640).frame(maxWidth: .infinity)
         }
-        .scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
-        .navigationTitle(task.title.isEmpty ? String(localized: "未命名任务") : task.title).inlineNavigationTitle()
-        .task(id: attempt) { await loadHistory() }
+        .scrollDismissesKeyboard(.interactively)
+        .settingsPage("")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button { runNow() } label: { Label("立即运行", systemImage: "play") }
+                    if task.active { Button { editing = true } label: { Label("编辑任务", systemImage: "pencil") } }
+                    if let linked { Button { open(linked) } label: { Label("关联对话", systemImage: "bubble.left") } }
+                    Button(role: .destructive) { deleting = true } label: { Label("删除任务", systemImage: "trash") }
+                } label: { Image(systemName: "ellipsis") }.disabled(busy).accessibilityLabel("更多").accessibilityIdentifier("scheduleMore")
+            }
+        }
+        .task(id: attempt) { if !kept { await loadHistory() } }
         .onAppear { loadNotes() }
         .onDisappear { saveNotes() }
         .onChange(of: noteFocus) { old, _ in if old != nil { saveNotes() } }
-        .alert("清空做法备注？", isPresented: $clearingNotes) {
-            Button("取消", role: .cancel) {}
-            Button("清空", role: .destructive) { noteFocus = nil; notes = []; saveNotes() }
-        }
         .sheet(isPresented: $editing) {
             ScheduleEditor(host: host, task: task) { saved in
                 editing = false
@@ -872,35 +937,67 @@ private struct ScheduleDetailPage: View {
         } message: { Text("会停止之后的运行，并删掉它的运行记录。") }
     }
 
-    private var notesSection: some View {
-        Section("做法备注") {
-            if let notesIssue { Text(notesIssue).foregroundStyle(.red) }
-            ForEach($notes) { $note in
-                HStack {
-                    TextField("备注", text: $note.text, axis: .vertical).lineSpacing(3).focused($noteFocus, equals: note.id)
-                    #if os(macOS)
-                    Button(role: .destructive) {
-                        let id = note.id
-                        noteFocus = nil
-                        notes.removeAll { $0.id == id }
-                        saveNotes()
-                    } label: {
-                        Image(systemName: "trash")
-                    }.buttonStyle(.borderless).accessibilityLabel("删除")
-                    #endif
-                }
+    private var timing: String {
+        if task.active { return task.scheduledAt.map { String(localized: "下次 ") + ScheduleText.when($0) } ?? "" }
+        return task.lastDeliveredAt.map { String(localized: "上次 ") + ScheduleText.when($0) } ?? (task.paused ? "" : String(localized: "已结束"))
+    }
+
+    /// The conversation it runs in, while there still is one.
+    private var linked: String? { task.sessionId.flatMap { titles?[$0] == nil ? nil : $0 } }
+
+    private func turn(_ on: Bool) {
+        busy = true; notice = nil; sentTo = nil
+        Task {
+            defer { busy = false }
+            do { task = try await task.set(active: on, on: host); changed() }
+            catch { notice = (error as? HostError)?.message ?? error.localizedDescription }
+        }
+    }
+
+    /// When it ran, as the computer it runs on tells it.
+    @ViewBuilder private var delivered: some View {
+        if let history {
+            if history.isEmpty { Text("还没有运行过").foregroundStyle(ChatColors.muted).padding(.horizontal, 16).frame(minHeight: SettingsStyle.rowHeight) }
+            ForEach(Array(history.enumerated()), id: \.offset) { index, run in
+                let ran = (run["deliveredAt"] as? String).flatMap(ScheduleText.parseDate)
+                let late = ran.flatMap { ran in (run["scheduledAt"] as? String).flatMap(ScheduleText.parseDate).map { Int(ran.timeIntervalSince($0) / 60) } } ?? 0
+                if index > 0 { SettingsDivider() }
+                Text(verbatim: (ran.map { ScheduleText.when($0) } ?? "—") + (late >= 1 ? String(localized: " · 晚了 \(late) 分钟") : ""))
+                    .padding(.horizontal, 16).frame(minHeight: SettingsStyle.rowHeight)
             }
-            .onDelete { notes.remove(atOffsets: $0); saveNotes() }
+        } else if let historyError {
+            Button { attempt += 1 } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("没能读取运行记录")
+                    Text(historyError + String(localized: " · 重试")).font(.caption).foregroundStyle(ChatColors.muted)
+                }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+            }.buttonStyle(SettingsRowStyle())
+        } else { ProgressView().frame(maxWidth: .infinity).frame(minHeight: SettingsStyle.rowHeight) }
+    }
+
+    /// What it was told about how to do it (做法备注), each a line that can be changed or taken away.
+    private var notesCard: some View {
+        SettingsCard(title: String(localized: "你教过它的")) {
+            if let notesIssue { Text(verbatim: notesIssue).foregroundStyle(.red).padding(16) }
+            ForEach($notes) { $note in
+                HStack(spacing: 0) {
+                    TextField("备注", text: $note.text, axis: .vertical).lineSpacing(3).focused($noteFocus, equals: note.id).padding(.vertical, 14)
+                    Button { notes.removeAll { $0.id == note.id }; saveNotes() } label: {
+                        Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(ChatColors.muted).frame(width: 44, height: 44).contentShape(Rectangle())
+                    }.buttonStyle(.pressable).accessibilityLabel("删除")
+                }.padding(.leading, 16)
+                SettingsDivider()
+            }
             if notes.count < TaskNotes.limit {
                 Button {
                     let note = Note(text: "")
                     notes.append(note); noteFocus = note.id
-                } label: { Label("添加备注", systemImage: "plus") }
+                } label: {
+                    Label("添加备注", systemImage: "plus").foregroundStyle(ChatColors.muted).padding(.horizontal, 16)
+                        .frame(maxWidth: .infinity, minHeight: SettingsStyle.rowHeight, alignment: .leading).contentShape(Rectangle())
+                }.buttonStyle(SettingsRowStyle())
             }
-            if !notes.isEmpty {
-                Button(role: .destructive) { clearingNotes = true } label: { Label("清空备注", systemImage: "trash") }
-            }
-        }.listRowBackground(ChatColors.chip)
+        }
     }
 
     private func loadNotes() {
@@ -931,41 +1028,13 @@ private struct ScheduleDetailPage: View {
         }
     }
 
-    @ViewBuilder private var linkedChat: some View {
-        let title = task.sessionId.flatMap { titles?[$0] }
-        Button { if let id = task.sessionId, title != nil { open(id) } } label: {
-            HStack {
-                Text("关联对话").foregroundStyle(ChatColors.ink)
-                Spacer()
-                if let titles {
-                    Text(task.sessionId == nil ? String(localized: "新对话") : (title.map { $0.isEmpty ? String(localized: "未命名对话") : $0 } ?? (titles.isEmpty ? "" : String(localized: "对话已删除"))))
-                        .foregroundStyle(ChatColors.muted).lineLimit(1)
-                }
-                if title != nil { Image(systemName: "chevron.right").font(.caption).foregroundStyle(ChatColors.muted) }
-            }
-        }.disabled(title == nil)
-    }
-
-    private func stat(_ value: String, _ label: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(value).font(.subheadline.weight(.medium)).foregroundStyle(ChatColors.ink).lineLimit(2)
-            Text(label).font(.caption).foregroundStyle(ChatColors.muted)
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
-            .background(ChatColors.chip.opacity(0.87), in: RoundedRectangle(cornerRadius: 14))
-    }
-
     private func loadHistory() async {
         historyError = nil
         var request: Object = ["id": task.id, "limit": 20]
         if !task.usesTarget, let session = task.sessionId { request["sessionId"] = session }
         do {
             let value = try await host.call("schedule/history", request)
-            if let code = value["code"] as? String { historyMissing = code; history = []; return }
-            history = value["records"] as? [Object] ?? []
-            let bounds = value["retention"] as? Object
-            if value["earlierRecordsPruned"] as? Bool == true, let days = (bounds?["days"] as? NSNumber)?.intValue {
-                retention = (days, (bounds?["records"] as? NSNumber)?.intValue)
-            }
+            history = value["code"] == nil ? value["records"] as? [Object] ?? [] : []
         } catch { if !Task.isCancelled { history = nil; historyError = error.localizedDescription } }
     }
 
@@ -1006,6 +1075,26 @@ private struct ScheduleDetailPage: View {
     }
 }
 
+/// 结果发到: where the runs of a new automation go.
+enum SchedulePlace: Hashable {
+    case main, new, session(String)
+
+    /// [main]: the segment the main conversation is on; the engine follows it when a new one starts. [cwd]: the folder of a new one.
+    func target(main: String?, cwd: String?) -> Object? {
+        switch self {
+        case .main: main.map { ["kind": "session", "sessionId": $0] }
+        case .session(let id): ["kind": "session", "sessionId": id]
+        case .new: ["kind": "new_once", "create": cwd.map { ["cwd": $0] as Object } ?? [:]]
+        }
+    }
+
+    /// The device's main conversation among [rows]: 本机 makes one when asked; another device's is as it said when switched to.
+    @MainActor static func main(on host: Harness, among rows: [HostSessionRow]) async throws -> String? {
+        if host.usesEmbeddedEngine { return try await PAKernel.ensureMainThread() }
+        return rows.filter { HostSessionRow.deviceMains.contains($0.id) }.max { $0.updated < $1.updated }?.id
+    }
+}
+
 /// 新建 / 编辑自动化任务: name, instruction, run time (重复, 时间, 日期, 时区), 接下来, 在哪里运行.
 private struct ScheduleEditor: View {
     let host: Harness
@@ -1017,9 +1106,11 @@ private struct ScheduleEditor: View {
     private let initial: ScheduleDraft
     private let deviceZone = TimeZone.current.identifier
     @State private var intervalText: String
-    @State private var sessions: [(id: String, title: String)] = []
+    @State private var sessions: [HostSessionRow] = []
     @State private var workspaces: [HostWorkspace] = []
-    @State private var sessionID = ""
+    /// The device has a main conversation, where a new automation goes unless another place is chosen.
+    @State private var hasMain: Bool
+    @State private var place: SchedulePlace
     @State private var workspaceID = ""
     @State private var errors: [String: String] = [:]
     @State private var formError: String?
@@ -1033,6 +1124,9 @@ private struct ScheduleEditor: View {
         _title = State(initialValue: task?.title ?? "")
         _prompt = State(initialValue: task?.prompt ?? "")
         _intervalText = State(initialValue: String(draft.interval))
+        let main = PAKernel.present && host.usesEmbeddedEngine
+        _hasMain = State(initialValue: main)
+        _place = State(initialValue: main ? .main : .new)
     }
 
     @State private var discarding = false
@@ -1043,7 +1137,7 @@ private struct ScheduleEditor: View {
 
     var body: some View {
         NavigationStack {
-            Form {
+            SettingsForm {
                 if let formError { Section { Text(formError).foregroundStyle(.red) } }
                 Section {
                     VStack(alignment: .leading, spacing: 4) {
@@ -1066,8 +1160,7 @@ private struct ScheduleEditor: View {
                 if !custom { Section { preview }.listRowBackground(ChatColors.chip) }
                 if task == nil { placeSection }
             }
-            .scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
-            .navigationTitle(task == nil ? "新建自动化任务" : "编辑自动化任务").inlineNavigationTitle()
+            .navigationTitle(task == nil ? "新建自动化" : "编辑自动化").inlineNavigationTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { if dirty { discarding = true } else { finished(nil) } }.disabled(saving) }
                 ToolbarItem(placement: .confirmationAction) {
@@ -1086,7 +1179,7 @@ private struct ScheduleEditor: View {
 
     @ViewBuilder private var timingRows: some View {
         if custom {
-            LabeledContent("重复", value: String(localized: "自定义"))
+            LabeledContent("重复", value: task.map(ScheduleText.rule) ?? String(localized: "自定义"))
         } else {
             Picker("重复", selection: Binding(get: { draft.kind }, set: { kind in
                 draft = draft.with(kind); intervalText = String(draft.interval); formError = nil
@@ -1107,7 +1200,7 @@ private struct ScheduleEditor: View {
                 HStack {
                     Text("每")
                     TextField("1", text: $intervalText).numericKeyboard().multilineTextAlignment(.center).frame(width: 64)
-                        .padding(.vertical, 4).background(ChatColors.muted.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                        .padding(.vertical, 4).background(ChatColors.wash.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
                         .onChange(of: intervalText) { _, value in
                             let digits = String(value.filter(\.isNumber).prefix(6))
                             if digits != value { intervalText = digits }
@@ -1164,7 +1257,7 @@ private struct ScheduleEditor: View {
                 } label: {
                     Text(ScheduleText.weekdayNames[day - 1]).font(.subheadline.weight(on ? .semibold : .regular))
                         .foregroundStyle(on ? ChatColors.onAccent : ChatColors.ink)
-                        .frame(width: 36, height: 36).background(on ? Color.accentColor : ChatColors.muted.opacity(0.1), in: Circle())
+                        .frame(width: 36, height: 36).background(on ? Color.accentColor : ChatColors.wash.opacity(0.1), in: Circle())
                 }.buttonStyle(.plain).frame(maxWidth: .infinity)
                     .accessibilityLabel(String(localized: "周") + ScheduleText.weekdayNames[day - 1]).accessibilityAddTraits(on ? .isSelected : [])
             }
@@ -1193,11 +1286,12 @@ private struct ScheduleEditor: View {
 
     @ViewBuilder private var placeSection: some View {
         Section("结果发到") {
-            Picker("对话", selection: $sessionID) {
-                Text("新对话").tag("")
-                ForEach(sessions.prefix(40), id: \.id) { Text($0.title).tag($0.id) }
-            }
-            if sessionID.isEmpty, !workspaces.isEmpty {
+            Picker("对话", selection: $place) {
+                if hasMain { Text("主对话").tag(SchedulePlace.main) }
+                Text("新对话").tag(SchedulePlace.new)
+                ForEach(sessions.prefix(40)) { Text($0.title).tag(SchedulePlace.session($0.id)) }
+            }.accessibilityIdentifier("schedulePlace")
+            if place == .new, !workspaces.isEmpty {
                 Picker("文件夹", selection: $workspaceID) {
                     Text("默认").tag("")
                     ForEach(workspaces) { Text($0.name).tag($0.id) }
@@ -1207,11 +1301,11 @@ private struct ScheduleEditor: View {
     }
 
     private func loadPlaces() async {
-        if let data = try? await host.sessionList() {
-            sessions = (data["items"] as? [Object] ?? []).compactMap { item in
-                guard let id = item["sessionId"] as? String, item["origin"] as? String != "subagent" else { return nil }
-                let title = (((item["projections"] as? Object)?["values"] as? Object)?["title"] as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
-                return (id, title.isEmpty ? String(localized: "未命名对话") : title)
+        if let rows = try? await HostSessionRow.list(host) {
+            sessions = rows.filter { !$0.subagent && !$0.unlisted && !$0.blank }.sorted { $0.updated > $1.updated }
+            if !hasMain, rows.contains(where: { HostSessionRow.deviceMains.contains($0.id) }) {
+                hasMain = true
+                if place == .new, workspaceID.isEmpty { place = .main }
             }
         }
         if let stream = try? await host.stream("workspace/follow", args: [:]) {
@@ -1272,14 +1366,11 @@ private struct ScheduleEditor: View {
 
     private func create(name: String, text: String) async throws {
         guard let timing = draft.timing else { throw HostError(String(localized: "运行时间无效，检查日期和时间"), code: "edit") }
-        var request: Object = ["title": name, "prompt": text, "timing": timing]
-        if sessionID.isEmpty {
-            var create: Object = [:]
-            if let workspace = workspaces.first(where: { $0.id == workspaceID }) { create["cwd"] = workspace.path }
-            request["target"] = ["kind": "new_once", "create": create] as Object
-        } else {
-            request["target"] = ["kind": "session", "sessionId": sessionID]
+        let main = place == .main ? try await SchedulePlace.main(on: host, among: HostSessionRow.list(host)) : nil
+        guard let target = place.target(main: main, cwd: workspaces.first { $0.id == workspaceID }?.path) else {
+            throw HostError(String(localized: "没能打开主对话。"), code: "edit")
         }
+        let request: Object = ["title": name, "prompt": text, "timing": timing, "target": target]
         let value = try await host.call("schedule/create", request)
         if let code = value["code"] as? String { throw HostError(ScheduleText.editError(code), code: "edit") }
         finished(ScheduleItem(value) ?? ScheduleItem(["id": value["id"] ?? UUID().uuidString, "target": ["kind": "new"]]))
@@ -1297,11 +1388,11 @@ private struct MonthDayPicker: View {
                     Button { if on { days.remove(day) } else { days.insert(day) } } label: {
                         Text("\(day)").font(.subheadline.monospacedDigit().weight(on ? .semibold : .regular))
                             .foregroundStyle(on ? ChatColors.onAccent : ChatColors.ink)
-                            .frame(width: 38, height: 38).background(on ? Color.accentColor : ChatColors.muted.opacity(0.1), in: Circle())
+                            .frame(width: 38, height: 38).background(on ? Color.accentColor : ChatColors.wash.opacity(0.1), in: Circle())
                     }.buttonStyle(.plain).accessibilityLabel("\(day) 日").accessibilityAddTraits(on ? .isSelected : [])
                 }
             }.padding(.vertical, 6).listRowBackground(ChatColors.chip)
-        }.scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
+        }.scrollContentBackground(.hidden).background(ChatColors.page.ignoresSafeArea())
             .navigationTitle("日期").inlineNavigationTitle()
     }
 }
@@ -1324,7 +1415,7 @@ private struct ZonePicker: View {
     var body: some View {
         let all = ScheduleText.allZones
         let pinned = [device] + (selected == device ? [] : [selected])
-        List {
+        SettingsList {
             if !query.trimmingCharacters(in: .whitespaces).isEmpty {
                 let shown = all.filter(matches)
                 if shown.isEmpty { Text("没有匹配的时区").foregroundStyle(ChatColors.muted) }
@@ -1391,7 +1482,7 @@ struct GoalView: View {
         } message: { Text("自动推进会停止。") }
         .sheet(isPresented: $editing) {
             NavigationStack {
-                Form {
+                SettingsForm {
                     TextField("目标", text: $objective, prompt: Text("要完成什么"), axis: .vertical).lineLimit(3...10)
                         .accessibilityIdentifier("goalObjective")
                     TextField("最大轮数（可选）", text: $roundLimit).numericKeyboard()

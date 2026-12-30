@@ -2,9 +2,7 @@
 
 import Observation
 import SwiftUI
-#if os(iOS)
 import UIKit
-#endif
 
 /// 动效原则：安静、短、跟手。反馈类不超过 160ms，结构类 240–340ms；
 /// 系统打开「减弱动态效果」时一律直接到位。
@@ -14,10 +12,11 @@ enum Motion {
     static let collapse = 0.28
     static let emphasized = 0.34
     static let slow = 0.48
+    /// 整个对话推开、露出侧栏。
+    static let push = 0.4
 
     /// 滑行：抽屉、胶囊位移这类跟手之后落位的运动，iOS 式长尾减速。
     static let glide = UnitCurve.bezier(startControlPoint: UnitPoint(x: 0.32, y: 0.72), endControlPoint: UnitPoint(x: 0, y: 1))
-    static func glide(_ duration: Double) -> Animation { .timingCurve(0.32, 0.72, 0, 1, duration: duration) }
     /// 标准缓动（Material 3 standard）。
     static let std = Animation.timingCurve(0.2, 0, 0, 1, duration: standard)
     /// 思考块、工具行这类大块的折叠展开。
@@ -26,8 +25,6 @@ enum Motion {
     static let pressSpring = Animation.spring(duration: 0.15, bounce: 0)
     /// 松手回弹：按压回到原大小时越过一点点。
     static let releaseSpring = Animation.spring(duration: 0.32, bounce: 0.45)
-    /// 尺寸、位置变化的落位。
-    static let layoutSpring = Animation.spring(duration: 0.35, bounce: 0)
     /// 甩出去的面板：只有这里带一点回弹。
     static let fling = Spring(duration: 0.5, bounce: 0.15)
     /// 松手时快过它（点每秒）才算甩。
@@ -37,7 +34,6 @@ enum Motion {
     static var reduced: Bool { PerformanceSettings.systemPrefersReducedMotion || PerformanceSettings.shared.reduceMotion }
 }
 
-#if os(iOS)
 /// 侧栏（左）和快捷面板（右）的打开进度，0 为关、1 为全开。
 ///
 /// 手指拖动时直接改进度，松手或点按时由显示刷新逐帧推进，所以动画可以随时被
@@ -68,10 +64,10 @@ final class SidePanels {
 
     func value(_ side: Side) -> CGFloat { side == .drawer ? drawer : quick }
 
-    /// 按钮、遮罩：从当前位置滑到全开（340ms）或全关（240ms）。
+    /// 按钮、遮罩：从当前位置滑到全开（侧栏 400ms，快捷面板 340ms）或全关（240ms）。
     func open(_ side: Side) {
         Self.dismissKeyboard()
-        slide(side, to: 1, duration: Motion.emphasized)
+        slide(side, to: 1, duration: side == .drawer ? Motion.push : Motion.emphasized)
     }
 
     func close(_ side: Side) { slide(side, to: 0, duration: Motion.standard) }
@@ -197,14 +193,158 @@ struct PanelSlide: ViewModifier {
     }
 }
 
-/// 面板拉出时，下面的聊天顺着同一方向挪开一点（面板位移的 14%）。只平移，不缩放。
-struct SideParallax: ViewModifier {
+/// 对话是压在侧栏上面的一张卡片：打开侧栏时整张往右推开，缩到 0.96，露出圆角，压暗；点它就关上。
+/// 快捷面板拉出时它只顺着挪开一点（面板位移的 14%）。
+struct PushedPage: ViewModifier {
     let panels: SidePanels
-    let drawerWidth: CGFloat
+    /// 推开多远；侧栏停靠在旁边（iPad）时是 0。
+    let travel: CGFloat
     let quickWidth: CGFloat
+    /// 卡片要盖到屏幕边，安全区也算在内。
+    let insets: EdgeInsets
+    let label: String
+    let close: () -> Void
+    @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
-        content.offset(x: Motion.reduced ? 0 : 0.14 * (panels.drawer * drawerWidth - panels.quick * quickWidth))
+        let open = travel > 0 ? panels.drawer : 0
+        content
+            .overlay {
+                if travel > 0, panels.drawerShown {
+                    Color.black.opacity((scheme == .dark ? 0.5 : 0.42) * open)
+                        .padding(EdgeInsets(top: -insets.top, leading: -insets.leading, bottom: -insets.bottom, trailing: -insets.trailing))
+                        .contentShape(Rectangle())
+                        .onTapGesture(perform: close)
+                        .accessibilityLabel(label)
+                        .accessibilityAddTraits(.isButton)
+                }
+            }
+            .clipShape(CardEdge(radius: min(1, open * 4) * 55, insets: insets, on: open > 0))
+            .overlay {
+                // In the dark the card and the sidebar are both near black: a fine light edge tells them apart.
+                if open > 0, scheme == .dark {
+                    CardEdge(radius: min(1, open * 4) * 55, insets: insets, on: true).stroke(.white.opacity(0.13 * open), lineWidth: 1).allowsHitTesting(false)
+                }
+            }
+            .background {
+                if open > 0 {
+                    CardEdge(radius: min(1, open * 4) * 55, insets: insets, on: true).fill(ChatColors.chat)
+                        .shadow(color: .black.opacity(0.22 * open), radius: 22, x: -4)
+                }
+            }
+            // Drawn smaller, laid out as it was: a page that knew it was scaled would no longer reach under the status
+            // bar and the home indicator, and the list would be laid out again on every frame.
+            .modifier(CardScale(scale: 1 - 0.04 * open).ignoredByLayout())
+            .offset(x: open * travel - (Motion.reduced ? 0 : 0.14 * panels.quick * quickWidth))
+    }
+}
+
+/// 从左边中点缩小。
+private struct CardScale: GeometryEffect {
+    let scale: CGFloat
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        ProjectionTransform(CGAffineTransform(translationX: 0, y: size.height / 2).scaledBy(x: scale, y: scale).translatedBy(x: 0, y: -size.height / 2))
+    }
+}
+
+/// 卡片的边：连安全区在内的整屏圆角矩形。没推开时大到裁不着任何东西。
+private struct CardEdge: Shape {
+    let radius: CGFloat
+    let insets: EdgeInsets
+    let on: Bool
+
+    func path(in rect: CGRect) -> Path {
+        guard on else { return Path(rect.insetBy(dx: -4000, dy: -4000)) }
+        let full = CGRect(x: rect.minX - insets.leading, y: rect.minY - insets.top,
+                          width: rect.width + insets.leading + insets.trailing, height: rect.height + insets.top + insets.bottom)
+        return Path(roundedRect: full, cornerRadius: radius, style: .continuous)
+    }
+}
+
+/// 侧栏在卡片推开时从上往下一行行显出来。只有一块渐变盖着往下移，不逐行重画。
+struct SidebarReveal: ViewModifier {
+    let panels: SidePanels
+
+    func body(content: Content) -> some View {
+        let open = panels.drawer
+        content
+            .offset(x: -26 * (1 - open))
+            .overlay {
+                if open < 1 {
+                    GeometryReader { box in
+                        let fade: CGFloat = 220, height = box.size.height
+                        VStack(spacing: 0) {
+                            LinearGradient(colors: [ChatColors.sidebar.opacity(0), ChatColors.sidebar], startPoint: .top, endPoint: .bottom).frame(height: fade)
+                            ChatColors.sidebar.frame(height: height + fade)
+                        }
+                        .offset(y: open * (height + fade) - fade)
+                    }
+                    .ignoresSafeArea().allowsHitTesting(false)
+                }
+            }
+    }
+}
+
+/// 左滑看时间：整列消息往左挪开多少，右边露出每条是几点说的；松手弹回。
+@MainActor @Observable
+final class TimesPeek {
+    static let shared = TimesPeek()
+    private(set) var shift: CGFloat = 0
+    /// 正在看：各行这时才画自己的时间。
+    private(set) var shown = false
+
+    func began() {
+        shown = true
+        FeatureUse.note("message_times")
+    }
+
+    func moved(_ pull: CGFloat) { shift = Self.give(pull) }
+
+    func ended() {
+        withAnimation(Motion.reduced ? nil : .spring(duration: 0.32, bounce: 0)) { shift = 0 } completion: { [self] in
+            if shift == 0 { shown = false }
+        }
+    }
+
+    /// 越拉越紧：手指走 50 点挪开 48，走 170 点挪开 90，到不了 100。左滑看时间和右滑回复是同一种手感。
+    static func give(_ pull: CGFloat) -> CGFloat { 100 * (1 - exp(-max(0, pull) / 75)) }
+}
+
+/// 整列消息跟着 `TimesPeek` 挪。
+struct TimesShift: ViewModifier {
+    func body(content: Content) -> some View { content.offset(x: -TimesPeek.shared.shift) }
+}
+
+/// 一条消息的时间，平时在屏幕右边外面。
+struct MessageTime: View {
+    let at: Date
+
+    var body: some View {
+        if TimesPeek.shared.shown {
+            Color.clear
+                .overlay(alignment: .trailing) {
+                    Text(verbatim: at.formatted(date: .omitted, time: .shortened))
+                        .font(.footnote).monospacedDigit().foregroundStyle(ChatColors.muted).lineLimit(1).fixedSize()
+                        .frame(width: 70, alignment: .trailing).offset(x: 94)
+                        .accessibilityIdentifier("messageTime")
+                }
+                // 比屏幕还高的回复，时间跟着露在屏幕上的那一段，不留在整条的正中间。
+                .visualEffect { label, row in
+                    label.offset(y: Self.middle(of: row.size.height, seen: row.bounds(of: .scrollView)) - row.size.height / 2)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+        }
+    }
+
+    /// 一行里看得见的那一段的正中间，从这行的顶上量。[seen] 是滚动区在这一行里的位置；顶栏和输入框盖住的不算。
+    nonisolated static func middle(of height: CGFloat, seen: CGRect?) -> CGFloat {
+        guard let seen else { return height / 2 }
+        let top = max(0, seen.minY + 130), bottom = min(height, seen.maxY - 110)
+        // 整行都在里面，或露出来的太少：还是这一行的正中间。
+        guard bottom - top > 20 else { return height / 2 }
+        return (top + bottom) / 2
     }
 }
 
@@ -226,8 +366,11 @@ struct PanelScrim: View {
     }
 }
 
-/// 聊天上的左右滑：右滑拉出侧栏，左滑拉出快捷面板；已打开时两个方向都归这块面板，
-/// 同一根手指可以来回拉，松手按速度或位置落位。
+/// 聊天里自己要用左右拖动的一块（直接在对话里用的应用）：手指落在上面时不拉出侧栏。
+@MainActor protocol TakesSwipes: UIView { var takesSwipes: Bool { get } }
+
+/// 聊天上的左右滑：右滑把对话推开、露出侧栏（气泡上的右滑是回复，见 `SwipeToReply`），左滑看每条的时间。
+/// 有面板开着时两个方向都归这块面板，同一根手指可以来回拉，松手按速度或位置落位。
 ///
 /// 手势挂在窗口上，只在没有弹层盖着时接触点。竖向为主的移动交给列表滚动；
 /// 手指下的横向滚动内容（代码块、表格）还能朝这个方向滚时让给它；开关、滑块、
@@ -240,8 +383,9 @@ struct SidePanelSwipe: UIViewRepresentable {
     let active: Bool
     /// 右滑能拉出侧栏。
     let drawer: Bool
-    /// 左滑能拉出快捷面板。
-    let quick: Bool
+    /// 左滑能看时间；正在回复某一条时，左右滑都没有。手势开始时才问，外壳不为它重画。
+    let times: () -> Bool
+    let replying: () -> Bool
     let drawerWidth: CGFloat
     let quickWidth: CGFloat
 
@@ -255,7 +399,8 @@ struct SidePanelSwipe: UIViewRepresentable {
 
     final class Surface: UIView, UIGestureRecognizerDelegate {
         var config: SidePanelSwipe?
-        private var owner: SidePanels.Side?
+        private enum Owner { case panel(SidePanels.Side), times }
+        private var owner: Owner?
         private var applied: CGFloat = 0
         /// 最近一次移动的时刻。手指停住再抬起时，系统报的仍是停住前的速度；
         /// 100ms 内没动过就当速度为零。
@@ -281,7 +426,7 @@ struct SidePanelSwipe: UIViewRepresentable {
             guard let config, config.active, window?.rootViewController?.presentedViewController == nil,
                   bounds.contains(touch.location(in: self)) else { return false }
             let panels = config.panels
-            guard config.drawer || config.quick || panels.drawerShown || panels.quickShown else { return false }
+            guard panels.drawerShown || panels.quickShown || !config.replying() else { return false }
             touchView = touch.view
             start = touch.location(in: self)
             return true
@@ -296,10 +441,10 @@ struct SidePanelSwipe: UIViewRepresentable {
             if move == .zero { move = pan.velocity(in: self) }
             guard abs(move.x) > abs(move.y), !touchIsOnControl else { return false }
             let panels = config.panels
-            if panels.drawerShown { owner = .drawer }
-            else if panels.quickShown { owner = .quick }
-            else if move.x > 0, config.drawer, !contentScrolls(right: true) { owner = .drawer }
-            else if move.x < 0, config.quick, !contentScrolls(right: false) { owner = .quick }
+            if panels.drawerShown { owner = .panel(.drawer) }
+            else if panels.quickShown { owner = .panel(.quick) }
+            else if move.x > 0, config.drawer, !contentScrolls(right: true) { owner = .panel(.drawer) }
+            else if move.x < 0, config.times(), !contentScrolls(right: false) { owner = .times }
             return owner != nil
         }
 
@@ -310,6 +455,7 @@ struct SidePanelSwipe: UIViewRepresentable {
             var view = touchView
             while let current = view {
                 if current is UIControl || current is UITextSelectionHandleView { return true }
+                if let own = current as? TakesSwipes, own.takesSwipes { return true }
                 if let text = current as? UITextView, text.isFirstResponder || text.selectedRange.length > 0 { return true }
                 view = current.superview
             }
@@ -333,64 +479,43 @@ struct SidePanelSwipe: UIViewRepresentable {
 
         @objc private func handle(_ pan: UIPanGestureRecognizer) {
             guard let config, let owner else { return }
-            let width = owner == .drawer ? config.drawerWidth : config.quickWidth
-            let sign: CGFloat = owner == .drawer ? 1 : -1
             let x = pan.location(in: self).x - start.x
+            guard case .panel(let side) = owner else { return peek(pan.state, pull: -x) }
+            let width = side == .drawer ? config.drawerWidth : config.quickWidth
+            let sign: CGFloat = side == .drawer ? 1 : -1
             switch pan.state {
             case .began:
-                config.panels.dragBegan(owner)
-                config.panels.dragMoved(owner, by: sign * x, width: width)
+                config.panels.dragBegan(side)
+                config.panels.dragMoved(side, by: sign * x, width: width)
                 applied = x
                 lastMove = CACurrentMediaTime()
             case .changed:
                 if x != applied { lastMove = CACurrentMediaTime() }
-                config.panels.dragMoved(owner, by: sign * (x - applied), width: width)
+                config.panels.dragMoved(side, by: sign * (x - applied), width: width)
                 applied = x
             case .ended:
                 let held = CACurrentMediaTime() - lastMove > 0.1
-                config.panels.dragEnded(owner, velocity: held ? 0 : sign * pan.velocity(in: self).x, width: width)
+                config.panels.dragEnded(side, velocity: held ? 0 : sign * pan.velocity(in: self).x, width: width)
                 self.owner = nil
             case .cancelled, .failed:
                 // 系统收走了手指（比如边缘手势）：没有「甩」，只看拉到了哪儿。
-                config.panels.dragEnded(owner, velocity: 0, width: width)
+                config.panels.dragEnded(side, velocity: 0, width: width)
                 self.owner = nil
             default:
                 break
             }
         }
-    }
-}
 
-/// 卡片：从它打开的页面由它展开，返回时缩回它（iOS 18 起；更早的系统是普通推入）。
-struct ZoomSource: ViewModifier {
-    let id: AnyHashable
-    let namespace: Namespace.ID
-    var cornerRadius: CGFloat = 18
-
-    func body(content: Content) -> some View {
-        if #available(iOS 18, *) {
-            content.matchedTransitionSource(id: id, in: namespace) { $0.clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)) }
-        } else {
-            content
+        private func peek(_ state: UIGestureRecognizer.State, pull: CGFloat) {
+            switch state {
+            case .began: TimesPeek.shared.began(); TimesPeek.shared.moved(pull)
+            case .changed: TimesPeek.shared.moved(pull)
+            case .ended, .cancelled, .failed: TimesPeek.shared.ended(); owner = nil
+            default: break
+            }
         }
     }
 }
-
-/// 推入的页面：`enabled` 时从同 id 的卡片展开。
-struct ZoomDestination: ViewModifier {
-    let id: AnyHashable
-    let namespace: Namespace.ID
-    let enabled: Bool
-
-    func body(content: Content) -> some View {
-        if #available(iOS 18, *), enabled, !Motion.reduced {
-            content.navigationTransition(.zoom(sourceID: id, in: namespace))
-        } else {
-            content
-        }
-    }
-}
-#endif
 
 /// 按压反馈：按住缩到 0.97，松手弹回并略微越过原大小。滚动列表里系统会先等一下
 /// 再显示按下，划过去不会闪。减弱动态效果时不缩放。
@@ -409,9 +534,8 @@ extension ButtonStyle where Self == PressableStyle {
     static var pressable: PressableStyle { PressableStyle() }
 }
 
-#if os(iOS)
 /// 滑进来的面板的底：移动时是不透明的面（移动中的模糊每帧都要重采样背后），停稳后
-/// 120ms 内透出毛玻璃。没有自定义壁纸时用；有壁纸时侧栏照旧铺壁纸。
+/// 120ms 内透出毛玻璃。
 struct SlidingGlass<S: Shape>: View {
     let panels: SidePanels
     let side: SidePanels.Side
@@ -431,4 +555,3 @@ struct SlidingGlass<S: Shape>: View {
         .allowsHitTesting(false)
     }
 }
-#endif

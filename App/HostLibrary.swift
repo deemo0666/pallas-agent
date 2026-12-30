@@ -1,51 +1,54 @@
 import CoreImage
 import SwiftUI
 import UniformTypeIdentifiers
-#if os(macOS)
-import AppKit
-#else
 import AVFoundation
 import PhotosUI
 import VisionKit
 
+/// The camera, reading QR codes while [on]; a code read stops it until it is on again.
 private struct PairScanner: UIViewControllerRepresentable {
+    let on: Bool
     let receive: (String) -> Void
     final class Delegate: NSObject, DataScannerViewControllerDelegate {
-        let receive: (String) -> Void
+        var receive: (String) -> Void
         init(_ receive: @escaping (String) -> Void) { self.receive = receive }
         func dataScanner(_ scanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems: [RecognizedItem]) {
             for case .barcode(let item) in addedItems {
-                if let value = item.payloadStringValue { scanner.stopScanning(); receive(value); break }
+                if let value = item.payloadStringValue { receive(value); break }
             }
         }
     }
     func makeCoordinator() -> Delegate { Delegate(receive) }
     func makeUIViewController(context: Context) -> DataScannerViewController {
-        let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])])
+        let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])], isGuidanceEnabled: false, isHighlightingEnabled: true)
         scanner.delegate = context.coordinator
         return scanner
     }
-    func updateUIViewController(_ scanner: DataScannerViewController, context: Context) { try? scanner.startScanning() }
+    func updateUIViewController(_ scanner: DataScannerViewController, context: Context) {
+        context.coordinator.receive = receive
+        if on { try? scanner.startScanning() } else { scanner.stopScanning() }
+    }
 }
-#endif
 
-/// What the chat is talking to now, for the card at the top of 我的电脑 (nil while on this phone).
+/// What the chat is talking to now, for the card at the top of 我的设备 / SSH 主机 (nil while on this phone).
 struct ActiveRemoteHost {
     let name: String
-    /// SSH: the host's address, for 「已连接 · SSH …」. A paired computer's status leaves it out.
+    /// SSH: the host's address, for 「已连接 · SSH …」. A paired Mac's status leaves it out.
     var address: String?
-    /// The computer was paired by its code, not set up as an SSH host.
+    /// The computer is a paired Mac, not a manual SSH host.
     var paired = false
     var connected = true
     /// Overrides the status line (连接中…, a failure).
     var status: String?
-    /// The saved SSH / paired computer (`HostProfile.id`).
+    /// The saved manual SSH host (`HostProfile.id`).
     var profileID: UUID?
+    /// The paired Mac's device id.
+    var peerID: String?
 
     var statusLine: String {
         if let status { return status }
         guard connected else { return String(localized: "未连接") }
-        guard !paired, let address, !address.isEmpty else { return String(localized: "已连接") }
+        guard !paired, peerID == nil, let address, !address.isEmpty else { return String(localized: "已连接") }
         return String(localized: "已连接 · SSH ") + address
     }
 }
@@ -122,9 +125,7 @@ extension View {
             }
             .padding()
             .presentationDetents([.medium, .large])
-            #if os(iOS)
             .presentationDragIndicator(.visible)
-            #endif
             .desktopSheet(width: 520, height: 285)
             .onDisappear { request.decide(false) }
         }
@@ -184,390 +185,140 @@ enum HostVault {
     }
 }
 
-/// 我的电脑: what the chat is using now, 已配对的电脑 with 连接电脑 (scan the computer's code), and
-/// what to do on the computer while there is none. SSH 主机 and the rest sit under 高级 at the foot.
-/// A paired computer is used in two ways: this phone's AI hands it tasks (nothing to do here), or
-/// the chat itself moves to the computer (`use`).
+/// 我的设备: on iOS full builds shows the unified devices list (Mac, iPhone, iPad) and scanner;
+/// on OpenCore shows SSH 主机.
 struct HostLibrary: View {
     let connected: (HostProfile, SSHTunnel) -> Void
     let active: ActiveRemoteHost?
     let switchToPhone: (() -> Void)?
     /// 由外壳推入：已经在根导航栈里，用系统的返回。
     let pushed: Bool
-    /// 高级 › 使用主机地址连接, when the shell offers it here.
-    let connectByAddress: (() -> Void)?
+    let scanned: (ScannedCode) -> Void
     let forgotten: (HostProfile) -> Void
 
     init(connected: @escaping (HostProfile, SSHTunnel) -> Void,
          active: ActiveRemoteHost? = nil, switchToPhone: (() -> Void)? = nil, pushed: Bool = false,
-         connectByAddress: (() -> Void)? = nil, forgotten: @escaping (HostProfile) -> Void = { _ in }) {
+         scanned: @escaping (ScannedCode) -> Void = { _ in }, forgotten: @escaping (HostProfile) -> Void = { _ in }) {
         self.connected = connected; self.active = active; self.switchToPhone = switchToPhone
-        self.pushed = pushed; self.connectByAddress = connectByAddress; self.forgotten = forgotten
-    }
-
-    /// A computer that was just paired, with the connection the pairing left open.
-    private struct Fresh: Identifiable {
-        let id = UUID()
-        let profile: HostProfile
-        let tunnel: SSHTunnel
+        self.pushed = pushed; self.scanned = scanned; self.forgotten = forgotten
     }
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        SSHHostsPage(connected: connected, active: active, switchToPhone: switchToPhone,
+                     pushed: pushed, forgotten: forgotten)
+    }
+
+}
+
+// MARK: - 手动 SSH 主机（设置 › 通用 › SSH 主机）
+
+struct SSHHostsPage: View {
+    let connected: (HostProfile, SSHTunnel) -> Void
+    let active: ActiveRemoteHost?
+    let switchToPhone: (() -> Void)?
+    let pushed: Bool
+    let forgotten: (HostProfile) -> Void
+
+    init(connected: @escaping (HostProfile, SSHTunnel) -> Void,
+         active: ActiveRemoteHost? = nil, switchToPhone: (() -> Void)? = nil, pushed: Bool = true,
+         forgotten: @escaping (HostProfile) -> Void = { _ in }) {
+        self.connected = connected; self.active = active; self.switchToPhone = switchToPhone
+        self.pushed = pushed; self.forgotten = forgotten
+    }
+
+    @Environment(\.dismiss) private var dismiss
     @AppStorage("hostProfiles") private var stored = Data()
     @AppStorage("restoreHost") private var restoreHost = true
-    #if os(iOS)
-    @AppStorage(EmbeddedEngine.enabledKey) private var engineEnabled = true
-    #else
-    @AppStorage(MacLocalEngine.enabledKey) private var engineEnabled = true
-    #endif
     @State private var editing: HostProfile?
-    @State private var pairing = false
-    @State private var removing: HostProfile?
-    /// The paired computer whose row was tapped: asks which of the two ways to use it.
-    @State private var choosing: HostProfile?
-    /// A paired computer's page: what this device lets it do, and what to do with it.
-    @State private var detail: HostProfile?
-    @State private var fresh: Fresh?
-    /// Held until the scanner has closed, so the question that follows is not lost under it.
-    @State private var arriving: Fresh?
-    /// nil follows the saved hosts: open when there is an SSH host.
-    @State private var advancedOpen: Bool?
     @State private var connecting: UUID?
     @State private var connectionTask: Task<Void, Never>?
     @State private var connectionError: HostError?
     @State private var issue: String?
     @State private var prompt: HostKeyPrompt?
     @State private var launchPrompt: SSHLaunchPrompt?
-    /// Computers on this network that publish the pairing plugin and are not paired with this phone yet.
-    @State private var nearby: [PallasHost] = []
-    /// iOS refused the search for nearby computers: 本地网络 is off for this app.
-    @State private var networkDenied = false
-    private var hosts: [HostProfile] { HostProfileCache.decode(stored) }
-    private var pairedHosts: [HostProfile] { hosts.filter { $0.kind == .paired } }
-    private var sshHosts: [HostProfile] { hosts.filter { $0.kind == .ssh } }
-    private var unpaired: [PallasHost] {
-        let pins = Set(pairedHosts.map(\.fingerprint))
-        return nearby.filter { !pins.contains($0.pin) }
-    }
-    /// The embedded engine can delegate a task without moving the conversation.
-    private var localUsable: Bool {
-        #if os(iOS)
-        EmbeddedEngine.available && engineEnabled
-        #else
-        MacLocalEngine.bundledRuntime != nil && engineEnabled
-        #endif
-    }
-    private var showsAdvanced: Bool { advancedOpen ?? !sshHosts.isEmpty }
-    private var showsSSH: Bool {
-        #if os(iOS)
-        showsAdvanced
-        #else
-        !sshHosts.isEmpty
-        #endif
-    }
-    private var showsRestore: Bool {
-        #if os(iOS)
-        showsAdvanced && !hosts.isEmpty
-        #else
-        !hosts.isEmpty
-        #endif
-    }
 
-    /// What to do on the computer before it can show a code. Only what holds today is written here.
-    private static var computerSteps: [String] {
-        [String(localized: "在电脑上打开「连接 Pallas Agent」页面"),
-         String(localized: "点「生成配对码」"),
-         String(localized: "在这台设备上点「扫码连接」")]
-    }
+    private var sshHosts: [HostProfile] { HostProfileCache.decode(stored).filter { $0.kind == .ssh } }
 
     var body: some View {
         if pushed { page } else { NavigationStack { page } }
     }
 
     private var page: some View {
-        VStack(spacing: 0) {
-            #if os(macOS)
-            HStack {
-                Button("连接电脑", systemImage: "qrcode.viewfinder") { pairing = true }
-                    .accessibilityIdentifier("scanPairCode")
-                Button("添加 SSH 主机", systemImage: "plus") { editing = HostProfile() }
-                    .accessibilityIdentifier("addSSHHost")
-                if let connectByAddress {
-                    Button("使用主机地址连接", systemImage: "link", action: connectByAddress)
-                        .accessibilityIdentifier("connectByAddress")
-                }
-                Spacer(minLength: 0)
-            }.padding(16)
-            #endif
-            List {
-                if let active { activeCard(active) }
-                if let issue { Text(issue).font(.footnote).foregroundStyle(DrawerPalette.danger).listRowBackground(ChatColors.chip) }
-                if networkDenied {
+        List {
+            if let active, active.profileID != nil { activeCard(active) }
+            if let issue { Text(issue).font(.footnote).foregroundStyle(DrawerPalette.danger).listRowBackground(ChatColors.chip) }
+            Section {
+                ForEach(sshHosts) { profile in
                     HStack(spacing: 12) {
-                        Text("没有本地网络权限，找不到附近的电脑").font(.callout).foregroundStyle(DrawerPalette.danger)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 8)
-                        Button("打开设置") {
-                            #if os(macOS)
-                            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.systempreferences") {
-                                NSWorkspace.shared.open(url)
-                            }
-                            #else
-                            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
-                            #endif
-                        }
-                            .buttonStyle(.borderless).font(.subheadline.weight(.semibold))
-                    }.listRowBackground(ChatColors.chip).accessibilityIdentifier("localNetworkDenied")
-                }
-                #if os(iOS)
-                Section {
-                    Button { pairing = true } label: {
-                        settingsRow("qrcode.viewfinder", String(localized: "扫码连接"))
-                    }.accessibilityIdentifier("scanPairCode")
-                }.listRowBackground(ChatColors.chip)
-                #endif
-                Section {
-                    ForEach(pairedHosts) { profile in
-                        HStack(spacing: 12) {
-                            Button { tapped(profile) } label: { hostRow(profile, symbol: "desktopcomputer") }.buttonStyle(.plain)
-                            Button { removing = profile } label: { Image(systemName: "trash").foregroundStyle(ChatColors.muted) }
-                                .buttonStyle(.borderless).accessibilityLabel("删除这台电脑")
-                        }
+                        Button { use(profile) } label: { hostRow(profile) }.buttonStyle(.plain)
+                        Button { editing = profile } label: { Image(systemName: "gearshape").foregroundStyle(ChatColors.muted) }
+                            .buttonStyle(.borderless).accessibilityLabel("编辑")
                     }
-                    ForEach(unpaired) { host in
-                        Button { pairing = true } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: "desktopcomputer").foregroundStyle(ChatColors.muted).frame(width: 28)
-                                Text(verbatim: host.name).foregroundStyle(ChatColors.ink).lineLimit(1)
-                                Spacer(minLength: 4)
-                                Label("扫码连接", systemImage: "qrcode.viewfinder").font(.subheadline).foregroundStyle(.tint)
-                            }.contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityIdentifier("nearbyHost")
-                    }
-                } header: {
-                    #if os(iOS)
-                    if !pairedHosts.isEmpty || !unpaired.isEmpty { Text("电脑") }
-                    #else
-                    if !pairedHosts.isEmpty { Text("已配对的电脑") }
-                    #endif
-                }.listRowBackground(ChatColors.chip)
-                #if os(iOS)
-                // First time only: once any computer, phone or iPad is paired, the steps are not needed here.
-                let firstTime = pairedHosts.isEmpty
-                if firstTime {
-                    Section {
-                        ForEach(Array(Self.computerSteps.enumerated()), id: \.offset) { index, step in
-                            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                                Text(verbatim: String(index + 1)).font(.subheadline.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(ChatColors.muted).frame(width: 28)
-                                Text(step).foregroundStyle(ChatColors.ink).fixedSize(horizontal: false, vertical: true)
-                            }.accessibilityElement(children: .combine)
-                        }
-                    } header: { Text("电脑上要做的事") }.listRowBackground(ChatColors.chip)
                 }
+                Button { editing = HostProfile() } label: {
+                    settingsRow("plus", String(localized: "添加 SSH 主机"))
+                }.accessibilityIdentifier("addSSHHost")
+            }.listRowBackground(ChatColors.chip)
+            if !sshHosts.isEmpty {
                 Section {
-                    Button { withAnimation { advancedOpen = !showsAdvanced } } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "slider.horizontal.3").font(.system(size: 16, weight: .medium)).foregroundStyle(ChatColors.muted).frame(width: 28)
-                            Text("高级").foregroundStyle(ChatColors.ink)
-                            Spacer(minLength: 0)
-                            Image(systemName: showsAdvanced ? "chevron.up" : "chevron.down").font(.footnote.weight(.semibold))
-                                .foregroundStyle(ChatColors.muted)
-                        }.contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityIdentifier("hostAdvanced")
-                        .accessibilityValue(showsAdvanced ? String(localized: "已展开") : String(localized: "已收起"))
+                    Toggle("启动时连接上次使用的设备", isOn: $restoreHost)
                 }.listRowBackground(ChatColors.chip)
-                #endif
-                if showsSSH {
-                    Section {
-                        ForEach(sshHosts) { profile in
-                            HStack(spacing: 12) {
-                                Button { use(profile) } label: { hostRow(profile, symbol: "terminal") }.buttonStyle(.plain)
-                                Button { editing = profile } label: { Image(systemName: "gearshape").foregroundStyle(ChatColors.muted) }
-                                    .buttonStyle(.borderless).accessibilityLabel("编辑")
-                            }
-                        }
-                        #if os(iOS)
-                        Button { editing = HostProfile() } label: {
-                            settingsRow("plus", String(localized: "添加 SSH 主机"))
-                        }.accessibilityIdentifier("addSSHHost")
-                        if let connectByAddress {
-                            Button { connectByAddress() } label: {
-                                settingsRow("link", String(localized: "使用主机地址连接"))
-                            }.accessibilityIdentifier("connectByAddress")
-                        }
-                        #endif
-                    } header: { Text("SSH 主机") }.listRowBackground(ChatColors.chip)
-                }
-                if showsRestore {
-                    Section {
-                        Toggle("启动时连接上次使用的设备", isOn: $restoreHost)
-                    }.listRowBackground(ChatColors.chip)
-                }
             }
         }
-            .foregroundStyle(ChatColors.ink)
-            .scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
-            .disabled(connecting != nil)
-            .overlay {
-                if connecting != nil {
-                    VStack(spacing: 16) {
-                        ProgressView().controlSize(.large)
-                        Button("取消", role: .cancel) { cancelConnection() }
-                    }.padding().background(ChatColors.panel, in: RoundedRectangle(cornerRadius: 16))
-                }
-            }
-            #if os(iOS)
-            .navigationTitle("我的设备")
-            #else
-            .navigationTitle("我的电脑")
-            #endif
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.large)
-            #endif
-            .toolbar {
-                if !pushed {
-                    ToolbarItem(placement: .confirmationAction) { Button("完成") { cancelConnection(); dismiss() } }
-                }
-            }
-            .navigationDestination(item: $editing) { profile in
-                SSHHostForm(profile: profile) { saved, isNew in
-                    editing = nil
-                    if isNew && active == nil, let saved { use(saved) }
-                    if saved == nil { forgotten(profile) }
-                }
-            }
-            #if os(macOS)
-            .sheet(isPresented: $pairing, onDismiss: pairDismissed) { pairView }
-            #else
-            .fullScreenCover(isPresented: $pairing, onDismiss: pairDismissed) { pairView }
-            #endif
-            .alert(Text("已连上「\(fresh?.profile.name ?? "")」"),
-                   isPresented: Binding(get: { fresh != nil }, set: { if !$0 { fresh = nil } }), presenting: fresh) { item in
-                #if os(macOS)
-                Button("留在本机，让 AI 指挥这台电脑") {
-                    discardFresh(item)
-                    stayOnLocalDevice()
-                }
-                #endif
-                Button("把对话切到这台电脑") {
-                    fresh = nil
-                    connected(item.profile, item.tunnel)
-                    dismiss()
-                }
-                Button("好", role: .cancel) { discardFresh(item) }
-            } message: { _ in
-                #if os(iOS)
-                Text("回到对话，直接说要这台电脑做什么。")
-                #endif
-            }
-            .confirmationDialog(choosing.map(Self.title) ?? "", isPresented: Binding(get: { choosing != nil }, set: { if !$0 { choosing = nil } }),
-                                titleVisibility: .visible, presenting: choosing) { profile in
-                Button("留在本机，让 AI 指挥这台电脑") { stayOnLocalDevice() }
-                Button("把对话切到这台电脑") { use(profile) }
-                Button("取消", role: .cancel) {}
-            }
-            .alert("删除「\(removing.map(Self.title) ?? "")」？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { profile in
-                Button("取消", role: .cancel) {}
-                Button("删除", role: .destructive) { forget(profile) }
-            } message: { profile in
-                #if os(macOS)
-                Text("删除本机上的连接记录和凭据。远程对话会保留。")
-                #else
-                profile.kind == .paired ? Text("手机不再连接这台电脑，电脑上的对话保留。")
-                    : Text("删除手机上的主机设置、密码和私钥，主机上的对话保留。")
-                #endif
-            }
-            .hostKeyPrompt($prompt)
-            .sshLaunchPrompt($launchPrompt)
-            .remoteConnectionAlert($connectionError)
-        .onDisappear {
-            cancelConnection()
-            if let fresh { discardFresh(fresh) }
-            if let arriving {
-                self.arriving = nil
-                Task { await arriving.tunnel.close() }
+        .foregroundStyle(ChatColors.ink)
+        .scrollContentBackground(.hidden).background(ChatColors.page.ignoresSafeArea())
+        .disabled(connecting != nil)
+        .overlay {
+            if connecting != nil {
+                VStack(spacing: 16) {
+                    ProgressView().controlSize(.large)
+                    Button("取消", role: .cancel) { cancelConnection() }
+                }.padding().background(ChatColors.chip, in: RoundedRectangle(cornerRadius: 16))
             }
         }
+        .navigationTitle("SSH 主机")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            if !pushed {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { cancelConnection(); dismiss() } }
+            }
+        }
+        .navigationDestination(item: $editing) { profile in
+            SSHHostForm(profile: profile) { saved, isNew in
+                editing = nil
+                if isNew && active == nil, let saved { use(saved) }
+                if saved == nil { forgotten(profile) }
+            }
+        }
+        .hostKeyPrompt($prompt)
+        .sshLaunchPrompt($launchPrompt)
+        .remoteConnectionAlert($connectionError)
+        .onDisappear { cancelConnection() }
         .desktopSheet(width: 660, height: 480)
-        .task {
-            // Looks again every few seconds while the page is open: computers come and go.
-            while !Task.isCancelled {
-                let found = await PallasHostFinder.look()
-                if !Task.isCancelled {
-                    if found.hosts != nearby { withAnimation { nearby = found.hosts } }
-                    if found.denied != networkDenied { networkDenied = found.denied }
-                }
-                try? await Task.sleep(for: .seconds(4))
-            }
-        }
-    }
-
-    private var pairView: some View {
-        LanPairPage { profile, tunnel in
-            #if os(iOS)
-            EmbeddedEngine.shared.macHostsChanged()
-            if !localUsable { connected(profile, tunnel); dismiss(); pairing = false; return }
-            #endif
-            arriving = Fresh(profile: profile, tunnel: tunnel)
-            pairing = false
-        }
-    }
-
-    private func pairDismissed() {
-        guard let arriving else { return }
-        self.arriving = nil
-        if localUsable { fresh = arriving }
-        else { connected(arriving.profile, arriving.tunnel); dismiss() }
-    }
-
-    private func discardFresh(_ item: Fresh) {
-        fresh = nil
-        Task { await item.tunnel.close() }
-    }
-
-    private static func title(_ profile: HostProfile) -> String { profile.name.isEmpty ? profile.address : profile.name }
-
-    /// A paired computer can take tasks from the local engine or host the conversation itself.
-    private func tapped(_ profile: HostProfile) {
-        if localUsable { choosing = profile } else { use(profile) }
-    }
-
-    private func stayOnLocalDevice() {
-        switchToPhone?()
-        dismiss()
     }
 
     private func activeCard(_ active: ActiveRemoteHost) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: isPaired(active) ? "desktopcomputer" : "terminal")
-                .foregroundStyle(ChatColors.adaptive(0x337e72, 0x92cbb8))
-                .frame(width: 40, height: 40).background(Color.teal.opacity(0.18), in: Circle())
-            VStack(alignment: .leading, spacing: 3) {
-                Text("对话正在「\(active.name)」上").font(.headline).lineLimit(1)
-                HStack(spacing: 6) {
-                    Circle().fill(active.connected ? Color(red: 0.48, green: 0.76, blue: 0.64) : ChatColors.muted).frame(width: 7, height: 7)
-                    Text(statusLine(active)).font(.caption).foregroundStyle(ChatColors.muted).lineLimit(1)
+        Section {
+            HStack(spacing: 12) {
+                Image(systemName: "terminal")
+                    .foregroundStyle(ChatColors.adaptive(0x337e72, 0x92cbb8))
+                    .frame(width: 40, height: 40).background(Color.teal.opacity(0.18), in: Circle())
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("对话正在「\(active.name)」上").font(.headline).lineLimit(1)
+                    HStack(spacing: 6) {
+                        Circle().fill(active.connected ? Color(red: 0.48, green: 0.76, blue: 0.64) : ChatColors.muted).frame(width: 7, height: 7)
+                        Text(active.statusLine).font(.caption).foregroundStyle(ChatColors.muted).lineLimit(1)
+                    }
                 }
-            }
-            Spacer(minLength: 4)
-            if let switchToPhone {
-                Button("切回本机") { switchToPhone(); dismiss() }.buttonStyle(.borderless).font(.subheadline.weight(.medium))
-                    .accessibilityIdentifier("switchToPhone")
-            }
-        }.padding(.vertical, 6).listRowBackground(ChatColors.chip).accessibilityElement(children: .contain)
-    }
-
-    /// A paired computer's status says nothing of the SSH underneath.
-    private func statusLine(_ active: ActiveRemoteHost) -> String {
-        var shown = active
-        shown.paired = isPaired(active)
-        return shown.statusLine
-    }
-
-    private func isPaired(_ active: ActiveRemoteHost) -> Bool {
-        active.paired || hosts.contains { $0.id == active.profileID && $0.kind == .paired }
+                Spacer(minLength: 4)
+                if let switchToPhone {
+                    Button("切回本机") { switchToPhone(); dismiss() }.buttonStyle(.borderless).font(.subheadline.weight(.medium))
+                        .accessibilityIdentifier("switchToPhone")
+                }
+            }.padding(.vertical, 6).accessibilityElement(children: .contain)
+        }.listRowBackground(ChatColors.chip)
     }
 
     private func settingsRow(_ symbol: String, _ title: String) -> some View {
@@ -578,16 +329,13 @@ struct HostLibrary: View {
         }.contentShape(Rectangle())
     }
 
-    private func hostRow(_ profile: HostProfile, symbol: String) -> some View {
+    private func hostRow(_ profile: HostProfile) -> some View {
         let current = active?.profileID == profile.id
         return HStack(spacing: 12) {
-            Image(systemName: symbol).foregroundStyle(ChatColors.muted).frame(width: 28)
+            Image(systemName: "terminal").foregroundStyle(ChatColors.muted).frame(width: 28)
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: Self.title(profile)).foregroundStyle(ChatColors.ink).lineLimit(1)
-                // An SSH host is told apart by its address; a paired computer by its name alone.
-                if profile.kind == .ssh {
-                    Text(verbatim: profile.address).font(.caption).foregroundStyle(ChatColors.muted).lineLimit(1)
-                }
+                Text(verbatim: profile.name.isEmpty ? profile.address : profile.name).foregroundStyle(ChatColors.ink).lineLimit(1)
+                Text(verbatim: profile.address).font(.caption).foregroundStyle(ChatColors.muted).lineLimit(1)
             }
             Spacer(minLength: 4)
             if current, let active {
@@ -599,7 +347,6 @@ struct HostLibrary: View {
         }.contentShape(Rectangle()).accessibilityElement(children: .combine).accessibilityAddTraits(current ? .isSelected : [])
     }
 
-    /// Makes [profile] the active host; first reads and confirms its key when it has none yet.
     private func use(_ profile: HostProfile) {
         if active?.profileID == profile.id, active?.connected == true { dismiss(); return }
         guard connecting == nil else { return }
@@ -627,17 +374,6 @@ struct HostLibrary: View {
         prompt = nil
         launchPrompt?.decide(false)
         launchPrompt = nil
-    }
-
-    private func forget(_ profile: HostProfile) {
-        do {
-            var copy = stored
-            try HostVault.forget(profile, from: &copy)
-            stored = copy
-            SSHReports.shared.forget(profile.id)
-            forgotten(profile)
-        }
-        catch { issue = error.localizedDescription }
     }
 }
 
@@ -718,7 +454,7 @@ struct SSHHostForm: View {
     }
 
     var body: some View {
-        Form {
+        SettingsForm {
             Section("基本信息") {
                 LabeledContent("名称") { TextField("比如：电脑、家里的 Mac", text: $config.name).multilineTextAlignment(.trailing) }
                 field(.host) {
@@ -827,7 +563,6 @@ struct SSHHostForm: View {
         }
         .disabled(testing)
         .noAutomaticCapitalization().autocorrectionDisabled()
-        .scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
         .safeAreaInset(edge: .top) {
             if let formError { Text(formError).font(.callout).foregroundStyle(DrawerPalette.danger).padding(8).background(.regularMaterial) }
         }
@@ -852,9 +587,7 @@ struct SSHHostForm: View {
             do {
                 let url = try picked.get()
                 let access = url.startAccessingSecurityScopedResource()
-                #if os(iOS)
                 guard access else { throw HostError(String(localized: "无法读取私钥文件。")) }
-                #endif
                 defer { if access { url.stopAccessingSecurityScopedResource() } }
                 let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? .max
                 guard size <= 256 * 1024 else { throw HostError(String(localized: "无法读取私钥文件。")) }
@@ -871,11 +604,7 @@ struct SSHHostForm: View {
                 catch { formError = error.localizedDescription }
             }
         } message: {
-            #if os(macOS)
-            Text("删除本机上的连接记录和凭据。远程对话会保留。")
-            #else
             Text("删除手机上的主机设置、密码和私钥，主机上的对话保留。")
-            #endif
         }
         .hostKeyPrompt($prompt)
         .sshLaunchPrompt($launchPrompt)
@@ -997,223 +726,154 @@ struct SSHHostForm: View {
 
 }
 
-// MARK: - 扫码连接电脑
+// MARK: - 全局扫一扫（设备配对、插件分享、我的二维码合一）
 
-struct HostPairingCode {
-    let address: String
-    let port: Int
-    let pin: String
-    let invite: String
-    let name: String
-    let alternates: [String]
+/// What a code leads to besides pairing: the shell opens it once the scanner is off the screen.
+enum ScannedCode {
+    case plugin(PluginAddRequest), replay(ReplayLink)
 
-    static func accepts(_ url: URL) -> Bool {
-        url.scheme?.lowercased() == "dshlocal" && url.host?.lowercased() == "lan" && url.path == "/pair"
-    }
+    /// A code that pairs devices, today's or the one the computer plugin showed until 12-10.
+    static func pairs(_ url: URL) -> Bool { url.scheme == "dshlocal" && url.host == "peer" && url.path == "/pair" || outdated(url) }
+    static func outdated(_ url: URL) -> Bool { url.scheme == "dshlocal" && url.host == "lan" && url.path == "/pair" }
 
-    static func parse(_ text: String) -> Self? {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.utf8.count <= 4_096, let url = URL(string: text), accepts(url),
-              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              parts.user == nil, parts.password == nil, parts.port == nil, parts.query == nil,
-              let fragment = parts.percentEncodedFragment,
-              let fields = URLComponents(string: "https://localhost?" + fragment.replacingOccurrences(of: "+", with: "%20")),
-              fields.fragment == nil,
-              let items = fields.queryItems, Set(items.map(\.name)).count == items.count else { return nil }
-        let values = Dictionary(uniqueKeysWithValues: items.map { ($0.name, $0.value ?? "") })
-        guard values["v"] == "1", let address = values["host"], PairedReach.valid([address]) == [address],
-              let value = values["port"], let port = Int(value), (1...65535).contains(port),
-              let invite = values["invite"], invite.range(of: #"^[A-Za-z0-9_-]{16,128}$"#, options: .regularExpression) != nil,
-              let fingerprint = values["pin"] else { return nil }
-        let pin = digest(fingerprint)
-        guard pin.utf8.count == 43, Data(base64Encoded: pin + "=")?.count == 32 else { return nil }
-        let alternates = PairedReach.valid((values["alt"] ?? "").split(separator: ",").prefix(16).map(String.init))
-        let name = values["name"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return Self(address: address, port: port, pin: pin, invite: invite, name: name.isEmpty ? address : String(name.prefix(120)),
-                    alternates: alternates.filter { $0 != address })
-    }
-
-    private static func digest(_ fingerprint: String) -> String {
-        fingerprint.hasPrefix("SHA256:") ? String(fingerprint.dropFirst(7)) : fingerprint
-    }
-
-    @MainActor
-    func connect(among hosts: [HostProfile]) async throws -> (profile: HostProfile, secret: String, tunnel: SSHTunnel) {
-        let saved = hosts.first { $0.kind == .paired && Self.digest($0.fingerprint) == pin }
-        var config = saved ?? HostProfile()
-        var secret = try saved.map { try Vault.read($0.id.uuidString) } ?? ""
-        if secret.isEmpty {
-            let identity = SSHTunnel.identity()
-            secret = identity.secret
-            config.username = identity.username
-        }
-        config.kind = .paired
-        config.fingerprint = pin
-        config.address = address
-        config.port = port
-        config.name = name
-        config.alternateAddress = nil
-        config.alternateAddresses = alternates.isEmpty ? nil : alternates
-        let tunnel = try await SSHTunnel.open(config, secret: secret, passphrase: "", token: "", invite: invite)
-        do {
-            let harness = try Harness(address: tunnel.address)
-            defer { harness.close() }
-            try await harness.authenticate(token: tunnel.token, timeout: 10)
-            try Task.checkCancellation()
-            if let first = tunnel.reportedAddresses.first {
-                config.address = first
-                let others = Array(tunnel.reportedAddresses.dropFirst())
-                config.alternateAddresses = others.isEmpty ? nil : others
-            }
-            return (config, secret, tunnel)
-        } catch {
-            await tunnel.close()
-            throw error
-        }
+    init?(_ code: String) {
+        let url = URL(string: code)
+        if let link = url.flatMap(ReplayLink.init) { self = .replay(link); return }
+        guard let found = PluginShareCode.find(code) else { return nil }
+        self = .plugin(PluginAddRequest(input: .found(found)))
     }
 }
 
-/// Opens the scanner at once; a `dshlocal://lan/pair` code pairs, saves the
-/// computer and switches to it.
-struct LanPairPage: View {
-    /// A code that arrived as a link (the system camera opened it): paired at once, no scanner.
+/// Unified QR scanner: pairs with a device (`dshlocal://peer/pair`), takes AI call setup links, and hands room
+/// invitations, shared conversations and plugins to [found]; includes an inline「我的二维码」switcher so either device can
+/// open the scanner.
+struct UnifiedScannerSheet: View {
+    /// A link that arrived from the system camera (`onOpenURL`): handled immediately without opening the camera.
     var code: String? = nil
-    let paired: (HostProfile, SSHTunnel) -> Void
+    let found: (ScannedCode) -> Void
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("hostProfiles") private var stored = Data()
+    @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @State private var working = false
     @State private var pairTask: Task<Void, Never>?
     @State private var error: String?
     @State private var link = ""
-    #if os(macOS)
-    @State private var pickingImage = false
-    @State private var showingCamera = false
-    #else
-    @State private var scanning = true
+    @State private var pasting = false
+    @State private var picking = false
     @State private var photo: PhotosPickerItem?
-    @Environment(\.openURL) private var openURL
-    @Environment(\.scenePhase) private var scenePhase
-    /// Read again when the person answers the camera question or comes back from 设置.
     @State private var camera = AVCaptureDevice.authorizationStatus(for: .video)
-    private var scannerReady: Bool { DataScannerViewController.isSupported && DataScannerViewController.isAvailable }
-    private var cameraRefused: Bool { camera == .denied || camera == .restricted }
-    #endif
-    private static var notACode: String { String(localized: "这不是配对码。请扫电脑或另一台手机、iPad 上显示的二维码。") }
-    #if os(iOS)
-    /// A phone or iPad that just paired by its code.
-    @State private var pairedDevice: String?
-    #endif
-    private var hosts: [HostProfile] { (try? JSONDecoder().decode([HostProfile].self, from: stored)) ?? [] }
+    @FocusState private var typing: Bool
+    private static var unrecognized: String { String(localized: "无法识别这个二维码。") }
+
+    private var ready: Bool { DataScannerViewController.isSupported && camera == .authorized }
+    private var refused: Bool { camera == .denied || camera == .restricted }
+    /// Nothing over the picture: a code held in front of the camera is read.
+    private var looking: Bool { !working && !pasting && error == nil }
 
     var body: some View {
-        NavigationStack {
-            Group {
-            #if os(macOS)
-            Form {
-                SecureField("配对链接", text: $link).accessibilityIdentifier("pairLink")
-                    .onSubmit { handle(link) }.disabled(working)
-                Button("读取配对链接") { handle(link) }.disabled(working || link.isEmpty)
-                    .accessibilityIdentifier("readPairLink")
-                Button("选择二维码图片", systemImage: "photo") { pickingImage = true }.disabled(working)
-                Button("扫码连接", systemImage: "qrcode.viewfinder") { showingCamera = true }.disabled(working)
-                if working { ProgressView("连接中…") }
-                if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if ready, scenePhase == .active { PairScanner(on: looking) { handle($0) }.ignoresSafeArea() }
+            if looking, ready {
+                RoundedRectangle(cornerRadius: 36, style: .continuous).strokeBorder(.white.opacity(0.9), lineWidth: 3)
+                    .frame(width: 250, height: 250).accessibilityHidden(true).transition(.opacity)
             }
-            .formStyle(.grouped)
-            .fileImporter(isPresented: $pickingImage, allowedContentTypes: [.image]) { result in
-                do {
-                    let url = try result.get()
-                    let access = url.startAccessingSecurityScopedResource()
-                    defer { if access { url.stopAccessingSecurityScopedResource() } }
-                    let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? .max
-                    guard size <= 20 * 1024 * 1024, let code = Self.decodeQR(try Data(contentsOf: url, options: .mappedIfSafe)) else {
-                        error = Self.notACode
-                        return
-                    }
-                    handle(code)
-                } catch { if (error as NSError).code != NSUserCancelledError { self.error = Self.notACode } }
-            }
-            .sheet(isPresented: $showingCamera) {
-                MacPairingCameraSheet { code in showingCamera = false; handle(code) }
-            }
-            #else
-            ZStack {
-                if scannerReady && scanning && !working && error == nil {
-                    PairScanner { code in handle(code) }.ignoresSafeArea()
-                    VStack {
-                        Spacer()
-                        photoButton.prominentButton().padding(.top, 12)
-                        Button("读取配对链接") { scanning = false }
-                            .prominentButton().padding(.bottom, 28)
-                    }
-                } else {
-                    VStack(spacing: 14) {
-                        Spacer()
-                        if working { ProgressView() }
-                        else {
-                            Text(error ?? (cameraRefused ? String(localized: "没有相机权限，扫不了码") : String(localized: "这台设备扫不了码，可以选一张配对码的图片")))
-                                .multilineTextAlignment(.center).padding(.horizontal, 24)
-                            if scannerReady { Button("重试") { error = nil; scanning = true } }
-                            else if cameraRefused {
-                                Button("打开设置") { if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) } }
-                                    .prominentButton().accessibilityIdentifier("cameraOpenSettings")
-                            }
-                            photoButton
-                            if !scanning || !scannerReady || error != nil {
-                                SecureField("配对链接", text: $link).textFieldStyle(.roundedBorder).padding(.horizontal, 32)
-                                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                                Button("读取配对链接") { handle(link) }.disabled(link.isEmpty)
-                            }
-                        }
-                        Spacer()
-                    }.foregroundStyle(ChatColors.ink).frame(maxWidth: .infinity).background(ChatColors.canvas.ignoresSafeArea())
+            VStack(spacing: 0) {
+                HStack {
+                    key("xmark", String(localized: "关闭")) { pairTask?.cancel(); dismiss() }
+                    Spacer()
+                    if !working { key(pasting ? "qrcode.viewfinder" : "link", pasting ? String(localized: "扫码") : String(localized: "粘贴链接")) { error = nil; pasting.toggle(); typing = pasting } }
                 }
-            }
-            .onChange(of: photo) { _, item in
-                guard let item else { return }
-                photo = nil
-                Task {
-                    guard let data = try? await item.loadTransferable(type: Data.self), let code = Self.decodeQR(data) else {
-                        error = Self.notACode; return
-                    }
-                    handle(code)
-                }
-            }
-            #endif
-            }
-            .navigationTitle("扫码连接").inlineNavigationTitle()
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { pairTask?.cancel(); dismiss() } } }
+                Spacer(minLength: 0)
+                Group {
+                    if looking, ready || camera == .notDetermined { ways } else { card }
+                }.frame(maxWidth: 480)
+            }.padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 12)
         }
-        .desktopSheet(width: 510, height: 330)
+        .animation(Motion.arrive, value: looking)
+        .photosPicker(isPresented: $picking, selection: $photo, matching: .images)
+        .onChange(of: photo) { _, item in
+            guard let item else { return }
+            photo = nil
+            Task {
+                guard let data = try? await item.loadTransferable(type: Data.self), let decoded = Self.decodeQR(data) else { pasting = false; error = Self.unrecognized; return }
+                handle(decoded)
+            }
+        }
+        .statusBarHidden(false)
         .onAppear {
             guard let code, pairTask == nil else { return }
-            #if os(macOS)
-            link = code
-            #else
             handle(code)
-            #endif
         }
         .onDisappear { pairTask?.cancel() }
-        #if os(iOS)
         .task(id: scenePhase) {
             guard scenePhase == .active, code == nil else { return }
-            if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined { _ = await AVCaptureDevice.requestAccess(for: .video) }
+            if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
+                _ = await AVCaptureDevice.requestAccess(for: .video)
+            }
             camera = AVCaptureDevice.authorizationStatus(for: .video)
         }
-        .remoteConnectionAlert(Binding(get: { error.map { HostError(String(localized: "没有连上"), detail: $0) } },
-                                       set: { if $0 == nil { error = nil } }))
-        .alert(String(localized: "已和「\(pairedDevice ?? "")」配对"), isPresented: Binding(get: { pairedDevice != nil }, set: { if !$0 { pairedDevice = nil } })) {
-            // Closing the page while the alert is still going away is ignored; wait for it.
-            Button("好") { Task { try? await Task.sleep(for: .milliseconds(350)); dismiss() } }
-        }
-        #endif
     }
 
-    #if os(iOS)
-    private var photoButton: some View {
-        PhotosPicker(selection: $photo, matching: .images) { Label("选择二维码图片", systemImage: "photo") }.disabled(working)
+    /// A round key over the picture.
+    private func key(_ symbol: String, _ label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 17, weight: .medium)).foregroundStyle(.white)
+                .frame(width: 44, height: 44).background(.ultraThinMaterial, in: Circle())
+        }.buttonStyle(.pressable).environment(\.colorScheme, .dark).accessibilityLabel(label)
     }
-    #endif
+
+    /// Other ways than the camera, at the thumb.
+    private var ways: some View {
+        HStack(spacing: 10) {
+            way(String(localized: "相册"), "photo", id: "scannerPhoto") { picking = true }
+        }.transition(.opacity)
+    }
+
+    private func way(_ label: String, _ symbol: String, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(label, systemImage: symbol).font(.callout.weight(.semibold)).foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.8)
+                .padding(.horizontal, 18).padding(.vertical, 6).frame(maxWidth: .infinity, minHeight: 50)
+                .background(.ultraThinMaterial, in: Capsule())
+        }.buttonStyle(.pressable).environment(\.colorScheme, .dark).accessibilityIdentifier(id)
+    }
+
+    /// Over the picture, as the app's own sheets: connecting, a link to paste, what went wrong, or a camera that cannot be used.
+    private var card: some View {
+        VStack(spacing: 14) {
+            if working {
+                ProgressView().controlSize(.large).padding(.vertical, 18)
+            } else if pasting {
+                SecureField("粘贴链接", text: $link).focused($typing)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.go).onSubmit { handle(link) }
+                    .padding(.horizontal, 16).frame(minHeight: 50).background(ChatColors.page, in: Capsule())
+                    .accessibilityIdentifier("scannerLinkField")
+                wide(String(localized: "读取"), prominent: true, off: link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) { handle(link) }
+                if PlatformPasteboard.hasText {
+                    wide(String(localized: "从剪贴板读取")) { if let text = PlatformPasteboard.text { link = text; handle(text) } }
+                }
+            } else {
+                Text(error ?? (refused ? String(localized: "没有相机权限，扫不了码") : String(localized: "这台设备扫不了码，可以从相册选图")))
+                    .font(.callout).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true).padding(.vertical, 6)
+                if ready { wide(String(localized: "重试"), prominent: true) { error = nil } }
+                else if refused {
+                    wide(String(localized: "打开设置"), prominent: true) { if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) } }
+                        .accessibilityIdentifier("cameraOpenSettings")
+                }
+                wide(String(localized: "相册"), prominent: !ready && !refused) { picking = true }.accessibilityIdentifier("scannerPhoto")
+            }
+        }
+        .foregroundStyle(ChatColors.ink).padding(18).frame(maxWidth: .infinity)
+        .background(ChatColors.raised, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .transition(.opacity.combined(with: .offset(y: 24)))
+    }
+
+    private func wide(_ label: String, prominent: Bool = false, off: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label).font(.callout.weight(.semibold)).foregroundStyle(prominent ? ChatColors.onPrimary : ChatColors.ink)
+                .frame(maxWidth: .infinity, minHeight: 50).background(prominent ? ChatColors.primary : ChatColors.page, in: Capsule())
+        }.buttonStyle(.pressable).disabled(off).opacity(off ? 0.4 : 1)
+    }
 
     static func decodeQR(_ data: Data) -> String? {
         guard let image = CIImage(data: data),
@@ -1221,41 +881,19 @@ struct LanPairPage: View {
         return detector.features(in: image).compactMap { ($0 as? CIQRCodeFeature)?.messageString }.first
     }
 
-    private func handle(_ code: String) {
-        guard !working else { return }
-        #if os(iOS)
-        scanning = false
-        #endif
-        guard let invitation = HostPairingCode.parse(code) else {
-            error = Self.notACode; return
-        }
-        working = true; error = nil
-        pairTask = Task {
-            defer { if !Task.isCancelled { working = false } }
-            let result: (profile: HostProfile, secret: String, tunnel: SSHTunnel)
-            do { result = try await invitation.connect(among: hosts) }
-            catch { if !Task.isCancelled { self.error = Self.reason(error) }; return }
-            guard !Task.isCancelled else { await result.tunnel.close(); return }
-            do {
-                var copy = stored
-                try HostVault.save(result.profile, secret: result.secret, passphrase: "", token: "", into: &copy)
-                stored = copy
-            } catch {
-                await result.tunnel.close()
-                self.error = String(localized: "没能保存这台电脑。请在电脑上重新生成配对码，再扫一次。"); return
-            }
-            link = ""
-            paired(result.profile, result.tunnel)
-        }
-    }
+    private func handle(_ raw: String) {
+        let code = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !working, !code.isEmpty else { return }
+        pasting = false; typing = false; error = nil
 
-    /// Why pairing failed, in the person's words: `SSHTunnel.open` already tells a paired computer's failures plainly.
-    private static func reason(_ error: Error) -> String {
-        let used = String(localized: "这个配对码过期了，或者已经用过。请在电脑上重新生成，再扫一次。")
-        if let host = error as? HostError { return host.code == "pair/refused" ? used : HostError.explain(host) }
-        let text = String(describing: error)
-        if text.contains("allAuthenticationOptionsFailed") || text.contains("authentication") { return used }
-        return String(localized: "没能连上这台电脑")
+        // 1. Device pairing (Mac, iPhone, iPad)
+
+        let url = URL(string: code)
+        if let url, ScannedCode.outdated(url) { error = String(localized: "这是旧版电脑端的配对码，请先更新电脑上的 Pallas。"); return }
+
+        // 2. AI call cloud-number setup link
+
+        // 3. A room invitation, a shared conversation, a plugin
+        if let item = ScannedCode(code) { found(item) } else { error = Self.unrecognized }
     }
 }
-

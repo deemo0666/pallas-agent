@@ -1,6 +1,6 @@
-// 设置 › 通用 › 系统权限：按功能列出 iOS 上的授权，每次进入页面、从系统设置回来都重新读取。
+// 设置 › 权限 › 系统权限：按功能列出 iOS 上的授权，每次进入页面、从系统设置回来都重新读取。
 // 还没问过的经那项功能本身的申请弹出系统询问；拒绝了的去系统设置里打开。
-// 「AI › 权限」管的是模型在主机上能做什么，和这里无关。
+// 系统授权由 iOS 决定，Pallas 的使用范围在同一个权限页内设置。
 
 import AVFoundation
 import Contacts
@@ -123,15 +123,11 @@ enum SystemAccess {
         switch permission {
         case .camera: return state(AVCaptureDevice.authorizationStatus(for: .video))
         case .microphone:
-            #if os(macOS)
-            return state(AVCaptureDevice.authorizationStatus(for: .audio))
-            #else
             switch AVAudioApplication.shared.recordPermission {
             case .granted: return .granted
             case .denied: return .denied
             default: return .notDetermined
             }
-            #endif
         case .speech:
             switch SFSpeechRecognizer.authorizationStatus() {
             case .authorized: return .granted
@@ -165,9 +161,7 @@ enum SystemAccess {
             }
         case .contacts:
             let status = CNContactStore.authorizationStatus(for: .contacts)
-            #if os(iOS)
             if #available(iOS 18.0, *), status == .limited { return .partial }
-            #endif
             switch status {
             case .authorized: return .granted
             case .denied: return .denied
@@ -189,9 +183,7 @@ enum SystemAccess {
         case .reminders: return EKEventStore.authorizationStatus(for: .reminder) == .fullAccess
         case .contacts:
             let status = CNContactStore.authorizationStatus(for: .contacts)
-            #if os(iOS)
             if #available(iOS 18.0, *), status == .limited { return true }
-            #endif
             return status == .authorized
         default: return false
         }
@@ -202,11 +194,7 @@ enum SystemAccess {
         switch permission {
         case .camera: _ = await AVCaptureDevice.requestAccess(for: .video)
         case .microphone:
-            #if os(macOS)
-            _ = await AVCaptureDevice.requestAccess(for: .audio)
-            #else
             _ = await AVAudioApplication.requestRecordPermission()
-            #endif
         case .speech: _ = await withCheckedContinuation { continuation in SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) } }
         case .photosAdd: _ = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         case .notifications: _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
@@ -215,12 +203,8 @@ enum SystemAccess {
             _ = try? await AppleData.shared.events.requestFullAccessToEvents()
         case .reminders: _ = try? await AppleData.shared.events.requestFullAccessToReminders()
         case .contacts:
-            #if os(iOS)
             if #available(iOS 18.0, *), CNContactStore.authorizationStatus(for: .contacts) == .limited { await ContactSharing.pick() }
             else { _ = try? await AppleData.shared.contacts.requestAccess(for: .contacts) }
-            #else
-            _ = try? await AppleData.shared.contacts.requestAccess(for: .contacts)
-            #endif
         case .localNetwork:
             UserDefaults.standard.set(true, forKey: LocalNetworkProbe.checkedKey)
             return await LocalNetworkProbe.check(waitForAnswer: true)
@@ -247,21 +231,7 @@ enum SystemAccess {
     }
 
     static func settingsURL(for permission: SystemPermission) -> URL? {
-        #if os(macOS)
-        let pane: String
-        switch permission {
-        case .calendar: pane = "Privacy_Calendars"
-        case .reminders: pane = "Privacy_Reminders"
-        case .contacts: pane = "Privacy_Contacts"
-        case .camera: pane = "Privacy_Camera"
-        case .microphone: pane = "Privacy_Microphone"
-        default: pane = ""
-        }
-        let privacy = "x-apple.systempreferences:com.apple.preference.security"
-        return URL(string: pane.isEmpty ? privacy : privacy + "?" + pane)
-        #else
         URL(string: permission == .notifications ? UIApplication.openNotificationSettingsURLString : UIApplication.openSettingsURLString)
-        #endif
     }
 }
 
@@ -373,36 +343,44 @@ enum LocalNetworkProbe {
 
 /// 设置 › 权限 的最后一个分区：App 向 iOS 要的授权，按用到它的功能排序。
 struct SystemAccessSection: View {
+    var host: Harness? = nil
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @State private var states: [SystemPermission: PermissionState] = [:]
     @State private var asking: SystemPermission?
+    @AppStorage(ConversationIndex.searchableKey) private var searchable = ConversationIndex.searchableByDefault
 
     private var permissions: [SystemPermission] {
-        #if os(macOS)
-        let audio: [SystemPermission] = VoiceRecorder.supported ? [.microphone] : []
-        return ([.camera] + audio + [.calendar, .reminders, .contacts]).filter(\.declared)
-        #else
         var seen = Set<SystemPermission>()
         return SystemFeature.allCases.filter { $0 != .voice || VoiceRecorder.supported }.flatMap(\.permissions).filter { $0.declared && seen.insert($0).inserted }
-        #endif
     }
 
     var body: some View {
         Section {
-            ForEach(permissions) { permission in row(permission) }
+            NavigationLink { NotificationSettingsPage() } label: {
+                TitleAndValue { Text("通知") } value: {
+                    if let state = states[.notifications] {
+                        Text(state.label).font(.subheadline).foregroundStyle(color(state))
+                    } else { ProgressView() }
+                }
+            }
+                .accessibilityIdentifier("permissionNotifications")
+                .task(id: scenePhase) { await refresh(.notifications) }
+            Toggle("在搜索中显示对话", isOn: Binding(get: { searchable }, set: {
+                searchable = $0
+                ConversationIndex.shared.setSearchable($0)
+            })).accessibilityIdentifier("settingsSpotlightConversations")
+            ForEach(permissions.filter { $0 != .notifications }) { permission in row(permission) }
         } header: { Text("系统权限") }
         .listRowBackground(ChatColors.chip)
-        // Entering the page, and coming back from 设置: read everything again.
-        .task(id: scenePhase) { if scenePhase == .active { await refresh() } }
     }
 
-    private func refresh() async {
-        var next: [SystemPermission: PermissionState] = [:]
-        for permission in permissions {
-            next[permission] = await SystemAccess.read(permission)
-        }
-        states = next
+    // A Section inside a Form has no independent appearance lifecycle. Refresh each visible row separately.
+    private func refresh(_ permission: SystemPermission) async {
+        guard scenePhase != .background || UIApplication.shared.applicationState == .active, asking != permission else { return }
+        let state = await SystemAccess.read(permission)
+        guard !Task.isCancelled, asking != permission else { return }
+        states[permission] = state
     }
 
     private func color(_ state: PermissionState?) -> Color {
@@ -429,16 +407,18 @@ struct SystemAccessSection: View {
             HStack(spacing: 12) {
                 Image(systemName: permission.symbol).font(.system(size: 17)).foregroundStyle(ChatColors.muted)
                     .frame(width: 32, height: 32).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(permission.title).foregroundStyle(ChatColors.ink)
-                    if case .unavailable(let why)? = state {
-                        Text(why).font(.caption).foregroundStyle(ChatColors.muted).fixedSize(horizontal: false, vertical: true)
+                TitleAndValue {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(permission.title).foregroundStyle(ChatColors.ink)
+                        if case .unavailable(let why)? = state {
+                            Text(why).font(.caption).foregroundStyle(ChatColors.muted).fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                }
-                Spacer(minLength: 8)
-                if busy { ProgressView() }
-                else if let state {
-                    Text(state.label).font(.subheadline).foregroundStyle(color(state)).lineLimit(1)
+                } value: {
+                    if busy || state == nil { ProgressView() }
+                    else if let state {
+                        Text(state.label).font(.subheadline).foregroundStyle(color(state))
+                    }
                 }
                 if state == .denied { Image(systemName: "arrow.up.right").font(.footnote).foregroundStyle(ChatColors.muted) }
             }.frame(minHeight: 54).contentShape(Rectangle())
@@ -449,6 +429,7 @@ struct SystemAccessSection: View {
         .accessibilityValue(state?.label ?? String(localized: "正在读取…"))
         .accessibilityHint(accessibilityHint(state))
         .accessibilityIdentifier("systemAccess-" + permission.rawValue)
+        .task(id: scenePhase) { await refresh(permission) }
     }
 
     private func act(_ permission: SystemPermission, _ state: PermissionState?) async {

@@ -10,14 +10,11 @@ struct SystemEntryPoints: ViewModifier {
     let title: String?
     let scope: String
     var pairedHost: String? = nil
-    #if os(iOS)
     let run: (UUID) async -> Void
     let reopen: (String, String?) -> Void
-    #endif
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        #if os(iOS)
         publishActivity(on: content)
             .onReceive(IntentRouter.shared.$pending) { request in
                 if let request { Task { await run(request.id) } }
@@ -28,9 +25,6 @@ struct SystemEntryPoints: ViewModifier {
             .onContinueUserActivity(CSSearchableItemActionType) { activity in
                 if let target = Self.destination(for: activity) { reopen(target.session, target.scope) }
             }
-        #else
-        publishActivity(on: content)
-        #endif
     }
 
     private func publishActivity(on content: Content) -> some View {
@@ -45,16 +39,11 @@ struct SystemEntryPoints: ViewModifier {
             activity.targetContentIdentifier = session
             activity.persistentIdentifier = session
             activity.isEligibleForSearch = false
-            #if os(iOS)
             // Only conversations on a shared paired computer can hand off cleanly to another device.
             activity.isEligibleForHandoff = pairedHost != nil
             activity.isEligibleForPrediction = ConversationIndex.shared.searchable
-            #else
-            // A paired Harness can hold the same conversation for both clients.
-            activity.isEligibleForHandoff = pairedHost != nil
-            #endif
-            if #available(iOS 18.2, macOS 15.2, *) {
-                activity.appEntityIdentifier = EntityIdentifier(for: ConversationEntity.self, identifier: session)
+            if #available(iOS 18.2, *) {
+                activity.appEntityIdentifier = EntityIdentifier(for: ConversationEntity.self, identifier: ConversationIndex.entityID(session))
             }
         }
     }
@@ -85,7 +74,7 @@ struct SystemEntryPoints: ViewModifier {
         // Seen on iOS 27: "ConversationEntity/session-…".
         let prefix = String(describing: ConversationEntity.self) + "/"
         if identifier.hasPrefix(prefix) { return String(identifier.dropFirst(prefix.count)) }
-        if #available(iOS 18, macOS 15, *), let entity = EntityIdentifier(activityIdentifier: identifier) { return entity.identifier }
+        if #available(iOS 18, *), let entity = EntityIdentifier(activityIdentifier: identifier) { return entity.identifier }
         return identifier
     }
 }

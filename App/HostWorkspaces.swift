@@ -27,7 +27,7 @@ struct HostWorkspace: Identifiable, Equatable {
 /// A row offers a new conversation there, rename and remove; ＋ adds a folder.
 struct HostWorkspacesView: View {
     let host: Harness
-    @ObservedObject var chat: Conversation
+    let chat: Conversation
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var workspaces: [HostWorkspace]?
@@ -73,7 +73,7 @@ struct HostWorkspacesView: View {
             }
         }
         .foregroundStyle(ChatColors.ink).scrollContentBackground(.hidden)
-        .background(ChatColors.canvas.ignoresSafeArea())
+        .background(ChatColors.page.ignoresSafeArea())
         .toolbar {
             ToolbarItem(placement: .screenLeading) {
                 Button { adding = true } label: { Label("添加文件夹", systemImage: "plus") }.accessibilityIdentifier("addWorkspace")
@@ -222,7 +222,7 @@ struct HostDirectoryPicker: View {
                 } else if issue == nil { ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear) }
             }
             .foregroundStyle(ChatColors.ink).scrollContentBackground(.hidden)
-            .background(ChatColors.canvas.ignoresSafeArea())
+            .background(ChatColors.page.ignoresSafeArea())
             .disabled(busy)
             .navigationTitle("添加文件夹").inlineNavigationTitle()
             .toolbar {

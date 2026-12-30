@@ -1,4 +1,3 @@
-#if os(iOS)
 import AuthenticationServices
 import CryptoKit
 import Foundation
@@ -592,4 +591,3 @@ extension MailAccounts: ASWebAuthenticationPresentationContextProviding {
         }
     }
 }
-#endif

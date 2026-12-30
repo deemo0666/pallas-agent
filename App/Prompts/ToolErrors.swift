@@ -18,6 +18,8 @@ enum ToolErrors {
     /// for the model (a stopped navigation's next step).
     static func line(_ error: Error, fallback: String) -> String {
         if error is CancellationError { return fallback.replacingOccurrences(of: "_failed", with: "_cancelled") + ": " + "The request was cancelled; nothing more was done." }
+        // The person said no, or was not there to say anything: that, and not that the work itself went wrong.
+        if let answer = error as? AppleData.Failure { return answer.code + ": " + answer.message }
         let host = error as? HostError
         let code = host?.code ?? fallback
         var text = code + ": " + (model(code) ?? model(fallback) ?? internalFailure)
@@ -65,26 +67,13 @@ enum ToolErrors {
         case "folder_invalid_workspace": "The workspace folder moved. List the files again."
         case "folder_file_too_large": "That file is larger than 200 MB and cannot be copied into the workspace."
         case "folder_read_failed": "The file could not be read."
+        case "pdf_no_text": "This PDF has no text layer: its pages are scans or pictures, so there are no words to return. Tell the person, and ask for a version with selectable text or for the text itself."
+        case "pdf_locked": "This PDF is protected by a password. Ask the person for a copy without the password."
+        case "pdf_unreadable": "This file could not be opened as a PDF; it may be damaged or not a PDF."
+        case "media_unreadable": "The audio or video segment could not be decoded. Check the file and start time."
+        case "media_invalid_range": "Use a nonnegative start time and a length of 0.1 to 60 seconds."
+        case "media_path": "Use a regular media file from this workspace or an attachment in this conversation."
 
-
-        // claude_sessions, claude_desktop
-        case "claude_invalid_arguments": "The message is empty or longer than 20,000 characters."
-        case "claude_unknown_kind": "Unknown request kind. Use catalog or send."
-        case "claude_invalid_action": "Unknown action. Use continue, new_session or new_project."
-        case "claude_missing_folder": "new_session needs the project folder (cwd)."
-        case "claude_needs_paired_host": "Claude on the computer needs a computer paired by QR code. Tell the person to pair it under My Devices first."
-        case "claude_bridge_unavailable": "The Pallas pairing service on the computer needs an update before it can reach the Claude desktop app."
-        case "claude_not_installed": "The Claude Code command line was not found on this computer."
-        case "claude_session_not_found": "There is no such Claude session on the computer. List the sessions again."
-        case "claude_invalid_project_name": "Project names may use only letters, digits, spaces and . _ -"
-        case "claude_project_exists": "That project folder already exists. Pick another name or continue in it."
-        case "claude_invalid_folder": "There is no such project folder on the computer."
-        case "claude_local_disabled": "Connecting to local Claude sessions is off on the computer; the person can turn it on there."
-        case "claude_denied": "The person did not allow it; nothing was done on the computer."
-        case "claude_confirm_timeout": "Nobody answered in time; nothing was done on the computer."
-        case "claude_confirm_unavailable": "Pallas Agent is not in front and notifications are off, so the person could not be asked; nothing was done."
-        case "claude_desktop_failed": "Claude could not run on the computer."
-        case "claude_connection_lost": "The connection to the computer was lost. Try again."
 
         // browser_*
         case "browser_invalid_url": "Only full http:// or https:// addresses can be opened."
@@ -96,6 +85,15 @@ enum ToolErrors {
         case "browser_not_field": "That element is not a text field or list. Pick a field from elements."
         case "browser_option_missing": "That list has no option with this text or value. Read the page to see its options."
         case "browser_script_failed": "The script threw an error."
+        case "browser_script_timeout": "The script did not finish within 60 seconds; the call ended and the page may still be running it. Do not wait inside a script for something that may never come: return, then read the page again with browser_read."
+        case "browser_not_file_input": "That element is not a file input. Read the page and use an element whose kind is input:file."
+        case "browser_upload_count": "Pass files: between 1 and 10 paths."
+        case "browser_upload_missing": "A file to upload was not found, or is not a regular file. Nothing was given to the page."
+        case "browser_upload_outside": "Only files in the workspace or the chat attachments can be given to a page; open a file from an authorized folder into the workspace with iphone_files first. Nothing was given to the page."
+        case "browser_upload_too_large": "The files are more than 200 MB together, which is more than the browser can hand to a page. Nothing was given to the page."
+        case "browser_upload_one": "That file input takes one file at a time. Give it one file."
+        case "browser_upload_rejected": "That file input does not accept this kind of file. Nothing was given to the page."
+        case "browser_upload_failed": "The files could not be put into the page. Read the page to see where it is."
         case "browser_failed": "The browser could not do this."
 
         // mac_task
@@ -133,19 +131,37 @@ enum ToolErrors {
         case "denied", "declined": String(localized: "你没有允许，什么都没改。")
         case "confirm_timeout": String(localized: "等了太久没有回答，什么都没做。")
         case "confirm_unavailable": String(localized: "Pallas Agent 不在前台，通知也没打开，没法问你。")
-        case "not_connected", "auth_failed": String(localized: "这个账号还没连接或需要重新登录，请在设置 › 连接器里连接。")
+        case "not_connected", "auth_failed": String(localized: "这个账号还没连接或需要重新登录，请在设置 › 权限 › 日历与邮箱里连接。")
         case "not_available", "connector_off", "not_allowed", "forbidden": String(localized: "这个功能现在用不了。")
         case "timeout", "no_callback", "folder_request_timeout", "mac_task_timeout": String(localized: "等了太久没有回答，什么都没做。")
         case "mac_task_too_many_files": String(localized: "一次最多发送 12 个文件。")
         case "mac_task_image_unavailable", "plugin_market_unavailable": String(localized: "这个功能现在用不了。")
         case "internal_error", "save_failed", "send_failed", "mail_failed", "shortcut_failed": String(localized: "这一步没有完成。")
         case "not_found": String(localized: "没有找到。")
+        // MCP servers and skills added from the chat, and the MCP page's sign-in; what the model reads is in
+        // Embedded/engine/prompts/mcp-tool.cjs.
+        case "mcp_name": String(localized: "名称只能用英文字母、数字、- 和 _，最多 32 个")
+        case "mcp_taken": String(localized: "已有同名的服务器")
+        case "mcp_address": String(localized: "地址要以 http:// 或 https:// 开头")
+        case "mcp_gone": String(localized: "这个服务器已经不在了")
+        case "mcp_kept": String(localized: "这个服务器是自带的，不能删除。")
+        case "mcp_unsupported": String(localized: "这台设备不支持 MCP")
+        case "mcp_login_unsupported": String(localized: "这个服务器不能在网页上登录。它要是给了密钥，在 MCP 页用请求头填。")
+        case "mcp_login_refused": String(localized: "登录页上拒绝了，没有连上。")
+        case "mcp_login_timeout": String(localized: "登录等了太久，没有完成。")
+        case "mcp_login_cancelled": String(localized: "登录取消了。")
+        case "mcp_login_failed": String(localized: "登录没有完成，请再试一次。")
+        case "skill_unknown": String(localized: "没有这个技能。")
+        case "skill_link": String(localized: "没说从哪里装这个技能。")
+        case "skill_outside": String(localized: "工作区里没有这个文件。")
+        case "skill_several": String(localized: "这个链接里有好几个技能，要说装哪一个。")
+        case "skill_failed": String(localized: "技能没有装上。")
         case "photos_outside": String(localized: "只能把 Pallas Agent 文件夹里的文件存到照片。")
         case "photos_file_missing": String(localized: "找不到要存的文件。")
         case "photos_unsupported": String(localized: "照片只能存图片和视频。")
         case "photos_save_failed": String(localized: "照片没有收下这些文件，什么都没存。")
         case "not_declared": String(localized: "这个局域网服务类型不在 Pallas Agent 的声明里。")
-        case "cancelled", "folder_request_cancelled", "folder_read_cancelled", "mac_task_cancelled", "claude_desktop_cancelled", "lan_request_cancelled", "shortcut_request_cancelled", "apple_data_cancelled", "lan_cancelled", "shortcut_cancelled": String(localized: "已取消。")
+        case "cancelled", "folder_request_cancelled", "folder_read_cancelled", "mac_task_cancelled", "lan_request_cancelled", "shortcut_request_cancelled", "apple_data_cancelled", "lan_cancelled", "shortcut_cancelled": String(localized: "已取消。")
         case "folder_access_denied": String(localized: "文件夹授权已失效，请从聊天的＋重新选择。")
         case "folder_not_directory": String(localized: "请选择文件夹。")
         case "folder_not_granted": String(localized: "请用 folders 返回的目录 ID；目录可能未授权、已撤销或同名。")
@@ -158,25 +174,16 @@ enum ToolErrors {
         case "folder_invalid_workspace": String(localized: "文件夹路径已变化。")
         case "folder_file_too_large": String(localized: "文件超过 200 MB，无法复制到工作区。")
         case "folder_read_failed": String(localized: "没能读取这个文件。")
+        case "pdf_no_text": String(localized: "这个 PDF 是扫描件或图片，没有可读的文字。")
+        case "pdf_locked": String(localized: "这个 PDF 有密码保护。")
+        case "pdf_unreadable": String(localized: "这个文件打不开，可能已损坏或不是 PDF。")
+        case "media_unreadable", "media_path": String(localized: "无法读取这个文件")
+        case "media_invalid_range": String(localized: "时间超出范围")
 
 
-        case "claude_invalid_arguments": String(localized: "任务内容为空或过长。")
-        case "claude_unknown_kind", "claude_invalid_action": String(localized: "这一步没有完成。")
-        case "claude_missing_folder": String(localized: "电脑上没有这个项目文件夹。")
-        case "claude_needs_paired_host": String(localized: "Mac 上的 Claude 需要扫码配对的电脑，先在「我的设备」里扫码连接。")
-        case "claude_bridge_unavailable": String(localized: "电脑上的 Pallas 配对服务需要更新，才能连接 Claude 桌面版。")
-        case "claude_not_installed": String(localized: "这台电脑上没有找到 Claude Code 命令行。")
-        case "claude_session_not_found": String(localized: "电脑上没有这个 Claude 会话。")
-        case "claude_invalid_project_name": String(localized: "项目名只能用字母、数字、空格和 . _ -。")
-        case "claude_project_exists": String(localized: "这个项目文件夹已经存在。")
-        case "claude_invalid_folder": String(localized: "电脑上没有这个项目文件夹。")
-        case "claude_local_disabled": String(localized: "请在设置中开启「连接本机 Claude 会话」。")
-        case "claude_denied", "mac_denied": String(localized: "没有得到允许，电脑上什么都没做。")
-        case "claude_confirm_timeout", "mac_confirm_timeout": String(localized: "等了太久没有回答，电脑上什么都没做。")
-        case "claude_confirm_unavailable", "mac_confirm_unavailable": String(localized: "Pallas Agent 不在前台，通知也没打开，没法问你。")
-        case "claude_desktop_failed": String(localized: "Claude 没能在电脑上运行。")
-        case "claude_desktop_timeout": String(localized: "等了太久没有回答，电脑上什么都没做。")
-        case "claude_connection_lost": String(localized: "与电脑的连接中断了，请重试。")
+        case "mac_denied": String(localized: "没有得到允许，电脑上什么都没做。")
+        case "mac_confirm_timeout": String(localized: "等了太久没有回答，电脑上什么都没做。")
+        case "mac_confirm_unavailable": String(localized: "Pallas Agent 不在前台，通知也没打开，没法问你。")
 
         case "browser_invalid_url": String(localized: "只能打开 http 或 https 网址。")
         case "browser_load_failed": String(localized: "网页没有打开。")
@@ -186,6 +193,15 @@ enum ToolErrors {
         case "browser_element_missing": String(localized: "网页上没找到这个元素。")
         case "browser_not_field", "browser_option_missing": String(localized: "这个元素填不了这段内容。")
         case "browser_script_failed": String(localized: "网页脚本出错了。")
+        case "browser_script_timeout": String(localized: "网页脚本超过 60 秒没有结束。")
+        case "browser_not_file_input": String(localized: "这个元素不是上传文件的位置。")
+        case "browser_upload_count": String(localized: "一次要上传 1 到 10 个文件。")
+        case "browser_upload_missing": String(localized: "找不到要上传的文件：") + s
+        case "browser_upload_outside": String(localized: "只能上传工作区或对话附件里的文件：") + s
+        case "browser_upload_too_large": String(localized: "文件合计超过 200 MB，无法交给网页。")
+        case "browser_upload_one": String(localized: "这个位置一次只能上传一个文件。")
+        case "browser_upload_rejected": String(localized: "网页不接受这种文件：") + s
+        case "browser_upload_failed": String(localized: "文件没能交给网页。")
         case "browser_failed": String(localized: "浏览器没能完成这一步。")
         case "browser_cancelled": String(localized: "已取消。")
 
@@ -217,7 +233,7 @@ extension AppleData.Failure {
     static var confirmUnavailable: Self { .init("confirm_unavailable", "Pallas Agent is not in front and notifications are off, so the user could not be asked; nothing was changed.") }
     static var computerNotAllowed: Self { .init("not_allowed", "This tool is not offered to computers.") }
     static var invalidMailProvider: Self { .init("invalid_args", "account must be gmail or outlook.") }
-    static var noMailAccount: Self { .init("not_connected", "No mail account is connected. Ask the user to connect Gmail or Outlook in Pallas Agent → Settings → Connectors.") }
+    static var noMailAccount: Self { .init("not_connected", "No mail account is connected. Ask the user to connect Gmail or Outlook in Pallas Agent under Settings › Permissions › Calendar & Mail.") }
     static var chooseMailAccount: Self { .init("invalid_args", "Several accounts are connected; pass account (gmail or outlook).") }
     static var missingMessageID: Self { .init("invalid_args", "Pass id from a search result.") }
     static var missingBody: Self { .init("invalid_args", "Pass body.") }
@@ -271,19 +287,15 @@ extension AppleData.Failure {
     static var sendFailed: Self { .init("send_failed", "The message could not be sent.") }
     static func connectorOff(_ connector: String, computer: Bool) -> Self {
         .init("connector_off", computer
-            ? "The iPhone owner has not shared \(connector) with computers. They can turn it on in Pallas Agent → Settings → Connectors."
-            : "The user turned off \(connector) for the AI in Settings → Connectors. Tell them; do not use another way.")
+            ? "The iPhone owner has not shared \(connector) with computers. They can turn it on in Pallas Agent under Settings › Permissions › Calendar & Mail."
+            : "The user turned off \(connector) for the AI under Settings › Permissions › Calendar & Mail. Tell them; do not use another way.")
     }
     static func permission(_ service: String) -> Self {
-        #if os(macOS)
-        let path = "System Settings › Privacy & Security › \(service)"
-        #else
         let path = "Settings › Apps › Pallas Agent › \(service)"
-        #endif
         return .init("authorization_denied", "\(service) access is off. The user can allow Pallas Agent in \(path).")
     }
     static func mailDisconnected(_ provider: String) -> Self {
-        .init("not_connected", "Connect \(provider) in Settings › Connectors and try again.")
+        .init("not_connected", "Connect \(provider) under Settings › Permissions › Calendar & Mail and try again.")
     }
     static func mailAuthentication(_ provider: String) -> Self {
         .init("auth_failed", "Sign-in to \(provider) failed.")
@@ -297,7 +309,6 @@ extension LanError {
     static var unknownAction: Self { .init("invalid_args", "Unknown action. Use one of: types, browse, resolve, connect, advertise, list, stop.") }
     static var missingType: Self { .init("invalid_args", "Pass type, for example _http._tcp. Call types to see the declared ones.") }
     static var badType: Self { .init("invalid_args", "type must look like _name._tcp or _name._udp (letters, digits and -).") }
-    static var undeclaredType: Self { .init("not_declared", "Pallas can only use its declared Bonjour types. Call types for the list.") }
     static func typeNotDeclared(_ type: String) -> Self {
         .init("not_declared", "iOS lets this app use only the Bonjour types it declares; \(type) is not one of them. Call types for the list.")
     }
@@ -337,8 +348,6 @@ extension LanError {
     static var listenerStartFailed: Self { .init("not_available", "The listener could not start.") }
     static var listenerFailed: Self { .init("not_available", "The listener failed.") }
     static var listenerTimeout: Self { .init("not_available", "The listener did not start within 10 seconds.") }
-    static var unconfirmed: Self { .init("not_available", "Bonjour did not confirm the advertisement.") }
-    static var macPermission: Self { .init("authorization_denied", "macOS denied local network access. Ask the user to allow Pallas Agent under System Settings › Privacy & Security › Local Network, then try again.") }
     static var iosPermission: Self { .init("authorization_denied", "iOS denied local network access. Ask the user to allow Pallas Agent under Settings › Privacy & Security › Local Network, then try again.") }
     static var browseFailed: Self { .init("not_available", "Browsing failed.") }
     static var missingPath: Self { .init("not_available", "The connection opened without a path.") }

@@ -1,7 +1,4 @@
 import SwiftUI
-#if os(macOS)
-import AppKit
-#endif
 
 struct HostDeliverable: Identifiable, Equatable {
     /// [segment] is the session the event came from: the main conversation shows several, and their sequence and turn
@@ -153,7 +150,7 @@ struct HostTurnFiles: View {
 }
 
 struct HostDeliverablesView: View {
-    @ObservedObject var chat: Conversation
+    let chat: Conversation
     let host: Harness
     @State private var error: String?
     @State private var attempt = 0
@@ -186,7 +183,7 @@ struct HostDeliverablesView: View {
                     }.listRowBackground(ChatColors.chip)
                 }
             }
-        }.scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea()).task(id: attempt) {
+        }.scrollContentBackground(.hidden).background(ChatColors.page.ignoresSafeArea()).task(id: attempt) {
             loading = true; error = nil
             defer { loading = false }
             do { try await chat.loadShareHistory() }

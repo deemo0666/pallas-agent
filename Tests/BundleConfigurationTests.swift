@@ -13,12 +13,14 @@ final class BundleConfigurationTests: XCTestCase {
         }
     }
 
-    @MainActor
-    func testEverySelectableAlternateIconIsInTheBundle() throws {
-        let icons = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: "CFBundleIcons") as? [String: Any])
-        let alternatives = try XCTUnwrap(icons["CFBundleAlternateIcons"] as? [String: Any])
-        let selectable = ThemeAppIconPicker.icons.map(\.0).filter { $0 != "AppIcon" }
-        XCTAssertEqual(Set(alternatives.keys), Set(selectable))
+    func testPrimaryIconAndLaunchMark() throws {
+        let app = Bundle.main
+        let icons = try XCTUnwrap(app.object(forInfoDictionaryKey: "CFBundleIcons") as? [String: Any])
+        let primary = try XCTUnwrap(icons["CFBundlePrimaryIcon"] as? [String: Any])
+        XCTAssertEqual(primary["CFBundleIconName"] as? String, "AppIcon")
+        XCTAssertNil(icons["CFBundleAlternateIcons"])
+        let launch = try XCTUnwrap(app.object(forInfoDictionaryKey: "UILaunchScreen") as? [String: Any])
+        XCTAssertEqual(launch["UIImageName"] as? String, "LaunchMark")
     }
 
     func testShareLinksUseARegisteredScheme() throws {

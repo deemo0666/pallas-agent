@@ -1,135 +1,36 @@
 import SwiftUI
 
 enum HostPanel: String, Identifiable, CaseIterable {
-    case details = "对话详情", deliverables = "产出的文件", search = "搜索对话", models = "切换模型", files = "文件", workspaces = "文件夹", plugins = "插件清单", tasks = "自动化任务", goal = "计划与目标", terminal = "终端", export = "导出对话", subagents = "子任务", config = "运行参数", bundles = "插件", skills = "技能", bots = "AI 团队", permission = "权限", jobs = "后台命令", apps = "应用", mcp = "MCP"
+    case details = "对话详情", deliverables = "产出的文件", models = "切换模型", files = "文件", workspaces = "文件夹", tasks = "自动化", terminal = "终端", export = "导出对话", bundles = "插件", skills = "技能", bots = "AI 团队", permission = "权限", jobs = "后台命令"
     var symbol: String {
         switch self {
         case .details: "info.circle"
         case .permission: "lock.shield"
         case .jobs: "gearshape.2"
         case .deliverables: "doc.on.doc"
-        case .search: "magnifyingglass"
         case .models: "cpu"
         case .files: "doc.text.magnifyingglass"
         case .workspaces: "folder"
-        case .plugins: "list.bullet.indent"
         case .tasks: "calendar.badge.clock"
-        case .goal: "scope"
         case .terminal: "terminal"
         case .export: "archivebox"
-        case .subagents: "point.3.connected.trianglepath.dotted"
-        case .config: "slider.horizontal.3"
         case .bundles: "puzzlepiece.extension"
         case .skills: "book"
         case .bots: "antenna.radiowaves.left.and.right"
-        case .apps: "square.grid.2x2"
-        case .mcp: "server.rack"
         }
     }
     var id: Self { self }
 }
 
-private struct HostRow: Identifiable {
-    let id: String
-    let name: String
-    var detail = ""
-    var group = ""
-    var efforts: [String] = []
-    var defaultEffort: String?
-}
-
-private struct HostSkill: Identifiable {
-    let name: String
-    let description: String
-    let usage: String?
-    let path: String?
-    let manualOnly: Bool
-    var id: String { name }
-
-    init(_ metadata: Object) throws {
-        guard let name = metadata["name"] as? String, !name.isEmpty,
-              name.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
-              let description = metadata["description"] as? String else { throw HostError(String(localized: "没能读取技能。请稍后重试。")) }
-        self.name = name
-        self.description = description
-        usage = metadata["whenToUse"] as? String
-        path = metadata["path"] as? String
-        manualOnly = metadata["modelInvocable"] as? Bool == false
-    }
-
-    func workspacePath(in root: String) -> String? {
-        guard let path, root.hasPrefix("/"), path.hasPrefix("/") else { return nil }
-        let prefix = root.hasSuffix("/") ? root : root + "/"
-        guard path.hasPrefix(prefix) else { return nil }
-        let relative = String(path.dropFirst(prefix.count))
-        return relative.isEmpty || relative.split(separator: "/").contains("..") ? nil : relative
-    }
-}
-
 struct HostPanelView: View {
     let panel: HostPanel
-    @ObservedObject var chat: Conversation
+    let chat: Conversation
     let host: Harness
-    var editingDefaults = false
     /// 由外壳推入：已经在根导航栈里，用系统的返回。
     var pushed = false
     /// Back to the chat itself, past every page above it; without it the panel only closes.
     var showChat: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
-    @State private var rows: [HostRow] = []
-    @State private var note: String?
-    @State private var search = ""
-    @State private var hits: [HostRow] = []
-    @State private var searchNote: String?
-    @State private var searching = false
-    @State private var skills: [HostSkill] = []
-    @State private var activeSkill: HostSkill?
-    @State private var installingSkill = false
-    @State private var removingSkill: HostSkill?
-    @State private var fileText: String?
-    @State private var selectedFile: String?
-    @State private var fileVersion: String?
-    @State private var nextLine: Int?
-    @State private var loading = false
-    @State private var defaults: HostModelDefaultSettings?
-    @State private var draftDefault: HostModelDefault?
-    @State private var defaultModelID = ""
-    @State private var modelGroup = ""
-    @State private var editingID: String?
-    @State private var title = ""
-
-    private var activeModelID: String {
-        if editingDefaults, let draftDefault { return draftDefault.provider + "/" + draftDefault.model }
-        return chat.modelName.isEmpty ? defaultModelID : chat.modelProvider + "/" + chat.modelName
-    }
-    private var activeEffort: String? { editingDefaults ? draftDefault?.effort : chat.modelEffort }
-    private func shownEffort(for row: HostRow) -> String? { editingDefaults ? activeEffort : (activeEffort ?? row.defaultEffort) }
-    private var canEditModel: Bool { !loading && (!editingDefaults || defaults?.writable == true) }
-    private var skillRoot: URL? { host.localEngineHome?.appending(path: "skills", directoryHint: .isDirectory) }
-
-    /// 对话详情 and the entries that open it on one of its tabs.
-    private var detailsTab: SessionTab? {
-        switch panel {
-        case .details: .trajectory
-        case .goal: .progress
-        case .subagents: .subagents
-        default: nil
-        }
-    }
-
-    private var heading: String {
-        if editingDefaults { return String(localized: "新对话默认模型") }
-        return detailsTab == nil ? panel.rawValue.localized : String(localized: "对话详情")
-    }
-
-    private var searchPrompt: String {
-        switch panel {
-        case .search: String(localized: "搜索对话")
-        case .skills: String(localized: "搜索技能")
-        case .models: String(localized: "搜索模型")
-        default: String(localized: "搜索插件")
-        }
-    }
 
     var body: some View {
         if pushed { page } else { NavigationStack { page } }
@@ -145,394 +46,34 @@ struct HostPanelView: View {
                     .interactiveDismissDisabled()
             }
         }
-        .navigationTitle(heading)
-        .task { await load() }
-        .toolbar {
-            if editingDefaults {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") { saveDefault() }.disabled(!canEditModel || draftDefault == defaults?.value || !rows.contains { $0.id == activeModelID })
-                }
-            } else if !pushed { ToolbarItem { Button("完成") { dismiss() } } }
-        }
-        .alert("重命名对话", isPresented: Binding(get: { editingID != nil }, set: { if !$0 { editingID = nil } })) {
-            TextField("名称", text: $title)
-            Button("保存") {
-                if let id = editingID { Task {
-                    do { _ = try await host.call("session/rename", ["sessionId": id, "title": title]); await load() }
-                    catch { note = error.localizedDescription }
-                } }
-            }
-            Button("取消", role: .cancel) {}
-        }
+        .navigationTitle(panel.rawValue.localized)
+        .toolbar { if !pushed { ToolbarItem { Button("完成") { dismiss() } } } }
     }
+
+    /// The chat in view again: past every page this one was opened from, where the shell says how.
+    private func backToChat() { if let showChat { showChat() } else { dismiss() } }
 
 
     @ViewBuilder private var content: some View {
-        if let tab = detailsTab {
-            SessionDetailsView(chat: chat, host: host, initial: tab) { dismiss() }
+        if panel == .details {
+            SessionDetailsView(chat: chat, host: host, initial: .trajectory) { dismiss() }
         } else {
             switch panel {
-            case .bots: BotPanel(host: host) { id in dismiss(); Task { await chat.openSession(id, bot: true) } }
+            case .bots: BotPanel(host: host) { id in backToChat(); Task { await chat.openSession(id, bot: true) } }
             case .deliverables: HostDeliverablesView(chat: chat, host: host)
-            case .config: HostSettings(host: host)
             case .bundles: HostPluginsScreen(host: host)
             case .tasks: HostTasks(host: host) { id in dismiss(); Task { await chat.openSession(id) } }
-            case .apps:
-                EmptyView()
             case .terminal: TerminalPanel(host: host)
             case .permission: HostPermissionView(host: host)
             case .jobs: HostJobsView(host: host)
-            case .mcp: McpServersPage(host: host)
             case .workspaces: HostWorkspacesView(host: host, chat: chat)
             case .files: WorkspaceBrowserPage(chat: chat, host: host)
             case .export: SessionExportView(chat: chat, host: host)
-            default: listContent
+            case .skills: SkillsPage(host: host, chat: chat, backToChat: backToChat)
+            // 切换模型 is a sheet of its own (`HostModelSheet`).
+            default: EmptyView()
             }
         }
-    }
-
-    private var listContent: some View {
-        listLayout
-        .task(id: panel == .search ? search : "") { await searchContent() }
-        .sheet(isPresented: $installingSkill) {
-            if let skillRoot { SkillInstallSheet(root: skillRoot) { Task { await reloadSkills() } } }
-        }
-        .confirmationDialog(String(localized: "删除技能「\(removingSkill?.name ?? "")」？"),
-                            isPresented: Binding(get: { removingSkill != nil }, set: { if !$0 { removingSkill = nil } }),
-                            titleVisibility: .visible) {
-            Button("删除", role: .destructive) {
-                guard let skill = removingSkill, let folder = SkillInstall.installedFolder(forSkillPath: skill.path, root: skillRoot) else { return }
-                do {
-                    try SkillInstall.remove(folder)
-                    activeSkill = nil
-                    Task { await reloadSkills() }
-                } catch { note = error.localizedDescription }
-            }
-            Button("取消", role: .cancel) {}
-        }
-    }
-
-    @ViewBuilder private var listLayout: some View {
-        #if os(macOS)
-        if panel == .skills {
-            VStack(alignment: .leading, spacing: 12) {
-                if activeSkill == nil {
-                    HStack {
-                        TextField("搜索技能", text: $search)
-                            .textFieldStyle(.roundedBorder)
-                        if skillRoot != nil { skillInstallButton }
-                    }
-                }
-                if let note { Text(note).foregroundStyle(.red) }
-                if loading { ProgressView() }
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        skillRows
-                        selectedFileContents
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }.padding(16)
-        } else { conventionalList }
-        #else
-        conventionalList
-        #endif
-    }
-
-    private var conventionalList: some View {
-        List {
-            if let note { Text(note).foregroundStyle(.red) }
-            if loading { ProgressView() }
-            if panel == .models {
-                if editingDefaults {
-                    if draftDefault?.remember != nil {
-                        Picker("新对话默认", selection: Binding(get: { draftDefault?.remember ?? true }, set: { draftDefault?.remember = $0 })) {
-                            Text("沿用上次").tag(true); Text("固定默认").tag(false)
-                        }.pickerStyle(.segmented).disabled(!canEditModel)
-                    } else if defaults != nil { LabeledContent("新对话默认", value: String(localized: "沿用上次")) }
-                    if defaults?.writable == false { Text("这台设备的设置是只读的。") }
-                    if note != nil { Button("重新加载") { Task { await load() } }.disabled(loading) }
-                }
-                let providers = rows.map(\.group).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
-                if providers.count > 1 {
-                    Picker("模型服务", selection: $modelGroup) {
-                        ForEach(providers, id: \.self) { Text($0).tag($0) }
-                    }
-                }
-            }
-            if panel == .skills { skillRows }
-            if fileText != nil {
-                selectedFileContents
-            } else if panel == .search {
-                searchRows
-            } else {
-                ForEach(rows.filter { (panel != .models || $0.group == modelGroup) && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)) }) { row in
-                    rowButton(row)
-                }
-                if panel == .models, let active = rows.first(where: { $0.id == activeModelID && $0.group == modelGroup }), !active.efforts.isEmpty {
-                    Section("思考深度") {
-                        if editingDefaults {
-                            Button { selectModel(active, effort: nil) } label: {
-                                HStack {
-                                    Text("模型默认"); Spacer()
-                                    if activeEffort == nil { Image(systemName: "checkmark") }
-                                }
-                            }.disabled(!canEditModel).accessibilityAddTraits(activeEffort == nil ? .isSelected : [])
-                        }
-                        ForEach(active.efforts, id: \.self) { effort in
-                            Button { selectModel(active, effort: effort) } label: {
-                                HStack {
-                                    Text(ModelBudget.effortLabel(effort)); Spacer()
-                                    if effort == shownEffort(for: active) { Image(systemName: "checkmark") }
-                                }
-                            }.disabled(!canEditModel).accessibilityIdentifier("hostEffort-" + effort)
-                                .accessibilityAddTraits(effort == shownEffort(for: active) ? .isSelected : [])
-                        }
-                    }
-                }
-            }
-        }.searchable(text: $search, prompt: Text(searchPrompt))
-    }
-
-    @ViewBuilder private var selectedFileContents: some View {
-        if let fileText {
-            if let selectedFile, let nextLine {
-                Button("读取更多行") { Task { await readFile(selectedFile, offset: nextLine) } }.disabled(loading)
-            }
-            Text(verbatim: fileText).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-        }
-    }
-
-    private var skillInstallButton: some View {
-        Button { installingSkill = true } label: { Label("安装技能", systemImage: "plus") }
-            .accessibilityIdentifier("hostSkillInstall")
-    }
-
-    /// The engine notices the folder change on its own; give its watcher a moment before asking.
-    private func reloadSkills() async {
-        for delay in [0.6, 1.5] {
-            try? await Task.sleep(for: .seconds(delay))
-            await load()
-        }
-    }
-
-    private func rowButton(_ row: HostRow) -> some View {
-        Button { select(row) } label: {
-            VStack(alignment: .leading) {
-                HStack {
-                    Text(verbatim: row.name)
-                    if panel == .models, row.id == activeModelID {
-                        Image(systemName: "checkmark")
-                    }
-                }
-                if !row.detail.isEmpty { Text(verbatim: row.detail).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
-            }
-        }.disabled(loading || panel == .plugins || (panel == .models && !canEditModel))
-        .accessibilityAddTraits(panel == .models && row.id == activeModelID ? .isSelected : [])
-        .swipeActions {
-            if panel == .search { Button("重命名") { title = row.name; editingID = row.id } }
-        }
-    }
-
-    /// 搜索对话: title matches from the list, then the Host's message-text matches.
-    @ViewBuilder private var searchRows: some View {
-        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        if query.isEmpty {
-            ForEach(rows) { rowButton($0) }
-        } else {
-            let terms = query.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
-            let titled = rows.filter { row in terms.allSatisfy { row.name.lowercased().contains($0) } }
-            let extra = hits.filter { hit in !titled.contains { $0.id == hit.id } }
-            ForEach(titled) { rowButton($0) }
-            ForEach(extra) { rowButton($0) }
-            if searching { Text("正在搜索消息内容…").font(.caption).foregroundStyle(ChatColors.muted) }
-            if let searchNote { Text(searchNote).font(.caption).foregroundStyle(ChatColors.muted) }
-            if !searching, !loading, titled.isEmpty, extra.isEmpty {
-                HostEmptyState(symbol: "magnifyingglass", title: String(localized: "没有相关对话"))
-            }
-        }
-    }
-
-    @ViewBuilder private var skillRows: some View {
-        if let skill = activeSkill {
-            Button("返回技能列表") {
-                activeSkill = nil; selectedFile = nil; fileText = nil; fileVersion = nil; nextLine = nil; note = nil
-            }
-            Section("/" + skill.name) {
-                Text(skill.description)
-                if let usage = skill.usage { LabeledContent("适用", value: usage) }
-                if skill.manualOnly { Text("仅手动调用").font(.caption) }
-                if fileText == nil, let relative = skill.workspacePath(in: chat.workspace) {
-                    Button("查看技能内容") {
-                        selectedFile = relative; Task { await readFile(relative, offset: 1) }
-                    }.disabled(loading)
-                }
-            }
-            Button("在对话里用") {
-                let command = "/" + skill.name + " "
-                guard chat.connection === host else { return }
-                if chat.draft == "/" + skill.name { chat.draft = command }
-                else if !chat.draft.hasPrefix(command) { chat.draft = command + chat.draft }
-                dismiss()
-            }
-            Button("新对话里用") {
-                dismiss()
-                Task { if chat.connection === host { await chat.openSession(nil, initialDraft: "/" + skill.name + " ") } }
-            }
-            if SkillInstall.installedFolder(forSkillPath: skill.path, root: skillRoot) != nil {
-                Button("删除技能", role: .destructive) { removingSkill = skill }.accessibilityIdentifier("hostSkillRemove")
-            }
-        } else {
-            #if os(iOS)
-            if skillRoot != nil { skillInstallButton }
-            #endif
-            let matches = skills.filter { item in
-                search.isEmpty || [item.name, item.description, item.usage ?? ""].contains { $0.localizedCaseInsensitiveContains(search) }
-            }
-            if !loading, note == nil, matches.isEmpty {
-                Text(search.isEmpty ? "还没有技能" : "没有匹配的技能").foregroundStyle(.secondary)
-            }
-            ForEach(matches) { skill in
-                Button { activeSkill = skill } label: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("/" + skill.name).font(.headline)
-                        #if os(iOS)
-                        Text(skill.description).font(.subheadline).foregroundStyle(.secondary)
-                        #endif
-                        if skill.manualOnly { Text("仅手动调用").font(.caption) }
-                    }
-                }.accessibilityIdentifier("hostSkill-" + skill.name)
-            }
-        }
-    }
-
-    private func select(_ row: HostRow) {
-        switch panel {
-        case .search: dismiss(); Task { await chat.openSession(row.id) }
-        case .models: selectModel(row, effort: nil)
-        default: break
-        }
-    }
-
-    private func selectModel(_ row: HostRow, effort: String?) {
-        guard canEditModel else { return }
-        if editingDefaults {
-            draftDefault?.provider = row.group; draftDefault?.model = row.name; draftDefault?.effort = effort
-            return
-        }
-        loading = true; note = nil
-        Task {
-            defer { loading = false }
-            do { try await chat.selectModel(on: host, provider: row.group, model: row.name, effort: effort) }
-            catch { note = error.localizedDescription }
-        }
-    }
-
-    private func saveDefault() {
-        guard canEditModel, let defaults, let draftDefault else { return }
-        loading = true; note = nil
-        Task {
-            defer { loading = false }
-            do {
-                self.defaults = try await defaults.save(draftDefault, on: host)
-                if chat.connection === host { dismiss() }
-            }
-            catch { note = error.localizedDescription }
-        }
-    }
-
-    private func readFile(_ file: String, offset: Int) async {
-        loading = true
-        defer { loading = false }
-        do {
-            let page = try await host.rpc("workspaceFiles/read", args: ["workspaceFileScopeId": host.sessionID, "path": file, "range": ["offset": offset]])
-            guard selectedFile == file else { return }
-            guard let text = page["text"] as? String, let lines = page["lines"] as? Int, let version = page["version"] as? String else {
-                throw HostError(String(localized: "此文件无法作为文本显示。"))
-            }
-            guard offset == 1 || version == fileVersion else {
-                nextLine = nil
-                throw HostError(String(localized: "文件已更改，请重新打开。"))
-            }
-            fileVersion = version
-            fileText = offset == 1 ? text : (fileText ?? "") + (lines > 0 ? "\n" + text : "")
-            nextLine = page["eof"] as? Bool == false && lines > 0 ? offset + lines : nil
-            note = nil
-        } catch { if selectedFile == file { note = error.localizedDescription } }
-    }
-
-    private func searchContent() async {
-        guard panel == .search else { return }
-        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        hits = []; searchNote = nil
-        guard !query.isEmpty, query.count <= 500 else { searching = false; return }
-        searching = true
-        defer { searching = false }
-        do {
-            try await Task.sleep(for: .milliseconds(300))
-            let value = try await host.call("session/search", ["query": query])
-            try Task.checkCancellation()
-            let titles = Dictionary(rows.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-            hits = (value["items"] as? [Object] ?? []).compactMap { item in
-                guard let id = item["sessionId"] as? String else { return nil }
-                return HostRow(id: id, name: titles[id] ?? String(localized: "未命名对话"), detail: item["snippet"] as? String ?? "")
-            }
-            if value["hasMore"] as? Bool == true { searchNote = String(localized: "内容匹配仅列出最相关的 20 个对话") }
-        } catch is CancellationError {
-        } catch {
-            if Task.isCancelled { return }
-            let disabled = (error as? HostError)?.code == "gateway/internal"
-            searchNote = disabled ? String(localized: "这台设备仅支持按标题搜索") : String(localized: "内容搜索失败，仅显示标题匹配")
-        }
-    }
-
-    private func load() async {
-        loading = true
-        defer { loading = false }
-        note = nil
-        rows = []
-        do {
-            switch panel {
-            case .search:
-                let data = try await host.sessionList()
-                rows = (data["items"] as? [Object] ?? []).compactMap { item in
-                    guard let id = item["sessionId"] as? String, item["origin"] as? String != "subagent" else { return nil }
-                    let values = (item["projections"] as? Object)?["values"] as? Object
-                    let name = (values?["title"] as? String).flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 } ?? String(localized: "未命名对话")
-                    return HostRow(id: id, name: name, detail: item["cwd"] as? String ?? "")
-                }
-            case .models:
-                do { try await chat.reloadAvailableModels(on: host) }
-                catch {
-                    guard chat.modelCatalog != nil else { throw error }
-                    note = HostError.explain(error)
-                }
-                guard let catalog = chat.modelCatalog else { return }
-                defaultModelID = catalog.fallback.map { $0.channel + "/" + $0.model } ?? ""
-                rows = catalog.channels.flatMap(\.models).map { model in
-                    HostRow(id: model.channel + "/" + model.model, name: model.model, detail: model.channel, group: model.channel,
-                            efforts: model.efforts.map(\.id), defaultEffort: model.defaultEffort)
-                }
-                if editingDefaults {
-                    defaults = nil; draftDefault = nil
-                    let settings = try await HostModelDefaultSettings.read(host)
-                    defaults = settings; draftDefault = settings.value
-                }
-                let selectedProvider = editingDefaults ? draftDefault?.provider : (chat.modelProvider.isEmpty ? catalog.fallback?.channel : chat.modelProvider)
-                modelGroup = rows.first(where: { $0.group == selectedProvider })?.group ?? rows.first?.group ?? ""
-            case .plugins:
-                let data = try await host.rpc("pluginInventory/list", args: [:])
-                rows = (data["entries"] as? [Object] ?? []).compactMap { item in
-                    guard let name = item["moduleName"] as? String, let id = item["entryId"] as? String else { return nil }
-                    return HostRow(id: id, name: name, detail: item["enabled"] as? Bool == true ? String(localized: "已启用") : String(localized: "已停用"))
-                }
-            case .skills:
-                let data = try await host.call("skills/list", ["sessionId": host.sessionID])
-                guard let items = data["skills"] as? [Object] ?? data["items"] as? [Object] else { throw HostError(String(localized: "没能读取技能。请稍后重试。")) }
-                skills = try items.map(HostSkill.init)
-            default: break
-            }
-        } catch { if !Task.isCancelled { note = error.localizedDescription } }
     }
 }
 
@@ -646,7 +187,8 @@ struct HostMarketCatalog {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
-              let version = (try? JSONSerialization.jsonObject(with: data) as? Object)?["version"] as? String,
+              let manifest = try? JSONSerialization.jsonObject(with: data) as? Object,
+              manifest["name"] as? String == name, let version = manifest["version"] as? String,
               version.range(of: #"^\d+\.\d+\.\d+$"#, options: .regularExpression) != nil else { return nil }
         return version
     }
@@ -668,7 +210,8 @@ struct HostMarketCatalog {
                 guard let version = entry["version"] as? String, let source = entry["source"] as? Object else { return nil }
                 return (version, source)
             }.sorted { $0.0.compare($1.0, options: .numeric) == .orderedDescending }
-            guard var (version, source) = versions.first else { continue }
+            guard let (indexedVersion, source) = versions.first else { continue }
+            var version = indexedVersion
             if let latest = newer[name], source["type"] as? String == "npm",
                latest.compare(version, options: .numeric) == .orderedDescending { version = latest }
             let spec: String
@@ -723,11 +266,7 @@ final class HostPluginStore: ObservableObject {
     private static var activeChanges: [ObjectIdentifier: Set<String>] = [:]
 
     var stagesOnlinePackages: Bool {
-        #if os(iOS)
         host.usesEmbeddedEngine
-        #else
-        false
-        #endif
     }
 
     init(host: Harness) { self.host = host }
@@ -849,11 +388,7 @@ final class HostPluginStore: ObservableObject {
     /// The desktop Harness can update versioned registry packages directly.
     func needsReplacing(_ name: String, spec: String? = nil) -> Bool {
         guard bundle(named: name)?.installed == true, host.usesEmbeddedEngine else { return false }
-        #if os(macOS)
-        return spec.flatMap { registryVersion(name: name, spec: $0) } == nil
-        #else
         return true
-        #endif
     }
 
     /// `replacing` removes the installed version first (the person agreed to that); the new
@@ -866,12 +401,6 @@ final class HostPluginStore: ObservableObject {
         defer { staging[name] = nil; cancelledInstalls.remove(name) }
         if let refusal = await PluginPolicy.refusal(spec: spec, registry: registry) { failures[name] = refusal; return }
         guard !cancelledInstalls.contains(name) else { failures[name] = String(localized: "已取消安装"); return }
-        #if os(macOS)
-        if let version = registryVersion(name: name, spec: spec) {
-            await updateRegistry(name: name, title: title, version: version, registry: registry)
-            return
-        }
-        #endif
         let replace = needsReplacing(name, spec: spec)
         if replace, !replacing { failures[name] = Self.explain(["code": "already-installed"]); return }
         var spec = spec, registry = registry
@@ -895,34 +424,11 @@ final class HostPluginStore: ObservableObject {
         guard !cancelledInstalls.contains(name) else { failures[name] = String(localized: "已取消安装"); return }
         let localPath = spec.hasPrefix("/")
         var enabled = true
-        #if os(macOS)
-        let previousBundle = bundle(named: name)
-        let home = host.localEngineHome
-        let previous = home.flatMap { LocalPluginFiles.installedImport(named: name, in: $0) }
-        var restoreSpec: String?
-        if replace, let home, let previousBundle {
-            enabled = previousBundle.enabled
-            do { restoreSpec = try LocalPluginFiles.restoreSpec(for: previousBundle, in: home) }
-            catch { failures[name] = error.localizedDescription; return }
-        }
-        var snapshot: URL?
-        if localPath, let home {
-            let folder = URL(filePath: spec, directoryHint: .isDirectory)
-            do {
-                let retained = try await Task.detached { try LocalPluginFiles.retain(folder, in: home) }.value
-                snapshot = retained
-                spec = "file:" + retained.path
-            } catch { failures[name] = error.localizedDescription; return }
-        }
-        #endif
         if replace {
             let removal = try? await host.rpc("pluginManager/removeBundle", args: ["name": name])
             guard let removal, removal["error"] == nil, ["applied", "restart-required"].contains(removal["application"] as? String ?? "") else {
                 failures[name] = String(localized: "没能卸载旧版本。请稍后重试。")
                 details[name] = (removal?["error"] as? Object).flatMap(Self.detail)
-                #if os(macOS)
-                if removal != nil, let home { LocalPluginFiles.removeIfUnused(snapshot, in: home) }
-                #endif
                 return
             }
         }
@@ -945,21 +451,9 @@ final class HostPluginStore: ObservableObject {
         installs[name] = nil
         if let result {
             reportInstall(result, name: name, title: title)
-            #if os(macOS)
-            if let restoreSpec, failures[name] != nil || result["application"] as? String == "cancelled" {
-                await restore(name: name, spec: restoreSpec, enabled: previousBundle?.enabled == true,
-                              removeFailedVersion: result["stage"] as? String == "enable")
-            }
-            if let home {
-                LocalPluginFiles.removeIfUnused(snapshot, in: home)
-                LocalPluginFiles.removeIfUnused(previous, in: home)
-            }
-            #endif
         }
-        #if os(iOS)
         // The sentence's translations carry the space their language puts between sentences.
         if replace, failures[name] != nil { failures[name] = (failures[name] ?? "") + String(localized: "旧版本已卸载，可以重新安装。") }
-        #endif
         await refreshAfterChange()
     }
 
@@ -971,47 +465,6 @@ final class HostPluginStore: ObservableObject {
         } else { notice = text }
     }
 
-    #if os(macOS)
-    private func registryVersion(name: String, spec: String) -> String? {
-        guard host.usesEmbeddedEngine, bundle(named: name)?.raw["updatable"] as? Bool == true,
-              let target = PluginPolicy.npmName(spec), target.name == name else { return nil }
-        return target.version
-    }
-
-    private func updateRegistry(name: String, title: String, version: String, registry: String?) async {
-        let request = UUID().uuidString
-        installs[name] = request
-        defer { installs[name] = nil }
-        var options: Object = ["requestId": request]
-        if let registry { options["registry"] = registry }
-        do {
-            let update = try await host.rpc("pluginManager/updateBundle", args: ["name": name, "version": version, "options": options])
-            guard let result = update["result"] as? Object else { throw HostError(String(localized: "没能安装。请稍后重试。")) }
-            reportInstall(result, name: name, title: title)
-            if let restored = update["restore"] as? Object { reportRestoration(restored, name: name) }
-        } catch { failures[name] = HostError.explain(error) }
-        await refreshAfterChange()
-    }
-
-    private func restore(name: String, spec: String, enabled: Bool, removeFailedVersion: Bool) async {
-        if removeFailedVersion {
-            let removed = try? await host.rpc("pluginManager/removeBundle", args: ["name": name])
-            guard let removed, removed["error"] == nil, ["applied", "restart-required"].contains(removed["application"] as? String ?? "") else {
-                reportRestoration(nil, name: name)
-                return
-            }
-        }
-        let restored = try? await host.rpc("pluginManager/installBundle", args: ["spec": spec, "options": ["enabled": enabled, "saveExact": true]])
-        reportRestoration(restored, name: name)
-    }
-
-    private func reportRestoration(_ result: Object?, name: String) {
-        if let result, result["error"] == nil, ["applied", "restart-required"].contains(result["application"] as? String ?? "") {
-            failures[name] = (failures[name] ?? String(localized: "已取消安装")) + " " + String(localized: "旧版本已恢复。")
-        } else { failures[name] = (failures[name] ?? String(localized: "已取消安装")) + String(localized: "旧版本已卸载，可以重新安装。") }
-    }
-    #endif
-
     func cancel(_ name: String) async {
         guard let request = installs[name] else { cancelledInstalls.insert(name); staging[name]?.cancel(); return }
         _ = try? await host.rpc("pluginManager/cancelInstall", args: ["requestId": request])
@@ -1020,16 +473,9 @@ final class HostPluginStore: ObservableObject {
     func remove(_ bundle: HostPluginBundle) async {
         guard beginChange(bundle.name) else { return }
         defer { endChange(bundle.name) }
-        #if os(macOS)
-        let home = host.localEngineHome
-        let directory = home.flatMap { LocalPluginFiles.installedImport(named: bundle.name, in: $0) }
-        #endif
         do {
             let result = try await host.rpc("pluginManager/removeBundle", args: ["name": bundle.name])
             notice = outcome(result, done: String(localized: "已卸载「\(bundle.title)」"))
-            #if os(macOS)
-            if let home { LocalPluginFiles.removeIfUnused(directory, in: home) }
-            #endif
         } catch { notice = String(localized: "没能卸载。请稍后重试。") }
         await refreshAfterChange()
     }
@@ -1108,23 +554,14 @@ struct HostPluginsScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            #if os(macOS)
-            HStack(spacing: 14) {
-                tabs
-                Spacer(minLength: 8)
-                addButton
-            }.padding(.horizontal, 16).padding(.vertical, 8)
-            #endif
             rows
         }
-        .background(ChatColors.canvas.ignoresSafeArea())
+        .background(ChatColors.page.ignoresSafeArea())
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button { Task { await reload() } } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("刷新")
             }
-            #if os(iOS)
             ToolbarItem(placement: .topBarTrailing) { addButton }
-            #endif
         }
         .sheet(isPresented: $adding) {
             PluginAddSheet(host: host, store: store) { name in adding = false; opened = name }
@@ -1144,10 +581,8 @@ struct HostPluginsScreen: View {
 
     private var rows: some View {
         List {
-            #if os(iOS)
             Section { tabs }.listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets(top: 0, leading: 4, bottom: 8, trailing: 4))
-            #endif
             if let notice = store.notice { Section { Text(notice).font(.callout) }.listRowBackground(ChatColors.chip) }
             switch tab {
             case .installed: installed
@@ -1202,11 +637,7 @@ struct HostPluginsScreen: View {
         let update = listed.map { store.status(of: $0) == "update" } ?? false
         let error = bundle.errorText
         let busy = store.working.contains(bundle.name)
-        #if os(macOS)
-        let line = error
-        #else
         let line = busy ? String(localized: "安装中") : !error.isEmpty ? error : [bundle.version, bundle.summary].compactMap { $0 }.joined(separator: " · ")
-        #endif
         return NavigationLink { HostPluginBundleDetail(store: store, name: bundle.name, startPhoneSetup: startPhoneSetup) } label: {
             HStack(spacing: 12) {
                 PluginAvatar(title: bundle.title)
@@ -1219,9 +650,6 @@ struct HostPluginsScreen: View {
                     if !line.isEmpty { Text(verbatim: line).font(.caption).foregroundStyle(error.isEmpty ? ChatColors.muted : Color.red).lineLimit(2) }
                 }
                 Spacer(minLength: 6)
-                #if os(macOS)
-                if let version = bundle.version { Text(verbatim: version).foregroundStyle(.secondary) }
-                #endif
                 if busy { ProgressView() }
                 else if bundle.isOnDemand {
                     Text("安装").font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor)
@@ -1295,20 +723,14 @@ struct HostPluginsScreen: View {
     private func marketRow(_ plugin: HostMarketPlugin) -> some View {
         let status = store.status(of: plugin)
         let failed = store.failures[plugin.name]
-        #if os(macOS)
-        let line = failed ?? ""
-        #else
         let line = failed.map { $0 + String(localized: " · 点开查看") } ?? [plugin.author, plugin.summary].compactMap { $0 }.joined(separator: " · ")
-        #endif
         let computer = store.needsComputer(plugin)
         let label = store.working.contains(plugin.name) ? String(localized: "安装中") : computer ? String(localized: "需要电脑") : status == "installed" ? String(localized: "已安装") : status == "update" ? String(localized: "更新") : String(localized: "安装")
         let tint: Color = status == "installed" || computer ? ChatColors.muted : .accentColor
         return Button {
             // iOS remembers the first responder when pushing the detail and restores it on Back.
             searchFocused = false
-            #if os(iOS)
             SidePanels.dismissKeyboard()
-            #endif
             marketDetail = plugin
         } label: {
             HStack(spacing: 12) {
@@ -1339,7 +761,7 @@ struct HostPluginBundleDetail: View {
     @State private var removing = false
 
     var body: some View {
-        List {
+        SettingsList {
             if let bundle = store.bundle(named: name) {
                 let listed = store.market?.plugins.first { $0.name == name }
                 let update = listed.flatMap { store.status(of: $0) == "update" ? $0 : nil }
@@ -1397,7 +819,7 @@ struct HostPluginBundleDetail: View {
             } else {
                 Section { HostEmptyState(symbol: "puzzlepiece.extension", title: String(localized: "插件已不在这台设备上")) }.listRowBackground(Color.clear)
             }
-        }.scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
+        }
         .navigationTitle("插件详情").inlineNavigationTitle()
         .toolbar { ToolbarItem(placement: .primaryAction) { shareButton } }
         .task { if store.market == nil { await store.loadMarket() } }
@@ -1448,7 +870,7 @@ struct HostMarketPluginDetail: View {
         let status = store.status(of: plugin)
         let installed = store.bundle(named: plugin.name)
         let busy = store.working.contains(plugin.name)
-        List {
+        SettingsList {
             Section {
                 HStack(spacing: 14) {
                     PluginAvatar(title: plugin.title, size: 64)
@@ -1498,7 +920,7 @@ struct HostMarketPluginDetail: View {
                     if let repository = plugin.repository, let url = URL(string: repository), url.scheme == "https" { Link("代码仓库", destination: url) }
                 }
             }.listRowBackground(ChatColors.chip)
-        }.scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
+        }
         .navigationTitle("插件详情").inlineNavigationTitle()
         .confirmationDialog("更新「\(plugin.title)」？", isPresented: $confirmingReplace, titleVisibility: .visible) {
             Button("卸载旧版本并安装") {

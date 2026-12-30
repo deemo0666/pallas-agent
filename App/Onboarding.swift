@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// First-run model setup, phone calls, device control, and a first task.
+/// The first launch: what Pallas does, a page for each, then the account that runs it, then the chat. How to
+/// use it is 小教程's (`AppGuide`).
 enum Onboarding {
     static let doneKey = "onboardingDone"
     /// Launch with `-onboardingPreview YES` to preview the flow.
@@ -12,25 +13,19 @@ enum Onboarding {
         case chat
         /// The chat, with this sent as soon as a model answers.
         case ask(String)
-        #if os(iOS)
-        case phoneControl
-        #else
-        case windowControl
-        #endif
     }
 
-    #if os(iOS)
     @MainActor static var needed: Bool {
         shouldOffer(localEngine: EmbeddedEngine.enabled && UserDefaults.standard.bool(forKey: "embeddedHostSelected"))
     }
-    #endif
 
     @MainActor static func shouldOffer(localEngine: Bool, hasUsableModel: Bool = false) -> Bool {
         if preview { return true }
         let defaults = UserDefaults.standard
         guard localEngine, !defaults.bool(forKey: doneKey) else { return false }
         let claudeSignedIn = false
-        if hasUsableModel || ChatGPTAccount.shared.signedIn || claudeSignedIn
+        let companySignedIn = false
+        if hasUsableModel || ChatGPTAccount.shared.signedIn || claudeSignedIn || companySignedIn
             || DeepSeekAccount.shared.signedIn || !ThirdPartyProviders.load().isEmpty {
             defaults.set(true, forKey: doneKey)
             return false
@@ -49,41 +44,28 @@ enum Onboarding {
 
 }
 
-#if os(macOS)
-/// The Mac's own setup steps, drawn by the Mac app: system permissions, then an iPhone to pair.
-/// Each gets the action that moves on.
-struct OnboardingMacSteps {
-    let permissions: (@escaping () -> Void) -> AnyView
-    let phone: (@escaping () -> Void) -> AnyView
-}
-#endif
-
 struct OnboardingFlow: View {
+    /// Only who is learning and where to begin: 教育专版 was just turned on, and the account is there already.
+    var learnerOnly = false
     let finish: (Onboarding.Outcome) -> Void
 
-    private enum Step: Int, CaseIterable { case welcome, model, call, control, phone, first }
-    private enum Route: Hashable { case deepSeek, ownKey, call }
+    /// The numbers are what `-onboardingStep` takes.
+    private enum Step: Int { case welcome = 0, model = 1, apps = 2, files = 3, devices = 4, calls = 5, learner = 6, start = 7, routine = 8 }
+    private enum Route: Hashable { case deepSeek, ownKey, enterprise }
 
-    #if os(macOS)
-    private let mac: OnboardingMacSteps?
-    /// The Mac skips AI calls (a cloud number is set up later, in Settings) and pairs an iPhone instead.
-    private var steps: [Step] { mac == nil ? [.welcome, .model, .call, .control, .first] : [.welcome, .model, .control, .phone, .first] }
+    private var steps: [Step] { Self.steps(learnerOnly: false) }
+    private static func steps(learnerOnly: Bool) -> [Step] { [.welcome, .model] }
 
-    /// `skipModel`: a model already answers, so the Mac setup starts at its permissions.
-    init(mac: OnboardingMacSteps? = nil, skipModel: Bool = false, finish: @escaping (Onboarding.Outcome) -> Void) {
-        self.mac = mac
+    init(learnerOnly: Bool = false, finish: @escaping (Onboarding.Outcome) -> Void) {
+        self.learnerOnly = learnerOnly
         self.finish = finish
-        let preview = Step(rawValue: UserDefaults.standard.integer(forKey: "onboardingStep"))
-        _step = State(initialValue: mac != nil && skipModel ? .control : preview ?? .welcome)
+        // `-onboardingStep 2` on the command line opens a preview at that step.
+        let steps = Self.steps(learnerOnly: learnerOnly), defaults = UserDefaults.standard
+        let asked = defaults.object(forKey: "onboardingStep") == nil ? nil : Step(rawValue: defaults.integer(forKey: "onboardingStep"))
+        _step = State(initialValue: asked.flatMap { steps.contains($0) ? $0 : nil } ?? steps[0])
     }
-    #else
-    private var steps: [Step] { [.welcome, .model, .first] }
 
-    init(finish: @escaping (Onboarding.Outcome) -> Void) { self.finish = finish }
-    #endif
-
-    /// `-onboardingStep 2` on the command line opens a preview at that step.
-    @State private var step = Step(rawValue: UserDefaults.standard.integer(forKey: "onboardingStep")) ?? .welcome
+    @State private var step: Step
     @State private var path: [Route] = []
     @State private var issue: String?
     @ObservedObject private var chatGPT = ChatGPTAccount.shared
@@ -101,8 +83,7 @@ struct OnboardingFlow: View {
                             switch step {
                             case .welcome: welcome
                             case .model: model
-                            case .call, .control, .phone: EmptyView()
-                            case .first: first
+                            case .apps, .calls, .files, .routine, .devices, .learner, .start: EmptyView()
                             }
                         }
                         .frame(maxWidth: 520, minHeight: available.size.height).frame(maxWidth: .infinity)
@@ -113,14 +94,12 @@ struct OnboardingFlow: View {
             .padding(.horizontal, 24).padding(.bottom, 16)
             .foregroundStyle(ChatColors.ink)
             .background(ChatColors.page.ignoresSafeArea())
-            #if os(iOS)
             .toolbar(.hidden, for: .navigationBar)
-            #endif
             .navigationDestination(for: Route.self) { route in
                 switch route {
                 case .deepSeek: DeepSeekAccountPage()
                 case .ownKey: DirectAccessPage(providerID: nil)
-                case .call: EmptyView()
+                case .enterprise: EmptyView()
                 }
             }
         }
@@ -148,7 +127,7 @@ struct OnboardingFlow: View {
                     .accessibilityIdentifier("onboardingSkip")
             }
         }
-        .frame(height: 44).accessibilityElement(children: .contain)
+        .frame(minHeight: 44).accessibilityElement(children: .contain)
     }
 
     private var welcome: some View {
@@ -156,12 +135,8 @@ struct OnboardingFlow: View {
             Spacer()
             // The same portrait the chat greets with next.
             PallasAvatar(size: 64).padding(.bottom, 22)
-            #if os(iOS)
-            Text("你手机里的私人助理").font(.system(size: 30, weight: .semibold))
+            Text("你手机里的私人助理").scaledFont(30, weight: .semibold)
             Text("替你查、替你记，随时把事办了").font(.body).foregroundStyle(ChatColors.secondary).padding(.top, 8)
-            #else
-            Text("Pallas Agent").font(.system(size: 30, weight: .semibold))
-            #endif
             Spacer()
             primary("开始", id: "onboardingStart") { step = .model }
         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -170,8 +145,14 @@ struct OnboardingFlow: View {
     private var model: some View {
         VStack(alignment: .leading, spacing: 10) {
             title("用哪个账号让它开动")
-            choice("用 ChatGPT 登录", symbol: "sparkles", recommended: true, busy: chatGPT.busy, id: "onboardingChatGPT") {
+            choice("用 ChatGPT 登录", symbol: "sparkles", recommended: !invited, busy: chatGPT.busy, id: "onboardingChatGPT") {
                 Task { await signInWithChatGPT() }
+            }
+            if AppleCloudModel.state == .ready {
+                choice("直接用 Apple 云端模型", symbol: "cloud", id: "onboardingAppleCloud") {
+                    AppleCloudChannel.pendingActivation = true
+                    modelReady()
+                }
             }
             choice("登录 DeepSeek 账号", symbol: "person.crop.circle", id: "onboardingDeepSeek") { path.append(.deepSeek) }
             choice("使用自己的 API Key", symbol: "key", id: "onboardingOwnKey") { path.append(.ownKey) }
@@ -184,56 +165,35 @@ struct OnboardingFlow: View {
     }
 
 
-    #if os(macOS)
-    private var windowControl: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            title("操控窗口")
-            Image(systemName: "macwindow").font(.system(size: 60, weight: .light))
-                .foregroundStyle(ChatColors.tertiary).frame(maxWidth: .infinity).accessibilityHidden(true)
-            Spacer()
-            primary("选择窗口", id: "onboardingWindowNow") { finish(.windowControl) }
-            Button("以后再说") { step = .first }
-                .font(.subheadline).foregroundStyle(ChatColors.muted)
-                .frame(maxWidth: .infinity, minHeight: 44).accessibilityIdentifier("onboardingWindowLater")
-        }
-    }
-    #endif
-
-    private var first: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            title("先让它办一件事")
-            ForEach(Array(Onboarding.firstTasks.enumerated()), id: \.offset) { index, task in
-                Button { finish(.ask(task.text)) } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: task.symbol).font(.system(size: 17)).foregroundStyle(ChatColors.tertiary).frame(width: 26)
-                        Text(task.text).font(.body).multilineTextAlignment(.leading)
-                        Spacer(minLength: 0)
-                    }.padding(.horizontal, 16).frame(minHeight: 54)
-                        .background(ChatColors.chip, in: RoundedRectangle(cornerRadius: 16))
-                        .contentShape(RoundedRectangle(cornerRadius: 16))
-                }.buttonStyle(.pressable).accessibilityIdentifier("onboardingTask-\(index)")
-            }
-            Spacer()
-            Button("我自己来说") { finish(.chat) }
-                .font(.subheadline).foregroundStyle(ChatColors.muted)
-                .frame(maxWidth: .infinity, minHeight: 44).accessibilityIdentifier("onboardingOwnWords")
-        }
-    }
 
     // MARK: Pieces
 
-    private func title(_ text: LocalizedStringKey) -> some View {
-        Text(text).font(.system(size: 26, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
-            .padding(.top, 20).padding(.bottom, 14)
+    private func task(_ symbol: String, _ text: String, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: symbol).font(.system(size: 17)).foregroundStyle(ChatColors.tertiary).frame(width: 26)
+                Text(text).font(.body).multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+            }.padding(.horizontal, 16).frame(minHeight: 54)
+                .background(ChatColors.chip, in: RoundedRectangle(cornerRadius: 16))
+                .contentShape(RoundedRectangle(cornerRadius: 16))
+        }.buttonStyle(.pressable).accessibilityIdentifier(id)
     }
 
-    private func examples(_ items: [(symbol: String, text: String)]) -> some View {
-        ForEach(items, id: \.text) { example in
-            HStack(spacing: 14) {
-                Image(systemName: example.symbol).font(.system(size: 18)).foregroundStyle(ChatColors.tertiary).frame(width: 26)
-                Text(example.text).font(.body)
-            }.frame(minHeight: 46)
-        }
+    private var ownWords: some View {
+        Button("我自己来说") { finish(.chat) }
+            .font(.subheadline).foregroundStyle(ChatColors.muted)
+            .frame(maxWidth: .infinity, minHeight: 44).accessibilityIdentifier("onboardingOwnWords")
+    }
+
+    /// Whether 填邀请码 stands first, and is the one that is recommended.
+    private var invited: Bool {
+        false
+    }
+
+    private func title(_ text: LocalizedStringKey) -> some View {
+        Text(text).scaledFont(26, weight: .semibold).fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 20).padding(.bottom, 14)
     }
 
     private func primary(_ text: LocalizedStringKey, id: String, action: @escaping () -> Void) -> some View {
@@ -256,7 +216,7 @@ struct OnboardingFlow: View {
                     ProgressView().controlSize(.small)
                 } else if recommended {
                     Text("推荐").font(.caption.weight(.semibold)).foregroundStyle(recommendedTint)
-                        .padding(.horizontal, 9).frame(height: 24)
+                        .padding(.horizontal, 9).padding(.vertical, 2).frame(minHeight: 24)
                         .background(recommendedTint.opacity(0.12), in: Capsule())
                 }
             }.padding(.horizontal, 16).frame(minHeight: 60)
@@ -282,17 +242,10 @@ struct OnboardingFlow: View {
     }
 
 
-    /// An account or a key is in: on to AI calls, or past it where a cloud number is already saved.
+    /// An account or a key is in.
     private func modelReady() {
         path.removeAll()
         issue = nil
-        #if os(macOS)
-        if mac != nil { step = .control; return }
-        #endif
-        afterCall()
-    }
-
-    private func afterCall() {
-        step = .first
+        finish(.chat)
     }
 }

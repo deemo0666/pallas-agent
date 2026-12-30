@@ -126,11 +126,19 @@ struct WorkspaceFileStat {
     static func stat(_ host: Harness, path: String, scope: String?) async throws -> WorkspaceFileStat {
         do { return try await statOnce(host, path: path, scope: scope) }
         catch where gone(error) && EmbeddedEngine.shared.owns(host) {
-            // An absolute path written before a reinstall or an update names the old container; what follows
-            // Documents/workspace/ still finds the file in this one.
-            guard path.hasPrefix("/"), let inside = path.range(of: "/Documents/workspace/") else { throw error }
-            return try await statOnce(host, path: String(path[inside.upperBound...]), scope: scope)
+            guard let inside = inside(path) else { throw error }
+            return try await statOnce(host, path: inside, scope: scope)
         }
+    }
+
+    /// The part of an absolute path that lies in this phone's workspace, as bash names it (/root/workspace/…) or as
+    /// iOS does. A path written before a reinstall or an update names the old container; what follows
+    /// Documents/workspace/ still finds the file in this one.
+    nonisolated static func inside(_ path: String) -> String? {
+        let linux = "/root/workspace/"
+        if path.hasPrefix(linux) { return String(path.dropFirst(linux.count)) }
+        guard path.hasPrefix("/"), let folder = path.range(of: "/Documents/workspace/") else { return nil }
+        return String(path[folder.upperBound...])
     }
 
     private static func statOnce(_ host: Harness, path: String, scope: String?) async throws -> WorkspaceFileStat {
@@ -238,6 +246,21 @@ struct FileFacts: Equatable {
         }
         if let key = source.key { known[key] = (version, facts) }
         return facts
+    }
+
+    /// The first page of a file on this phone at [width], for a card that shows it; [missing] when the file is gone.
+    @MainActor static func page(_ source: FileSource, width: CGFloat, scale: CGFloat) async -> (picture: UIImage?, missing: Bool) {
+        let url: URL?
+        switch source {
+        case .workspace(let host, let path, let scope):
+            do { url = WorkspaceFileAccess.onPhone(host, try await WorkspaceFileAccess.stat(host, path: path, scope: scope)) }
+            catch { return (nil, WorkspaceFileAccess.gone(error)) }
+        case .local(let file): url = file
+        case .fetched: url = nil
+        }
+        guard let url, FileKind(name: source.name).hasPicture else { return (nil, false) }
+        let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: width, height: width * 1.42), scale: scale, representationTypes: .thumbnail)
+        return ((try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request))?.uiImage, false)
     }
 
     private static func thumbnail(_ url: URL, scale: CGFloat) async -> UIImage? {
@@ -375,7 +398,7 @@ struct FilePreviewPage: View {
             VStack(spacing: 14) {
                 if let progress { ProgressView(value: progress).frame(maxWidth: 220) } else { ProgressView() }
                 Text("正在读取文件…").font(.subheadline).foregroundStyle(ChatColors.muted)
-            }.frame(maxWidth: .infinity, maxHeight: .infinity).background(ChatColors.canvas.ignoresSafeArea())
+            }.frame(maxWidth: .infinity, maxHeight: .infinity).background(ChatColors.page.ignoresSafeArea())
         case .text:
             textBody
         case .quickLook(let url):
@@ -388,18 +411,18 @@ struct FilePreviewPage: View {
                     Button { share() } label: { Label("分享", systemImage: "square.and.arrow.up") }.buttonStyle(.borderedProminent)
                     Button { exporting = true } label: { Label("存储到文件", systemImage: "square.and.arrow.down") }.buttonStyle(.bordered)
                 }.disabled(local == nil)
-            }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity).background(ChatColors.canvas.ignoresSafeArea())
+            }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity).background(ChatColors.page.ignoresSafeArea())
         case .failed(let message):
             VStack(spacing: 12) {
                 FileBadge(name: source.name, side: 72)
                 Text(verbatim: message).font(.subheadline).foregroundStyle(ChatColors.ink).multilineTextAlignment(.center)
                 Button("重试") { attempt += 1 }.buttonStyle(.bordered)
-            }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity).background(ChatColors.canvas.ignoresSafeArea())
+            }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity).background(ChatColors.page.ignoresSafeArea())
         }
     }
 
     @ViewBuilder private var textBody: some View {
-        List {
+        SettingsList {
             if let text {
                 if ext == "md" || ext == "markdown", !rawMarkdown {
                     ChatAnswer(text: text.content, font: typeSize.font).textSelection(.enabled)
@@ -412,7 +435,7 @@ struct FilePreviewPage: View {
                     Button("读取更多行") { Task { await readMore() } }.disabled(loadingMore)
                 }
             }
-        }.scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
+        }
     }
 
     private func table(_ rows: [[String]]) -> some View {

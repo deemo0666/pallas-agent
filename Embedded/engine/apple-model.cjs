@@ -1,6 +1,6 @@
 // The native host can name a conversation with the on-device Apple model. An empty response
 // leaves title generation to the configured chat model. The iOS host also uses the same pipe
-// for one-line notification summaries and records summaries and phone-step checks in the log.
+// for one-line notification summaries and records summaries in the log.
 const { randomUUID } = require('node:crypto');
 
 const RECORD = 'plugin:pallas/apple-model';
@@ -70,13 +70,6 @@ exports.install = function install(send) {
       try { lib.appendPluginRecord(session, RECORD, { provider: 'apple', model: 'on-device', ...data }); } catch {}
     }, () => {});
   }
-  // The host's notes on phone steps arrive with its replies to the phone tools.
-  globalThis[Symbol.for('dsh.ios.appleModelRecord')] = (session, json) => {
-    let rows;
-    try { rows = JSON.parse(json); } catch { return; }
-    if (Array.isArray(rows)) for (const row of rows) if (row && typeof row === 'object') record(session, row);
-  };
-
   // A finished turn's reply, in one line, for the notification that says it is done.
   const replies = new Map();
   let attached = false;

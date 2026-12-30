@@ -1,0 +1,12 @@
+--- a/node_modules/@deepseek-ai/dsh-web-app/presets/standard.patch.yml
++++ b/node_modules/@deepseek-ai/dsh-web-app/presets/standard.patch.yml
+@@ -129,6 +129,9 @@
+             name: '@deepseek-ai/dsh-tool-present'
+           - id: tool-office
+             name: '@deepseek-ai/dsh-tool-office'
++            # Pallas Agent: the Office converter is WebAssembly and iOS runs Node without JIT, so these
++            # tools could only fail there; the phone's Office skills use Python in Linux instead.
++            disabled: !!js process.platform === 'ios'
+           - id: tool-plugin-manager
+             name: '@deepseek-ai/dsh-plugin-manager/tools'
+             disabled: !!js "!ctx.get('profileContext')"

@@ -4,7 +4,7 @@ import SwiftUI
 // iOS 26 and later: a result card shown right in Siri and Spotlight, and the system schemas
 // Apple Intelligence's Siri uses to search and open conversations.
 
-@available(iOS 26, macOS 26, *)
+@available(iOS 26, *)
 struct TaskResultSnippetIntent: SnippetIntent {
     static let title: LocalizedStringResource = "Pallas 的结果"
     static let isDiscoverable = false
@@ -42,7 +42,7 @@ struct TaskResultCard: View {
     }
 }
 
-@available(iOS 26, macOS 26, *)
+@available(iOS 26, *)
 struct ShowLatestResultIntent: AppIntent {
     static let title: LocalizedStringResource = "显示 Pallas 的结果"
     static let description = IntentDescription(LocalizedStringResource("不用打开 App，直接看到 Pallas Agent 最近办完的结果。"))
@@ -66,15 +66,13 @@ struct ShowLatestResultIntent: AppIntent {
 // has to stay available from iOS 17, below what the schema macro needs.
 
 /// Where the system lets people pick their own assistant (iOS 26.2), the side button can start Pallas.
-#if os(iOS)
 @available(iOS 26.2, *)
 @AppIntent(schema: .assistant.activate)
 struct ActivatePallasIntent {
     static let supportedModes: IntentModes = .foreground
     @MainActor
     func perform() async throws -> some IntentResult {
-        _ = try await IntentRouter.shared.submit(.newConversation)
+        _ = try await IntentRouter.shared.submit(.mainConversation)
         return .result()
     }
 }
-#endif

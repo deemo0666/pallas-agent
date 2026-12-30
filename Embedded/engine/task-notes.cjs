@@ -81,8 +81,9 @@ exports.create = function (options) {
       const kept = notesFor(all, id);
       if (kept.length) notes[id] = kept;
     }
-    if (!Object.keys(notes).length) return text;
-    return `${text}\n\n${P.frame(JSON.stringify(notes))}`;
+    const parts = [text];
+    if (Object.keys(notes).length) parts.push(P.frame(JSON.stringify(notes)));
+    return parts.join('\n\n');
   }
 
   function wrap(target) {

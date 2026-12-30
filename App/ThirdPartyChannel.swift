@@ -89,8 +89,9 @@ enum ThirdPartyChannel {
     /// Where the endpoint's last `GET /models` answer is kept, so the route can offer all of them.
     private static func listKey(_ base: String) -> String { "thirdPartyModels." + base }
 
-    /// How a kept list was read: 2 also takes oMLX's `model_type: vlm` as image input (ModelBudget.register).
-    private static let listRules = 2
+    /// Version 3 also remembers video input. The separate movie export bridge checks it at dispatch:
+    /// the Harness profile itself only accepts text and image.
+    private static let listRules = 3
 
     static func remember(_ models: [String], base: String) {
         UserDefaults.standard.set(models, forKey: listKey(base))
@@ -132,14 +133,15 @@ enum ThirdPartyChannel {
     /// none of them answer a chat turn, so the chat's model sheet leaves them out.
     static func chats(_ id: String) -> Bool {
         let name = id.lowercased()
-        return !["transcribe", "tts", "whisper", "embedding", "moderation", "dall-e", "image", "realtime", "audio", "sora", "speech"]
+        return !["transcribe", "tts", "whisper", "embedding", "moderation", "dall-e", "image", "realtime", "gpt-live", "audio", "sora", "speech"]
             .contains { name.contains($0) }
     }
 
     private static func entry(base: String, model: String) -> Object {
         var entry: Object = ["id": model]
         let capabilities = ModelBudget.key(service: base, model: model)
-        if UserDefaults.standard.bool(forKey: capabilities + ".verifiedImage") ||
+        if (base == "https://api.openai.com/v1" && model == "gpt-6.3-astra") ||
+            UserDefaults.standard.bool(forKey: capabilities + ".verifiedImage") ||
             UserDefaults.standard.bool(forKey: capabilities + ".advertisedImage") { entry["input"] = ["text", "image"] }
         let name = ModelBudget.displayName(service: base, model: model)
         if name != model { entry["name"] = name }
@@ -164,8 +166,14 @@ enum ThirdPartyChannel {
         var discoveryError: Error?
         var kept = Set<String>()
         for provider in providers {
-            let key = (try? Vault.read(provider.base)) ?? ""
-            guard !key.isEmpty, !provider.model.isEmpty, (try? ModelService.endpoint(provider.base)) != nil,
+            let key: String
+            switch Vault.stored(provider.base) {
+            case .value(let stored): key = stored
+            case .absent: continue
+            // The keychain gave no answer (device locked): this entry's route stays as the engine has it.
+            case .unreadable: kept.insert(provider.id); continue
+            }
+            guard !provider.model.isEmpty, (try? ModelService.endpoint(provider.base)) != nil,
                   !kept.contains(provider.id) else { continue }
             kept.insert(provider.id)
             // These answer with no value: read them with `rpcValue`, which accepts that.

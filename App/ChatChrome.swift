@@ -8,7 +8,7 @@ extension View {
 
     func chatInput() -> some View {
         self.textFieldStyle(.plain).padding(.horizontal, 13).frame(minHeight: 48)
-            .background(ChatColors.muted.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+            .background(ChatColors.wash.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(ChatColors.line, lineWidth: 0.8))
     }
 
@@ -24,6 +24,19 @@ extension View {
 
     /// 浮在内容上的玻璃（顶栏胶囊、输入框）。
     func glass<S: InsettableShape>(_ shape: S) -> some View { modifier(GlassChrome(shape: shape)) }
+
+    /// 顶栏上浮着的（头像、☰、任务）：系统的玻璃，看得见后面滚过的字，外沿一圈细亮边。
+    func clearGlass<S: InsettableShape>(_ shape: S) -> some View { modifier(ClearGlass(shape: shape)) }
+}
+
+/// iOS 26 以前，或「设置 › 性能」关了玻璃模糊时，用 [GlassChrome]。
+private struct ClearGlass<S: InsettableShape>: ViewModifier {
+    let shape: S
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *), PerformanceSettings.shared.blur {
+            content.glassEffect(.regular, in: shape).background { OuterShadow(shape: shape, strength: 0.08) }
+        } else { content.glass(shape) }
+    }
 }
 
 private struct ProminentButton: ViewModifier {
@@ -49,7 +62,7 @@ struct GlassChrome<S: InsettableShape>: ViewModifier {
             .background {
                 ZStack {
                     if !solid { shape.fill(.ultraThinMaterial) }
-                    shape.fill(dark ? Color(red: 0.13, green: 0.14, blue: 0.16).opacity(solid ? 0.97 : 0.78)
+                    shape.fill(dark ? Color(red: 0.145, green: 0.14, blue: 0.13).opacity(solid ? 0.97 : 0.78)
                                     : Color.white.opacity(solid ? 0.97 : 0.82))
                 }
             }
@@ -57,11 +70,38 @@ struct GlassChrome<S: InsettableShape>: ViewModifier {
                 // Dark glass needs an edge to stand off the page; light glass has its shadow.
                 if dark { shape.strokeBorder(Color.white.opacity(0.07), lineWidth: 0.5).allowsHitTesting(false) }
             }
-            .background {
-                shape.fill(Color.black).shadow(color: .black.opacity(dark ? 0.3 : 0.06), radius: 10, y: 3)
-                .mask { Rectangle().padding(-48).overlay { shape.blendMode(.destinationOut) }.compositingGroup() }
-                .allowsHitTesting(false)
-            }
+            .background { OuterShadow(shape: shape, strength: dark ? 0.3 : 0.06) }
+    }
+}
+
+/// A frosted patch without an edge: what is behind it blurs and pales, and it melts into the page within [fade] points.
+struct SoftFrost<S: Shape>: View {
+    let shape: S
+    var fade: CGFloat = 4
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var systemSolid
+
+    var body: some View {
+        let dark = scheme == .dark, solid = systemSolid || !PerformanceSettings.shared.blur
+        ZStack {
+            if !solid { Rectangle().fill(.ultraThinMaterial) }
+            Rectangle().fill(dark ? Color.white.opacity(solid ? 0.14 : 0.09) : Color.white.opacity(solid ? 0.9 : 0.8))
+        }
+        .padding(-4 * fade)
+        .mask { shape.fill(Color.black).blur(radius: fade) }
+        .background { shape.fill(Color.black.opacity(dark ? 0.35 : 0.12)).blur(radius: 7).offset(y: 4) }
+        .allowsHitTesting(false)
+    }
+}
+
+/// A soft shadow drawn only outside the shape: inside, it would show through the glass and grey it.
+private struct OuterShadow<S: Shape>: View {
+    let shape: S
+    let strength: Double
+    var body: some View {
+        shape.fill(Color.black).shadow(color: .black.opacity(strength), radius: 10, y: 3)
+            .mask { Rectangle().padding(-48).overlay { shape.blendMode(.destinationOut) }.compositingGroup() }
+            .allowsHitTesting(false)
     }
 }
 
@@ -124,48 +164,17 @@ struct ChatHeading<Trailing: View>: View {
     }
 }
 
-/// 输入框：聚焦时展开成两行（280ms），圆角 28 → 20；第二行放 ＋、模型胶囊和按键。
-struct ComposerShell<Content: View, Footer: View>: View {
-    var composing = false
-    @ViewBuilder var content: () -> Content
-    @ViewBuilder var footer: () -> Footer
-    var body: some View {
-        VStack(spacing: 6) {
-            HStack(alignment: .bottom, spacing: 6, content: content)
-            if composing { HStack(spacing: 6, content: footer) }
-        }
-        .padding(5).glass(RoundedRectangle(cornerRadius: composing ? 20 : 28, style: .continuous)).padding(.horizontal, 12).padding(.bottom, 5)
-        .animation(Motion.collapseCurve, value: composing)
-    }
-}
-
-/// The context ring next to send: share of the model window in use, orange from 60%.
-struct ContextRing: View {
-    let fraction: Double
-    var body: some View {
-        let value = min(1, max(0, fraction))
-        HStack(spacing: 4) {
-            ZStack {
-                Circle().stroke(ChatColors.muted.opacity(0.25), lineWidth: 2.5)
-                Circle().trim(from: 0, to: value)
-                    .stroke(value >= 0.6 ? Color.orange : ChatColors.muted, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-            }.frame(width: 16, height: 16)
-            Text("\(Int((value * 100).rounded()))%").font(.caption.monospacedDigit()).foregroundStyle(ChatColors.muted)
-        }.frame(height: 36).padding(.horizontal, 4)
-    }
-}
-
 struct ComposerIcon: View {
     let symbol: String
     var active = false
     /// A tool beside the field: the secondary colour.
     var muted = false
-    /// The filled circle's colour when [active] (send is the accent blue, as Muse's; stop is ink).
+    /// The filled circle's colour when [active] (send is the chosen accent; stop is ink). The symbol on it turns dark in
+    /// dark mode, where the accents are light.
     var fill: Color = ChatColors.primary
     var body: some View {
         Image(systemName: symbol).font(.system(size: active ? 16 : 18, weight: active ? .semibold : .medium)).frame(width: active ? 34 : 36, height: active ? 34 : 36)
-            .foregroundStyle(active ? (fill == ChatColors.primary ? ChatColors.onPrimary : .white) : muted ? ChatColors.muted : ChatColors.ink)
+            .foregroundStyle(active ? (fill == ChatColors.primary ? ChatColors.onPrimary : ChatColors.onAccent) : muted ? ChatColors.muted : ChatColors.ink)
             .background(active ? fill : Color.clear, in: Circle())
             .composerControlFrame()
     }
@@ -238,6 +247,9 @@ extension EnvironmentValues {
 /// one short line, then what fits the state: sign-in when there is no model, examples to tap and
 /// the folder chip when ready, 「重试」 when the connection failed, nothing when only reopening helps.
 struct ChatWelcome: View {
+    @ScaledMetric(relativeTo: .largeTitle) private var greetingPoints: CGFloat = 32
+    @Environment(\.dynamicTypeSize) private var typeSize
+
     let host: String
     let offline: Bool
     let chooseHost: () -> Void
@@ -285,6 +297,7 @@ struct ChatWelcome: View {
 
     @ObservedObject private var ideas = StarterIdeas.shared
     private var shownExamples: [StarterIdeas.Example] { ideas.examples ?? Self.examples }
+    private var opening: String { String(localized: "想让我办点什么？") }
 
     static func greeting(at date: Date = .now) -> String {
         switch Calendar.current.component(.hour, from: date) {
@@ -309,7 +322,7 @@ struct ChatWelcome: View {
 
     /// The offline pill: try again where that can work, otherwise pick another device.
     private var offlineAction: String {
-        if reconnect == nil { return String(localized: "切换设备") }
+        if reconnect == nil { return String(localized: "我的设备") }
         return failed ? String(localized: "重试") : String(localized: "连接")
     }
 
@@ -319,6 +332,7 @@ struct ChatWelcome: View {
                 content
                     .frame(maxWidth: .infinity, minHeight: viewport.size.height)
                     .background { Color.clear.contentShape(Rectangle()).onTapGesture(perform: tapBackground) }
+                    .background { FloatingBarsListMark() }
             }
             .defaultScrollAnchor(.bottom)
             .scrollBounceBehavior(.basedOnSize).scrollDismissesKeyboard(.interactively)
@@ -337,8 +351,8 @@ struct ChatWelcome: View {
                 if !pallas {
                     PallasAvatar(size: 64).padding(.bottom, 14)
                 }
-                Text(pallas ? String(localized: "想让我办点什么？") : Self.greeting())
-                    .font(pallas ? .title.weight(.bold) : .system(size: 32, weight: .semibold))
+                Text(pallas ? opening : Self.greeting())
+                    .font(pallas ? .title.weight(.bold) : .system(size: greetingPoints, weight: .semibold))
                     .multilineTextAlignment(.center).padding(.horizontal, 16).modifier(StaggeredRise(index: 0))
                 if !(pallas && ready) {
                     Text(subtitle).font(.body).multilineTextAlignment(.center).padding(.horizontal, 16).foregroundStyle(ChatColors.secondary).padding(.top, 6)
@@ -364,23 +378,25 @@ struct ChatWelcome: View {
                     suggestionGrid.padding(.top, 16)
                 }
             }
-            Spacer(minLength: 40)
+            Spacer(minLength: typeSize.isAccessibilitySize ? 12 : 40)
             Spacer(minLength: 0).frame(maxHeight: 60)
         }.frame(maxWidth: .infinity, maxHeight: .infinity).foregroundStyle(ChatColors.ink)
         .animation(Motion.reduced ? nil : Motion.std(Motion.standard), value: subtitle)
         .animation(Motion.reduced ? nil : Motion.std(Motion.standard), value: offline)
     }
 
-    /// Things to ask, two to a row: the line icon, then the words.
+    /// Things to ask, two to a row: the line icon, then the words. Very large text: one to a row and one fewer, so the
+    /// words are whole and the greeting stays above them.
     private var suggestionGrid: some View {
-        let examples = Array(shownExamples.prefix(4))
-        return LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+        let large = typeSize.isAccessibilitySize
+        let examples = Array(shownExamples.prefix(large ? 3 : 4))
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: large ? 1 : 2), spacing: 8) {
             ForEach(examples.indices, id: \.self) { index in
                 let example = examples[index]
-                Button { suggest?(example.text) } label: {
+                Button { choose(index, example) } label: {
                     HStack(spacing: 10) {
                         Image(systemName: example.symbol).font(.system(size: 17)).foregroundStyle(ChatColors.muted).frame(width: 22)
-                        Text(example.label).font(.subheadline).foregroundStyle(ChatColors.ink).multilineTextAlignment(.leading).lineLimit(2)
+                        Text(example.label).font(.subheadline).foregroundStyle(ChatColors.ink).multilineTextAlignment(.leading).lineLimit(large ? nil : 2)
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 14).padding(.vertical, 8).frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
@@ -392,6 +408,10 @@ struct ChatWelcome: View {
         .frame(maxWidth: 600).padding(.horizontal, 16)
         .modifier(StaggeredRise(index: 2))
         .task { await ideas.refresh() }
+    }
+
+    private func choose(_ index: Int, _ example: StarterIdeas.Example) {
+        suggest?(example.text)
     }
 
     /// No model yet: an OpenAI key first (the default service for new phones), a DeepSeek sign-in second.
@@ -486,21 +506,222 @@ struct ChatHeadingBar<Content: View>: View {
 }
 
 /// 顶栏和输入区浮在消息上：消息铺满整页，从它们下面滚过；滚到下面的内容在边缘淡出
-/// （iOS 26 起用系统的滚动边缘效果）。
+/// （iOS 26 起用系统的滚动边缘效果，以前的系统用 [FadingBars]）。
 struct FloatingBars<Top: View, Bottom: View>: ViewModifier {
     let top: Top
     let bottom: Bottom
+    var page: Color = ChatColors.chat
+    @State private var list = FloatingBarsList()
 
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, macOS 26.0, *) {
+        if #available(iOS 26.0, *) {
             content
-                .safeAreaBar(edge: .top, spacing: 0) { top }
-                .safeAreaBar(edge: .bottom, spacing: 0) { bottom }
+                .environment(\.floatingBarsList, list)
+                .safeAreaBar(edge: .top, spacing: 0) { top.background { FloatingBarEdge(edge: .top, list: list) } }
+                .safeAreaBar(edge: .bottom, spacing: 0) { bottom.background { FloatingBarEdge(edge: .bottom, list: list) } }
                 .scrollEdgeEffectStyle(.soft, for: .all)
         } else {
-            content
-                .safeAreaInset(edge: .top, spacing: 0) { top }
-                .safeAreaInset(edge: .bottom, spacing: 0) { bottom }
+            content.modifier(FadingBars(top: top, bottom: bottom, page: page))
+        }
+    }
+}
+
+/// [FloatingBars] before iOS 26, which has no scroll-edge effect.
+struct FadingBars<Top: View, Bottom: View>: ViewModifier {
+    let top: Top
+    let bottom: Bottom
+    let page: Color
+
+    func body(content: Content) -> some View {
+        content
+            .safeAreaInset(edge: .top, spacing: 0) { top.background { BarFade(edge: .top, page: page) } }
+            .safeAreaInset(edge: .bottom, spacing: 0) { bottom.background { BarFade(edge: .bottom, page: page) } }
+    }
+}
+
+/// What lies behind a floating bar before iOS 26: the page's own backdrop once more, its edge fading, so messages go out
+/// under the bar instead of running through the portrait, the status bar and below the composer.
+private struct BarFade: View {
+    let edge: VerticalEdge
+    let page: Color
+    /// From `out` past the bar's edge, where messages are whole, to `into` it, where they are gone.
+    private static let out: CGFloat = 26, into: CGFloat = 14
+
+    var body: some View {
+        let top = edge == .top
+        let fade = LinearGradient(stops: [(0, 0), (0.25, 0.2), (0.5, 0.62), (0.75, 0.92), (1, 1)].map { .init(color: .black.opacity($0.1), location: $0.0) },
+                                  startPoint: top ? .bottom : .top, endPoint: top ? .top : .bottom).frame(height: Self.out + Self.into)
+        page
+            .mask {
+                VStack(spacing: 0) {
+                    if top { Rectangle(); fade } else { fade; Rectangle() }
+                }
+            }
+            .padding(top ? .bottom : .top, -Self.out)
+            .ignoresSafeArea(edges: top ? .top : .bottom)
+            .allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
+extension EnvironmentValues {
+    /// The floating bars of the screen this list is under (FloatingBars), for FloatingBarsListMark.
+    @Entry var floatingBarsList: FloatingBarsList? = nil
+}
+
+/// Which list the floating bars cover, told to them directly. SwiftUI hands the bars to the list through the chain of
+/// scroll-edge collectors above it (this screen's, then the navigation stack's, then the window's). On the test
+/// iPhone (2026-12-04 and 12-05) the list sometimes ended up with the navigation stack's collector instead: only the status
+/// bar's blur was left (top 102 pt, bottom none) until the app was relaunched. Each bar also names the list itself
+/// (UIScrollEdgeElementContainerInteraction), which keeps both blurs whichever collector the list was given.
+@MainActor final class FloatingBarsList {
+    private final class Weak<Object: AnyObject> {
+        weak var object: Object?
+        init(_ object: Object) { self.object = object }
+    }
+    /// By mark, not by list: the list's rows can be made anew inside the same scroll view (`HostMessageHistory.rebuild`),
+    /// and then the new mark reports before the old one goes. Kept by list, the old one took the new one's place away,
+    /// both bars lost the list, and the blur fell to the status bar's until the app was relaunched (2026-12-23).
+    private var lists: [(mark: Weak<FloatingBarsListMark.Mark>, list: Weak<UIScrollView>)] = []
+    private var bars: [Weak<FloatingBarEdge.Marker>] = []
+
+    /// The newest list still on screen: a list fading out (a conversation switch) gives way to the one fading in.
+    private var current: UIScrollView? { lists.last { $0.list.object?.window != nil }?.list.object }
+
+    func listAppeared(_ list: UIScrollView, by mark: FloatingBarsListMark.Mark) {
+        forget(mark)
+        lists.append((Weak(mark), Weak(list)))
+        point()
+    }
+
+    func listLeft(by mark: FloatingBarsListMark.Mark) {
+        forget(mark)
+        point()
+    }
+
+    private func forget(_ mark: FloatingBarsListMark.Mark) {
+        lists.removeAll { $0.mark.object == nil || $0.mark.object === mark || $0.list.object == nil }
+    }
+
+    func barAppeared(_ bar: FloatingBarEdge.Marker) {
+        bars.removeAll { $0.object == nil || $0.object === bar }
+        bars.append(Weak(bar))
+        bar.point(at: current)
+    }
+
+    private func point() {
+        let list = current
+        for bar in bars { bar.object?.point(at: list) }
+    }
+}
+
+/// The bar's background: finds the bar's own view around it and names the list on it. The interaction sends the list
+/// what blurs inside the view it is on (the bar's band, its glass buttons), so it goes on the bar, not on this
+/// empty background.
+struct FloatingBarEdge: UIViewRepresentable {
+    let edge: UIRectEdge
+    let list: FloatingBarsList
+
+    func makeUIView(context: Context) -> Marker { Marker(edge: edge, list: list) }
+    func updateUIView(_ marker: Marker, context: Context) {}
+
+    final class Marker: UIView {
+        private let edge: UIRectEdge
+        private let list: FloatingBarsList
+        private weak var bar: UIView?
+        private var interaction: UIInteraction?
+
+        init(edge: UIRectEdge, list: FloatingBarsList) {
+            self.edge = edge
+            self.list = list
+            super.init(frame: .zero)
+            isUserInteractionEnabled = false
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            attach()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            attach()
+        }
+
+        func point(at list: UIScrollView?) {
+            guard #available(iOS 26.0, *), let interaction = interaction as? UIScrollEdgeElementContainerInteraction,
+                  interaction.scrollView !== list else { return }
+            interaction.scrollView = list
+        }
+
+        private func attach() {
+            guard #available(iOS 26.0, *) else { return }
+            let found = window == nil ? nil : barView()
+            guard found !== bar || (found != nil && interaction == nil) else { return }
+            if let interaction { bar?.removeInteraction(interaction) }
+            interaction = nil
+            bar = found
+            guard let found else { return }
+            let interaction = UIScrollEdgeElementContainerInteraction()
+            interaction.edge = edge
+            found.addInteraction(interaction)
+            self.interaction = interaction
+            list.barAppeared(self)
+        }
+
+        /// The outermost view around this one covering exactly the same area: the bar this is the background of.
+        private func barView() -> UIView? {
+            guard let window, bounds.width > 0, bounds.height > 0 else { return nil }
+            let area = convert(bounds, to: window)
+            var bar: UIView?
+            var view = superview
+            while let current = view, current !== window {
+                let frame = current.convert(current.bounds, to: window)
+                if frame.height > area.height + 1 || frame.width > area.width + 1 { break }
+                if abs(frame.minX - area.minX) < 1, abs(frame.minY - area.minY) < 1,
+                   abs(frame.width - area.width) < 1, abs(frame.height - area.height) < 1 { bar = current }
+                view = current.superview
+            }
+            return bar
+        }
+    }
+}
+
+/// Inside a list the floating bars cover (in its content): tells them which scroll view it is.
+struct FloatingBarsListMark: UIViewRepresentable {
+    @Environment(\.floatingBarsList) private var list
+
+    func makeUIView(context: Context) -> Mark { Mark() }
+    func updateUIView(_ mark: Mark, context: Context) {
+        mark.list = list
+        mark.report()
+    }
+
+    final class Mark: UIView {
+        weak var list: FloatingBarsList?
+        private weak var reported: UIScrollView?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            report()
+        }
+
+        func report() {
+            guard let list else { return }
+            var view = superview
+            while let current = view, !(current is UIScrollView) { view = current.superview }
+            let scroll = window == nil ? nil : view as? UIScrollView
+            guard scroll !== reported else { return }
+            reported = scroll
+            if let scroll { list.listAppeared(scroll, by: self) } else { list.listLeft(by: self) }
         }
     }
 }

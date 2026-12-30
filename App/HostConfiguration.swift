@@ -51,7 +51,7 @@ struct HostSettings: View {
 
     /// Sections with a page of their own elsewhere in 设置.
     private static let elsewhere: Set<String> = ["subagent", "agent-loop", "bash-sandbox", "pwsh-sandbox", "web", "web-search-deepseek",
-                                                 "web-deepseek-api", "permission", "agent-default-model", "agent-preset-registry"]
+                                                 "web-deepseek-api", "permission", "session-log-deepseek", "agent-default-model", "agent-preset-registry"]
 
     private struct RunRow: Identifiable {
         let ns: String, symbol: String, title: String, value: String?
@@ -158,7 +158,7 @@ private struct SettingsValueEditor: View {
 
     var body: some View {
         NavigationStack {
-            Form {
+            SettingsForm {
                 if let issue { Text(issue).foregroundStyle(.red) }
                 Group {
                     if secret {
@@ -244,7 +244,7 @@ private struct NamespaceEditor: View {
     private var secrets: [[String]] { (section["secrets"] as? [Object] ?? []).compactMap { $0["path"] as? [String] } }
 
     var body: some View {
-        Form {
+        SettingsForm {
             ForEach(values.keys.sorted(), id: \.self) { key in
                 // Nested credential slots have individual protected editors.
                 if !secrets.contains(where: { $0.first == key }) {
@@ -341,57 +341,6 @@ enum LocalPluginFiles {
         guard let dependencies = raw as? [String: String] else { throw CocoaError(.fileReadCorruptFile) }
         return dependencies
     }
-
-    #if os(macOS)
-    private static func imports(in home: URL) -> URL { home.appending(path: "plugin-imports", directoryHint: .isDirectory) }
-
-    /// pnpm's file dependency can be read again on later installs, so it points at the app-owned snapshot.
-    nonisolated static func retain(_ folder: URL, in home: URL) throws -> URL {
-        let fm = FileManager.default
-        let directory = imports(in: home)
-        try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let destination = directory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
-        do { try fm.copyItem(at: folder, to: destination) }
-        catch { try? fm.removeItem(at: destination); throw error }
-        return destination
-    }
-
-    static func installedImport(named name: String, in home: URL) -> URL? {
-        let profile = profile(in: home)
-        guard let spec = (try? dependencies(at: profile))?[name] else { return nil }
-        return importURL(spec, profile: profile, home: home)
-    }
-
-    static func restoreSpec(for bundle: HostPluginBundle, in home: URL) throws -> String {
-        let profile = profile(in: home)
-        guard let recorded = try dependencies(at: profile)[bundle.name], !recorded.isEmpty else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
-        for prefix in ["file:", "link:"] where recorded.hasPrefix(prefix) {
-            let url = URL(filePath: String(recorded.dropFirst(prefix.count)), relativeTo: profile).standardizedFileURL
-            return prefix + url.path
-        }
-        if recorded.contains(":") { return recorded }
-        return bundle.name + "@" + (bundle.version ?? recorded)
-    }
-
-    static func removeIfUnused(_ directory: URL?, in home: URL) {
-        guard let directory else { return }
-        let profile = profile(in: home)
-        guard let dependencies = try? dependencies(at: profile),
-              !dependencies.values.contains(where: { importURL($0, profile: profile, home: home) == directory.standardizedFileURL }) else { return }
-        try? FileManager.default.removeItem(at: directory)
-    }
-
-    private static func importURL(_ spec: String, profile: URL, home: URL) -> URL? {
-        guard spec.hasPrefix("file:") else { return nil }
-        let path = String(spec.dropFirst(5))
-        let url = URL(filePath: path, directoryHint: .isDirectory, relativeTo: profile).standardizedFileURL
-        guard url.deletingLastPathComponent().path == imports(in: home).path,
-              UUID(uuidString: url.lastPathComponent) != nil else { return nil }
-        return url
-    }
-    #endif
 }
 
 /// Exports the installed plugin package directory; profile settings and credentials
@@ -425,48 +374,26 @@ struct LocalPluginShare: View {
             archive = nil
         }) {
             if let archive {
-                #if os(macOS)
-                VStack(spacing: 14) {
-                    Text(archive.lastPathComponent).font(.headline)
-                    ShareLink(item: archive)
-                    Button("保存") {
-                        Task {
-                            do { if try await MacFileExport.save(archive) != nil { sharing = false } }
-                            catch { failure = error.localizedDescription; sharing = false }
-                        }
-                    }
-                    Button("完成") { sharing = false }
-                }.padding(24)
-                #else
                 ExportShareSheet(items: [archive])
-                #endif
             }
         }
         if let failure { Text(failure).font(.footnote).foregroundStyle(.secondary) }
     }
 
-    nonisolated static func export(_ name: String, home: URL = .applicationSupportDirectory.appending(path: "DSH", directoryHint: .isDirectory)) throws -> URL {
+    nonisolated static func export(_ name: String, home: URL = AppProfile.engineHome) throws -> URL {
         let fm = FileManager.default
         guard name.utf8.count <= 214,
               name.range(of: #"\A(?:@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*\z"#,
                          options: .regularExpression) != nil else { throw HostError(String(localized: "这个插件不能分享。")) }
         let profile = LocalPluginFiles.profile(in: home)
         let dependency = try LocalPluginFiles.dependencies(at: profile)[name]
-        #if os(macOS)
-        guard dependency != nil else { throw HostError(String(localized: "这个插件不能分享。")) }
-        #else
         guard dependency == "file:node_modules/" + name else {
             throw HostError(String(localized: "这个插件不能分享。"))
         }
-        #endif
         let modules = profile.resolvingSymlinksInPath().appending(path: "node_modules", directoryHint: .isDirectory)
         let package = modules.appending(path: name).resolvingSymlinksInPath().standardizedFileURL
         let direct = modules.appending(path: name).path
-        #if os(macOS)
-        let installed = package.path.hasPrefix(modules.path + "/.pnpm/") && package.path.hasSuffix("/node_modules/" + name)
-        #else
         let installed = false
-        #endif
         guard package.path == direct || installed else {
             throw HostError(String(localized: "插件目录已变更，请刷新后重试。"))
         }
@@ -522,7 +449,6 @@ struct LocalPluginShare: View {
     }
 }
 
-#if os(iOS)
 // MARK: - 模型
 
 /// A provider's first letter in a disc.
@@ -531,15 +457,15 @@ private struct Monogram: View {
     var body: some View {
         Text(name.first.map { String($0).uppercased() } ?? "?")
             .font(.subheadline.weight(.semibold)).foregroundStyle(ChatColors.ink)
-            .frame(width: 32, height: 32).background(ChatColors.muted.opacity(0.14), in: Circle())
+            .frame(width: 32, height: 32).background(ChatColors.wash.opacity(0.14), in: Circle())
             .accessibilityHidden(true)
     }
 }
 
-/// 模型: 新对话默认, DeepSeek (opening the account page), the host's own
+/// 模型: 默认模型 (Pallas's: the main conversation, new conversations, rooms and automations), DeepSeek (opening the account page), the host's own
 /// 模型服务 (`llm-pi-ai` routes) and, on this phone, 决策 AI for phone control.
 struct HostModelsPage: View {
-    @ObservedObject var remote: Conversation
+    let remote: Conversation
     let host: Harness?
     let hostLabel: String
     @ObservedObject private var account = DeepSeekAccount.shared
@@ -553,8 +479,6 @@ struct HostModelsPage: View {
     @State private var unsupported = false
     @State private var channelIssue: String?
     @State private var catalogIssue: String?
-    @State private var saving = false
-    @State private var saveIssue: String?
     @State private var editingDefaults = false
     @State private var revision = 0
 
@@ -565,7 +489,8 @@ struct HostModelsPage: View {
         let official = showsChatGPT ? 2 : 1
         let ready = (deepSeekReady ? 1 : 0) + (showsChatGPT && chatGPT.signedIn ? 1 : 0)
             + channels.filter { $0.health == .ready }.count
-        return hostLabel + String(localized: " · \(official + channels.count) 个模型服务 · \(ready) 个可用")
+        let company = (official: 0, ready: 0)
+        return hostLabel + String(localized: " · \(official + company.official + channels.count) 个模型服务 · \(ready + company.ready) 个可用")
     }
 
     var body: some View {
@@ -575,9 +500,10 @@ struct HostModelsPage: View {
                     Text(summary).font(.subheadline).foregroundStyle(ChatColors.muted).padding(.horizontal, 4).padding(.bottom, 20)
                 }
                 defaultsCard
-                SettingsCard(title: String(localized: "官方")) {
+                SettingsCard(title: String(localized: "可以用的")) {
                     if showsChatGPT { chatGPTRow; SettingsDivider() }
                     deepSeekRow
+                    if showsChatGPT { SettingsDivider(); ownKeyRow; if LocalModels.hasServer { SettingsDivider(); localModelRow } }
                 }
                 if host == nil {
                     OfflineMessage(symbol: "wifi.slash", title: String(localized: "未连接"))
@@ -585,6 +511,18 @@ struct HostModelsPage: View {
                     OfflineMessage(symbol: "nosign", title: String(localized: "这台设备不支持添加模型服务"), detail: String(localized: "更新电脑上的服务后再试"))
                 } else if let channelIssue, channels == nil {
                     OfflineMessage(symbol: "exclamationmark.triangle", title: String(localized: "没能读取模型服务"), detail: channelIssue) { revision += 1 }
+                } else if let channels, let host, showsChatGPT {
+                    // This phone's own keys are behind 自己的 API Key; what is left was set up some other way.
+                    let others = channels.filter { !$0.id.hasPrefix(ThirdPartyChannel.route) }
+                    if !others.isEmpty {
+                        SettingsCard(title: String(localized: "自定义")) {
+                            ForEach(Array(others.enumerated()), id: \.element.id) { index, channel in
+                                if index > 0 { SettingsDivider() }
+                                NavigationLink { HostChannelForm(host: host, route: channel.id, conversation: remote) { revision += 1 } } label: { channelRow(channel).contentShape(Rectangle()) }
+                                    .buttonStyle(.plain).accessibilityIdentifier("channel-" + channel.id)
+                            }
+                        }
+                    }
                 } else if let channels, let host {
                     SettingsCard(title: String(localized: "自定义")) {
                         ForEach(Array(channels.enumerated()), id: \.element.id) { index, channel in
@@ -603,20 +541,20 @@ struct HostModelsPage: View {
             }.padding(16)
         }
         .foregroundStyle(ChatColors.ink)
-        .background(ChatColors.canvas.ignoresSafeArea())
+        .background(ChatColors.page.ignoresSafeArea())
         .navigationTitle("模型").navigationBarTitleDisplayMode(.large)
         .task(id: "\(revision)/\(chatGPT.revision)") { await load() }
         .refreshable { await load() }
         .sheet(isPresented: $editingDefaults, onDismiss: { revision += 1 }) {
-            if let host { HostPanelView(panel: .models, chat: remote, host: host, editingDefaults: true).id(ObjectIdentifier(host)) }
+            if let host, let defaults { DefaultModelSheet(chat: remote, host: host, settings: defaults).id(ObjectIdentifier(host)) }
         }
     }
 
-    // MARK: 新对话默认
+    // MARK: 默认模型
 
     private var defaultDescription: String {
         guard let value = defaults?.value, !value.model.isEmpty else { return String(localized: "选择模型") }
-        let name = catalog.first { $0.channel == value.provider && $0.model == value.model }?.name ?? value.provider + " / " + value.model
+        let name = ModelName.display(catalog.first { $0.channel == value.provider && $0.model == value.model }?.name ?? value.provider + " / " + value.model, provider: value.provider)
         return [name, value.effort.map(ModelBudget.effortLabel)].compactMap { $0 }.joined(separator: " · ")
     }
 
@@ -629,33 +567,15 @@ struct HostModelsPage: View {
         return nil
     }
 
-    private var canEditDefaults: Bool { host != nil && defaults?.writable == true && catalogLoaded && !saving }
+    private var canEditDefaults: Bool { host != nil && defaults?.writable == true && catalogLoaded }
 
     private var defaultsCard: some View {
-        let remember = defaults?.value.remember
-        return SettingsCard(title: remember ?? true ? String(localized: "新对话默认（上次选择）") : String(localized: "新对话默认（固定）"), footer: saveIssue ?? catalogIssue) {
-            if let flag = remember {
-                SettingsSegmented(options: [(true, String(localized: "沿用上次")), (false, String(localized: "固定默认"))],
-                             selection: Binding(get: { flag }, set: { saveMode($0) }), expand: true, enabled: { _ in canEditDefaults })
-                    .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 4)
-            }
+        SettingsCard(title: String(localized: "默认模型"), footer: catalogIssue) {
             Button { editingDefaults = true } label: {
                 SettingsRowLabel(symbol: "cpu", title: defaultDescription,
-                                 subtitle: saving ? String(localized: "正在保存并确认默认值…") : defaultReason, chevron: canEditDefaults, tinted: false)
+                                 subtitle: defaultReason, chevron: canEditDefaults, tinted: false)
                     .padding(.horizontal, 16).padding(.vertical, 4)
             }.buttonStyle(.plain).disabled(!canEditDefaults).accessibilityIdentifier("modelsNewChatDefault")
-        }
-    }
-
-    private func saveMode(_ remember: Bool) {
-        guard let host, let current = defaults, current.writable, current.value.remember != remember else { return }
-        var desired = current.value
-        desired.remember = remember
-        saving = true; saveIssue = nil
-        Task {
-            defer { saving = false }
-            do { defaults = try await current.save(desired, on: host) }
-            catch { saveIssue = (error as? HostError)?.message ?? String(localized: "没能确认默认模型已保存。刷新后再看看。") }
         }
     }
 
@@ -668,15 +588,45 @@ struct HostModelsPage: View {
         NavigationLink { ChatGPTAccountPage() } label: {
             HStack(spacing: 12) {
                 Monogram(name: "ChatGPT")
-                Text(verbatim: "ChatGPT").foregroundStyle(ChatColors.ink)
-                Spacer()
-                Text(chatGPT.signedIn ? String(localized: "可用") : String(localized: "去登录")).font(.subheadline)
-                    .foregroundStyle(chatGPT.signedIn ? ChatColors.muted : Color.accentColor)
+                TitleAndValue { Text(verbatim: "ChatGPT").foregroundStyle(ChatColors.ink) } value: {
+                    Text(chatGPT.signedIn ? String(localized: "可用") : String(localized: "去登录")).font(.subheadline)
+                        .foregroundStyle(chatGPT.signedIn ? ChatColors.muted : Color.accentColor)
+                }
                 Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(ChatColors.muted.opacity(0.6))
             }.frame(minHeight: 54).padding(.horizontal, 16).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityIdentifier("modelsChatGPT")
     }
 
+
+
+
+    /// 本机模型 runs in this phone's app and feeds its engine only, like 用 ChatGPT 登录.
+    private var localModelRow: some View {
+        let count = LocalModels.shared.ready.count
+        return NavigationLink { LocalModelPage() } label: {
+            HStack(spacing: 12) {
+                SettingsIconDisc(symbol: "cpu")
+                Text("本机模型").foregroundStyle(ChatColors.ink)
+                Spacer()
+                if count > 0 { Text("\(count) 个").font(.subheadline).foregroundStyle(ChatColors.muted) }
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(ChatColors.muted.opacity(0.6))
+            }.frame(minHeight: 54).padding(.horizontal, 16).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityIdentifier("settingsLocalModel")
+    }
+
+    /// Services the person has a key for: any address that speaks the same interface.
+    private var ownKeyRow: some View {
+        let count = ThirdPartyProviders.configured().count
+        return NavigationLink { ThirdPartyListPage() } label: {
+            HStack(spacing: 12) {
+                SettingsIconDisc(symbol: "key")
+                Text("自己的 API Key").foregroundStyle(ChatColors.ink)
+                Spacer()
+                if count > 0 { Text("\(count) 个").font(.subheadline).foregroundStyle(ChatColors.muted) }
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(ChatColors.muted.opacity(0.6))
+            }.frame(minHeight: 54).padding(.horizontal, 16).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityIdentifier("settingsThirdParty")
+    }
 
     /// DeepSeek always opens the account page: signing in there is what makes it usable.
     private var deepSeekRow: some View {
@@ -684,9 +634,9 @@ struct HostModelsPage: View {
         return NavigationLink { DeepSeekAccountPage() } label: {
             HStack(spacing: 12) {
                 Monogram(name: "DeepSeek")
-                Text("DeepSeek").foregroundStyle(ChatColors.ink)
-                Spacer()
-                Text(ready ? String(localized: "可用") : String(localized: "去登录")).font(.subheadline).foregroundStyle(ready ? ChatColors.muted : Color.accentColor)
+                TitleAndValue { Text("DeepSeek").foregroundStyle(ChatColors.ink) } value: {
+                    Text(ready ? String(localized: "可用") : String(localized: "去登录")).font(.subheadline).foregroundStyle(ready ? ChatColors.muted : Color.accentColor)
+                }
                 Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(ChatColors.muted.opacity(0.6))
             }.frame(minHeight: 54).padding(.horizontal, 16).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityIdentifier("modelsDeepSeek")
@@ -735,7 +685,6 @@ struct HostModelsPage: View {
         }
     }
 }
-#endif
 
 // MARK: - 联网搜索（主机）
 
@@ -768,7 +717,7 @@ struct HostWebSearchPage: View {
                         NavigationLink {
                             WebSearchModelPage(models: openAIModels, selected: searchModel, settings: modelSettings) { searchModel = $0 }
                         } label: {
-                            SettingsRowLabel(title: String(localized: "联网搜索模型"), value: searchModel.isEmpty ? String(localized: "自动") : searchModel, chevron: false)
+                            SettingsRowLabel(title: String(localized: "上网搜索模型"), value: searchModel.isEmpty ? String(localized: "自动") : searchModel, chevron: false)
                         }.accessibilityIdentifier("webSearchModel")
                     }
                 }.listRowBackground(ChatColors.chip)
@@ -795,7 +744,7 @@ struct HostWebSearchPage: View {
                         }.accessibilityIdentifier("webSearchAdvanced")
                     }.listRowBackground(ChatColors.chip)
                 } else {
-                    OfflineMessage(symbol: "nosign", title: String(localized: "这台设备没有联网搜索设置")).listRowBackground(Color.clear)
+                    OfflineMessage(symbol: "nosign", title: String(localized: "这台设备没有上网搜索设置")).listRowBackground(Color.clear)
                 }
                 if let issue { Text(issue).foregroundStyle(.red).listRowBackground(ChatColors.chip) }
             } else if let issue {
@@ -805,7 +754,7 @@ struct HostWebSearchPage: View {
                 ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear)
             }
         }
-        .settingsPage(String(localized: "联网搜索"))
+        .settingsPage(String(localized: "上网搜索"))
         .task(id: ObjectIdentifier(host)) {
             settings = nil
             await load()
@@ -931,7 +880,7 @@ private struct WebSearchModelPage: View {
                 }
             }.listRowBackground(ChatColors.chip)
         }
-        .settingsPage(String(localized: "联网搜索模型"))
+        .settingsPage(String(localized: "上网搜索模型"))
     }
 
     private func row(_ title: String, id: String) -> some View {

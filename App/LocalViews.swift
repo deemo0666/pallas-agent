@@ -1,30 +1,35 @@
 import SwiftUI
-import UserNotifications
 import WebKit
 
 // MARK: - 设置
 
-/// The hub's categories, each a page of its own. The raw values name the rows for UI tests
-/// (`settingsGroup.<raw>`) and keep their old spelling: `ai` is 权限 (all the permissions, one page), `hosts` is 高级.
+/// The hub's rows. The raw values name them for UI tests (`settingsGroup.<raw>`) and keep their old spelling: `account`
+/// is 模型, `ai` is 权限, `hosts` is 高级, `help` is 关于. All but 外观, 通用 and 高级 are one page and open it straight away.
 enum SettingsCategory: String, CaseIterable, Identifiable {
-    case account, abilities, ai, appearance, general, help, hosts
+    case account, ai, appearance, general, hosts, help
+    case abilities
     var id: String { rawValue }
+
+    /// What is set once and concerns what Pallas may do, then the app itself.
+    static let cards: [[SettingsCategory]] = {
+        [[.account, .abilities, .ai], [.appearance, .general, .hosts, .help]]
+    }()
 
     var title: String {
         switch self {
-        case .account: String(localized: "账号与模型")
+        case .account: String(localized: "模型")
         case .ai: String(localized: "权限")
         case .abilities: String(localized: "能力")
         case .appearance: String(localized: "外观")
         case .general: String(localized: "通用")
         case .hosts: String(localized: "高级")
-        case .help: String(localized: "帮助与关于")
+        case .help: String(localized: "关于")
         }
     }
 
     var symbol: String {
         switch self {
-        case .account: "key"
+        case .account: "spark"
         case .ai: "shield"
         case .abilities: "tap"
         case .appearance: "half"
@@ -33,42 +38,44 @@ enum SettingsCategory: String, CaseIterable, Identifiable {
         case .help: "info"
         }
     }
+
+    /// The page behind the row, when it is one.
+    var page: SettingsTarget? {
+        switch self {
+        case .account: .models
+        case .ai: .permission
+        case .help: .about
+        default: nil
+        }
+    }
 }
 
 /// What the hub shows next to rows that depend on the connected host.
 private struct HostFacts: Equatable {
     var permission: String?
     var permissionRisky = false
-    var plugins: Int?
 }
 
-/// 设置: search, a card with the three things to set up (账号, 手机操控, 我的电脑), then one row
-/// per category — 账号与模型, 能力, 对话, 外观, 通用, 帮助与关于, 高级 — each opening its own page.
+/// 设置, what is set once: search, Pallas 账号 (who the person is), then the rows — 模型, 权限, 日历与邮箱, 通知, and 外观, 通用, 高级,
+/// 关于. What Pallas can use is on Pallas's page (`PallasHome`); the search here still finds those pages.
 struct PreferencesView: View {
-    @ObservedObject var remote: Conversation
-    /// The active host's name (overview card, 运行参数, 模型).
+    let remote: Conversation
+    /// The active host's name (运行参数, 模型).
     var hostName: String? = nil
-    /// Opens 我的电脑; the host list lives outside settings.
+    /// Opens 我的设备 and its SSH 主机 from a search; they live outside settings.
     var openRemoteHosts: (() -> Void)? = nil
-    /// 手机操控页的「去插件市场」和「回到对话里说一句」，由外壳接上。
-    var openPluginMarket: (() -> Void)? = nil
-    var askInChat: ((String) -> Void)? = nil
-    /// Sends a sentence in the chat on this phone and shows the chat: 开通手机操控 from 手机操控 and its plugin.
+    var openSSHHosts: (() -> Void)? = nil
+    /// The page behind a row of 它能用什么.
+    var ability: (Ability) -> AnyView = { _ in AnyView(EmptyView()) }
+    /// Sends a sentence in the chat on this phone and shows the chat: 开通手机操控 from its plugin.
     var sendInChat: ((String) -> Void)? = nil
     /// 本机运行 switched on or off: the shell connects to it or lets it go.
     var engineChanged: ((Bool) -> Void)? = nil
     /// The host in use is this phone's own engine.
     var onPhone = false
-    @ObservedObject private var account = DeepSeekAccount.shared
-    @ObservedObject private var chatGPT = ChatGPTAccount.shared
-    private var claudeSignedIn: Bool { false }
-    @AppStorage("thirdPartySaved") private var thirdPartySaved = 0
     @AppStorage(EmbeddedEngine.enabledKey) private var engineEnabled = true
     @AppStorage("accentPalette") private var paletteName = "石墨"
-    @AppStorage("hostProfiles") private var profileData = Data()
-    @AppStorage("notifyEnabled") private var notifyEnabled = true
     @AppStorage("settingsSearchRecent") private var recentText = ""
-    @Environment(\.scenePhase) private var scenePhase
     @State private var query = ""
     /// The search field shows once the magnifier in the top-right corner is tapped, as the drawer's does.
     @State private var searchOpen = false
@@ -79,11 +86,9 @@ struct PreferencesView: View {
     @State private var pageRoute: SettingsTarget?
     /// Two columns: the hub on the left, `selected` beside it.
     @State private var split = false
-    @State private var selected = SettingsCategory.account
+    @State private var selected = SettingsCategory.general
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @State private var thirdPartyCount = 0
     @State private var facts = HostFacts()
-    @State private var notifyStatus: UNAuthorizationStatus?
     /// 本机运行 is about to be switched off: asks first.
     @State private var confirmEngineOff = false
 
@@ -91,13 +96,6 @@ struct PreferencesView: View {
     private var hostLabel: String { hostName ?? String(localized: "我的电脑") }
     private var searching: Bool { searchOpen || searchFocused || !query.isEmpty }
     private var recent: [String] { recentText.split(separator: "\n").map(String.init) }
-    private var hostCount: Int {
-        HostProfileCache.decode(profileData).count
-    }
-    /// Computers and paired phones / iPads, for 我的设备.
-    private var deviceCount: Int {
-        hostCount
-    }
     private var version: String {
         let info = Bundle.main.infoDictionary
         return info?["CFBundleShortVersionString"] as? String ?? "0.1.0"
@@ -128,11 +126,8 @@ struct PreferencesView: View {
         .navigationDestination(item: $route) { destination($0) }
         .navigationDestination(item: $category) { categoryPage($0) }
         .task(id: host.map { ObjectIdentifier($0) }) { await loadFacts() }
-        .task(id: scenePhase) {
-            if scenePhase == .active { notifyStatus = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus }
-        }
-        .onAppear(perform: refreshKeyState)
-        .onChange(of: thirdPartySaved) { _, _ in refreshKeyState() }
+        // Back from 权限: the row says what was chosen there.
+        .onChange(of: route) { _, now in if now == nil { Task { await loadFacts() } } }
     }
 
     private var hubColumn: some View {
@@ -153,7 +148,7 @@ struct PreferencesView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     Text(selected.title).font(.title.weight(.bold)).padding(.horizontal, 4).padding(.bottom, 14)
                         .accessibilityAddTraits(.isHeader)
-                    SettingsCard { categoryRows(selected) }
+                    if selected == .abilities { AbilityRows(host: host, page: ability) } else { SettingsCard { categoryRows(selected) } }
                 }.padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 20)
             }
         }
@@ -235,8 +230,10 @@ struct PreferencesView: View {
         switch spot.target {
         case .textSize, .foldTurns: if split { selected = .appearance } else { route = .theme }
         case .engine: if split { selected = .hosts } else { category = .hosts }
-        case .language: if split { selected = .general } else { category = .general }
+        case .language, .education: if split { selected = .general } else { category = .general }
         case .remoteHosts: openRemoteHosts?()
+        case .sshHosts: openSSHHosts?()
+        case .guide: AppGuide.asked.send()
         default: route = spot.target
         }
     }
@@ -244,89 +241,43 @@ struct PreferencesView: View {
     // MARK: Hub
 
     @ViewBuilder private var hub: some View {
-        setupCard.padding(.bottom, 18)
-        SettingsCard {
-            ForEach(Array(SettingsCategory.allCases.enumerated()), id: \.element) { index, group in
-                if index > 0 { SettingsDivider() }
-                let value = categoryValue(group)
-                let chosen = split && selected == group
-                Button {
-                    if split { selected = group }
-                    else if group == .appearance { route = .theme }
-                    // 权限 is one page: it opens straight away.
-                    else if group == .ai { route = .permission }
-                    else { category = group }
-                } label: {
-                    SettingsRowLabel(symbol: group.symbol, title: group.title, value: value.text,
-                                     valueColor: value.color, dot: value.dot, chevron: !split, selected: chosen).padding(.horizontal, 16)
-                        .background(chosen ? ChatColors.selected : Color.clear)
-                }.buttonStyle(SettingsRowStyle()).accessibilityAddTraits(chosen ? .isSelected : [])
-                    .accessibilityLabel(group.title).accessibilityValue(value.text ?? "")
-                    .accessibilityIdentifier("settingsGroup." + group.rawValue)
+        ForEach(SettingsCategory.cards, id: \.self) { card in
+            SettingsCard {
+                ForEach(Array(card.enumerated()), id: \.element) { index, group in
+                    if index > 0 { SettingsDivider() }
+                    let value = categoryValue(group)
+                    let chosen = split && group.page == nil && selected == group
+                    Button {
+                        if let page = group.page { route = page }
+                        else if split { selected = group }
+                        else if group == .appearance { route = .theme }
+                        else { category = group }
+                    } label: {
+                        SettingsRowLabel(symbol: group.symbol, title: group.title, value: value.text,
+                                         valueColor: value.color, dot: value.dot, chevron: !split || group.page != nil, selected: chosen).padding(.horizontal, 16)
+                            .background(chosen ? ChatColors.selected : Color.clear)
+                    }.buttonStyle(SettingsRowStyle()).accessibilityAddTraits(chosen ? .isSelected : [])
+                        .accessibilityLabel(group.title).accessibilityValue(value.text ?? "")
+                        .accessibilityIdentifier("settingsGroup." + group.rawValue)
+                }
             }
         }
         Text(verbatim: "Pallas Agent").font(.caption.weight(.semibold)).foregroundStyle(ChatColors.muted)
             .frame(maxWidth: .infinity).padding(.top, 8)
     }
 
-    /// 已登录, nothing with a key of one's own, else 未登录.
-    private var accountValue: String? {
-        if account.signedIn || (onPhone && (chatGPT.signedIn || claudeSignedIn)) { return String(localized: "已登录") }
-        return thirdPartyCount > 0 ? nil : String(localized: "未登录")
-    }
 
     /// The short current value on a category row.
     private func categoryValue(_ group: SettingsCategory) -> (text: String?, color: Color?, dot: Color?) {
         switch group {
-        case .account: (accountValue, nil, nil)
+        case .account: (onPhone && !remote.modelName.isEmpty ? ModelName.display(remote.modelName, provider: remote.modelProvider) : nil, nil, nil)
         case .appearance: (paletteName.localized, nil, Color.accentColor)
         case .help:
             if let newer = UpdateChecker.shared.newer { (String(localized: "有新版 ") + newer.version, Color.accentColor, nil) }
             else { (version, nil, nil) }
         case .ai: (facts.permission, facts.permissionRisky ? SettingsStyle.warning : nil, nil)
-        case .abilities, .general, .hosts: (nil, nil, nil)
+        default: (nil, nil, nil)
         }
-    }
-
-    /// The three things a person sets up, each with its state and the page that does it:
-    /// 账号 (signed in, or a key of their own), 手机操控 and 我的设备.
-    private var setupCard: some View {
-        let onComputer = !onPhone && linkLabel.on
-        let signedIn = account.signedIn || (onPhone && (chatGPT.signedIn || claudeSignedIn))
-        return HStack(spacing: 0) {
-            stateCell("key", String(localized: "账号"),
-                      signedIn ? String(localized: "已登录") : thirdPartyCount > 0 ? String(localized: "已填 API Key") : String(localized: "去登录"),
-                      pending: !signedIn && thirdPartyCount == 0) {
-                if !signedIn && thirdPartyCount > 0 { route = .thirdParty; return }
-                if !signedIn {
-                    if split { selected = .account } else { category = .account }
-                    return
-                }
-                route = onPhone && claudeSignedIn && !account.signedIn && !chatGPT.signedIn ? .claude
-                    : onPhone && !account.signedIn ? .chatGPT : .account
-            }
-                .accessibilityIdentifier("setupAccount")
-            stateCell("desktop", String(localized: "我的设备"),
-                      onComputer ? String(localized: "已连接 ") + hostLabel : deviceCount > 0 ? String(localized: "\(deviceCount) 台") : String(localized: "去连接"),
-                      pending: !onComputer && deviceCount == 0) { openRemoteHosts?() }
-                .disabled(openRemoteHosts == nil).accessibilityIdentifier("preferencesProvider")
-        }.background(ChatColors.chip, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-    }
-
-    /// One cell of the setup card; `pending` tints the value as something still to do.
-    private func stateCell(_ symbol: String, _ title: String, _ value: String, pending: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 3) {
-                LineGlyph(name: symbol, size: 20).foregroundStyle(ChatColors.ink).padding(.bottom, 3)
-                Text(title).font(.footnote).foregroundStyle(ChatColors.muted).lineLimit(1).minimumScaleFactor(0.75)
-                Text(value).font(.subheadline.weight(.semibold)).foregroundStyle(pending ? Color.accentColor : ChatColors.ink)
-                    .lineLimit(1).minimumScaleFactor(0.75)
-            }.padding(.leading, 16).padding(.trailing, 4).padding(.top, 14).padding(.bottom, 14)
-                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-        }.buttonStyle(SettingsRowStyle())
-            .accessibilityElement(children: .ignore).accessibilityLabel(title).accessibilityValue(value)
-            .accessibilityAddTraits(.isButton)
     }
 
     // MARK: Category pages
@@ -342,7 +293,7 @@ struct PreferencesView: View {
     @ViewBuilder private func categoryPage(_ group: SettingsCategory) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                SettingsCard { categoryRows(group) }
+                if group == .abilities { AbilityRows(host: host, page: ability) } else { SettingsCard { categoryRows(group) } }
             }.padding(.horizontal, 16).padding(.top, 8)
         }
         .settingsPage(group.title)
@@ -352,56 +303,12 @@ struct PreferencesView: View {
 
     @ViewBuilder private func categoryRows(_ group: SettingsCategory) -> some View {
         switch group {
-        case .account:
-            if onPhone {
-                link(.chatGPT, "key", "ChatGPT", value: chatGPT.signedIn ? String(localized: "已登录") : String(localized: "未登录"))
-                    .accessibilityIdentifier("settingsChatGPT")
-                SettingsDivider()
-            }
-            link(.thirdParty, "box", String(localized: "使用自己的 API Key"), value: thirdPartyCount > 0 ? String(localized: "\(thirdPartyCount) 个") : nil)
-                .accessibilityIdentifier("settingsThirdParty")
-            SettingsDivider()
-            link(.account, "key", String(localized: "DeepSeek 账号"), value: account.signedIn ? String(localized: "已登录") : String(localized: "未登录"))
-                .accessibilityIdentifier("settingsAccount")
-            SettingsDivider()
-            link(.models, "spark", String(localized: "模型")).accessibilityIdentifier("settingsModels")
-        case .abilities:
-            link(.plugins, "blocks", String(localized: "插件"), value: facts.plugins.flatMap { $0 > 0 ? String(localized: "\($0) 个") : nil })
-            SettingsDivider()
-            Button { openRemoteHosts?() } label: {
-                SettingsRowLabel(symbol: "desktop", title: String(localized: "我的设备"),
-                                 value: deviceCount > 0 ? String(localized: "\(deviceCount) 台") : nil).padding(.horizontal, 16)
-            }.buttonStyle(SettingsRowStyle()).disabled(openRemoteHosts == nil).accessibilityIdentifier("settingsComputers")
-            #if os(iOS)
-            SettingsDivider()
-            link(.connectors, "envelope", String(localized: "连接器")).accessibilityIdentifier("settingsConnectors")
-            #endif
-            SettingsDivider()
-            link(.webSearch, "globe", String(localized: "联网搜索"))
-            if EmbeddedEngine.available {
-                SettingsDivider()
-                link(.memory, "brain", String(localized: "记忆"), value: MemoryFiles.phone.settings().enabled ? String(localized: "已开启") : String(localized: "未开启"))
-                    .accessibilityIdentifier("settingsMemory")
-                SettingsDivider()
-                link(.folders, "folder", String(localized: "授权文件夹")).accessibilityIdentifier("settingsFolders")
-            }
-        case .ai:
-            link(.permission, "shield", String(localized: "权限"), value: facts.permission,
-                 valueColor: facts.permissionRisky ? SettingsStyle.warning : nil)
-                .accessibilityIdentifier("preferencesPermission")
-        case .appearance: EmptyView()
         case .general:
             LanguageRow()
             SettingsDivider()
             link(.interface, "panel", String(localized: "界面"))
             SettingsDivider()
-            link(.notifications, "bell", String(localized: "通知"), value: notifyValue.text, valueColor: notifyValue.color)
-            SettingsDivider()
-            link(.privacy, "share", String(localized: "隐私与分享"))
-            SettingsDivider()
             link(.storage, "box", String(localized: "存储空间")).accessibilityIdentifier("settingsStorage")
-        case .help:
-            link(.about, "info", String(localized: "关于"), value: UpdateChecker.shared.newer.map { String(localized: "有新版 ") + $0.version } ?? version)
         case .hosts:
             if EmbeddedEngine.available {
                 SettingsToggleRow(symbol: "phone", title: String(localized: "本机运行"),
@@ -423,37 +330,22 @@ struct PreferencesView: View {
             SettingsDivider()
             link(.performance, "bolt", String(localized: "性能"), value: PerformanceSettings.shared.mode.title)
                 .accessibilityIdentifier("settingsPerformance")
+            SettingsDivider()
+            link(.memory, "brain", String(localized: "记忆"), value: MemoryFiles.phone.settings().enabled ? String(localized: "已开启") : String(localized: "未开启"))
+                .accessibilityIdentifier("settingsMemory")
+        default: EmptyView()
         }
-    }
-
-    private var linkLabel: (text: String, warn: Bool, on: Bool) {
-        switch remote.phase {
-        case .ready, .replying: (String(localized: "已连接"), false, true)
-        case .connecting: (String(localized: "正在连接…"), false, false)
-        case .offline: remote.notice == nil ? (String(localized: "未连接"), false, false) : (String(localized: "连接失败"), true, false)
-        }
-    }
-
-    private var notifyValue: (text: String, color: Color?) {
-        if !notifyEnabled { return (String(localized: "已关闭"), ChatColors.muted.opacity(0.7)) }
-        if notifyStatus == .denied { return (String(localized: "系统已关闭"), SettingsStyle.warning) }
-        return (String(localized: "已开启"), nil)
-    }
-
-    private func refreshKeyState() {
-        thirdPartyCount = ThirdPartyProviders.configured().count
     }
 
     private func loadFacts() async {
         guard let host else { facts = HostFacts(); return }
         var next = HostFacts()
-        if let state = try? await HostPermissionState.read(host, session: nil), !state.invalidDefault, !state.hostDefault.isEmpty {
-            let option = state.options.first { $0.value == state.hostDefault } ?? PermissionOption(value: state.hostDefault)
+        // What the open conversation runs under; without one, what a new conversation gets.
+        if let state = try? await HostPermissionState.read(host, session: host.sessionID), !state.invalidDefault,
+           let value = state.current ?? (state.hostDefault.isEmpty ? nil : state.hostDefault) {
+            let option = state.options.first { $0.value == value } ?? PermissionOption(value: value)
             next.permission = option.title
             next.permissionRisky = option.risk != nil
-        }
-        if let bundles = try? await host.rpcValue("pluginManager/listBundles", args: [:]) as? [Object] {
-            next.plugins = bundles.filter { $0["installed"] as? Bool != false }.count
         }
         guard !Task.isCancelled else { return }
         facts = next
@@ -467,27 +359,26 @@ struct PreferencesView: View {
         switch target {
         case .account: DeepSeekAccountPage()
         case .chatGPT: ChatGPTAccountPage()
-        case .claude, .decisionAI, .phone, .phoneCall, .observe, .tailscale: EmptyView()
+        case .claude, .enterprise, .decisionAI, .phone, .phoneCall, .observe, .tailscale: EmptyView()
         case .thirdParty: ThirdPartyListPage()
+        case .localModel: LocalModelPage()
         case .models: HostModelsPage(remote: remote, host: host, hostLabel: hostLabel)
-        case .permission: HostPermissionView(host: host)
+        case .permission: HostPermissionView(host: host, hostLabel: hostLabel)
         case .memory: MemoryPage()
         case .webSearch:
             if let host { HostWebSearchPage(host: host) }
-            else { OfflineFeaturePage(title: String(localized: "联网搜索")) }
+            else { OfflineFeaturePage(title: String(localized: "上网搜索")) }
         case .plugins:
             if let host { pluginsScreen(host).navigationTitle("插件") } else { OfflineFeaturePage(title: String(localized: "插件")) }
         case .folders: AuthorizedFoldersPage()
         case .theme: ThemeSettings()
-        case .interface, .enterSends, .quickPanel, .tableTint: InterfaceSettings()
+        case .interface, .enterSends, .quickPanel: InterfaceSettings()
         case .notifications: NotificationSettingsPage()
         case .privacy: PrivacySettingsPage(host: host, hostLabel: hostLabel)
+        case .mcp:
+            if let host { McpServersPage(host: host) } else { OfflineFeaturePage(title: "MCP") }
         case .connectors:
-            #if os(iOS)
             ConnectorsPage()
-            #else
-            EmptyView()
-            #endif
         case .performance: PerformanceSettingsPage()
         case .engineStatus: EngineStatusPage(remote: remote)
         case .storage: StoragePage(host: host)
@@ -496,9 +387,8 @@ struct PreferencesView: View {
         case .engineParams:
             if let host { HostSettings(host: host, hostLabel: hostLabel) } else { OfflineFeaturePage(title: String(localized: "运行参数")) }
         case .about: AboutSettingsPage()
-        case .community: CommunityPage(remote: remote)
         case .licenses: ThirdPartyLicensesPage()
-        case .textSize, .foldTurns, .remoteHosts, .engine, .language: EmptyView()
+        case .textSize, .foldTurns, .remoteHosts, .sshHosts, .engine, .language, .education, .guide: EmptyView()
         }
     }
 }

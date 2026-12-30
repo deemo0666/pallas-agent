@@ -11,8 +11,9 @@ const HOOK = Symbol.for('dsh.ios.lanTool');
 const LIMIT_MS = 11 * 60 * 1000;
 
 const text = { type: 'string' };
-// `desktop`: only the Mac app's browser has it (tabs, importing a site's sign-in from Chrome); the iPhone app's tool list stays as it is. Its words come
-// from the Mac app (bridge `prompt`).
+// `desktop`: only the Mac app's browser has it (tabs, importing a site's sign-in from Chrome). Its words come from
+// the Mac app (bridge `prompt`). `macOwn`: both apps have it, each built its own way: the iPhone app's words are
+// in prompts/browser.cjs, and the Mac app offers it only with words of its own.
 const TOOLS = [
   { name: 'browser_open', action: 'open', prompt: P.open, parameters: { url: { ...text, required: true }, new_tab: { type: 'boolean', desktop: true } } },
   { name: 'browser_read', action: 'read', prompt: P.read, parameters: {} },
@@ -23,6 +24,8 @@ const TOOLS = [
   { name: 'browser_run_js', action: 'script', prompt: P.script, parameters: { script: { ...text, required: true } } },
   { name: 'browser_tabs', action: 'tabs', prompt: null, desktop: true, parameters: { switch: { type: 'integer' }, close: { type: 'integer' } } },
   { name: 'browser_import_chrome', action: 'importChrome', prompt: null, desktop: true, parameters: { site: { ...text, required: true } } },
+  { name: 'browser_upload', action: 'upload', prompt: P.upload, macOwn: true,
+    parameters: { element: { type: 'integer' }, selector: text, files: { type: 'array', items: text, required: true } } },
 ];
 
 // Models fill unused fields with blanks ("", 0, false); the app reads an absent field as "not given".
@@ -59,8 +62,8 @@ exports.bridge = function bridge(send, { desktop = false, prompt = null } = {}) 
     for (const tool of TOOLS) {
       if (tool.desktop && !desktop) continue;
       const words = prompt?.tools?.[tool.name];
-      const description = words?.description ?? tool.prompt?.description;
-      // A Mac-only tool the app gave no words for is left out.
+      const description = words?.description ?? (desktop && tool.macOwn ? null : tool.prompt?.description);
+      // A tool the Mac app gave no words for, when it needs them, is left out.
       if (!description) continue;
       const parameters = {};
       for (const [key, { desktop: desktopOnly, ...schema }] of Object.entries(tool.parameters)) {

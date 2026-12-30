@@ -231,7 +231,7 @@ struct DirectAccessPage: View {
                                 Spacer()
                                 Image(systemName: "chevron.up.chevron.down").font(.footnote).foregroundStyle(ChatColors.muted)
                             }.padding(.horizontal, 13).frame(minHeight: 48)
-                                .background(ChatColors.muted.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+                                .background(ChatColors.wash.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
                                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(ChatColors.line, lineWidth: 0.8))
                                 .contentShape(Rectangle())
                         }.accessibilityLabel("服务商").accessibilityIdentifier("directService")
@@ -253,7 +253,7 @@ struct DirectAccessPage: View {
                                 if fetching { ProgressView() }
                                 else { Image(systemName: "chevron.up.chevron.down").font(.footnote).foregroundStyle(ChatColors.muted) }
                             }.padding(.horizontal, 13).frame(minHeight: 48)
-                                .background(ChatColors.muted.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+                                .background(ChatColors.wash.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
                                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(ChatColors.line, lineWidth: 0.8))
                                 .contentShape(Rectangle())
                         }.buttonStyle(.plain).disabled(fetching)
@@ -279,7 +279,7 @@ struct DirectAccessPage: View {
                                     Text(Self.formatTokens(preset)).font(.caption.weight(chosen ? .semibold : .regular))
                                         .foregroundStyle(chosen ? Color.accentColor : ChatColors.ink)
                                         .frame(maxWidth: .infinity, minHeight: 32)
-                                        .background(chosen ? Color.accentColor.opacity(0.16) : ChatColors.muted.opacity(0.1), in: Capsule())
+                                        .background(chosen ? Color.accentColor.opacity(0.16) : ChatColors.wash.opacity(0.1), in: Capsule())
                                         .overlay { if chosen { Capsule().strokeBorder(Color.accentColor.opacity(0.6)) } }
                                         .contentShape(Capsule())
                                 }.buttonStyle(.plain).accessibilityAddTraits(chosen ? .isSelected : [])
@@ -306,7 +306,7 @@ struct DirectAccessPage: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .foregroundStyle(ChatColors.ink)
-        .background(ChatColors.canvas.ignoresSafeArea())
+        .background(ChatColors.page.ignoresSafeArea())
         .navigationTitle(providerID == nil ? "添加 API Key" : "编辑 API Key").settingsNavigationTitle()
         .confirmationDialog("删除这个 API Key", isPresented: $confirmingRemoval, titleVisibility: .visible) {
             Button("删除", role: .destructive, action: remove)
@@ -462,7 +462,7 @@ private struct DirectModelPickSheet: View {
                 Spacer()
                 Button { dismiss() } label: {
                     Image(systemName: "xmark").font(.subheadline.weight(.medium))
-                        .frame(width: 32, height: 32).background(ChatColors.muted.opacity(0.12), in: Circle())
+                        .frame(width: 32, height: 32).background(ChatColors.wash.opacity(0.12), in: Circle())
                 }.accessibilityLabel("取消")
             }
             HStack(spacing: 10) {
@@ -473,7 +473,7 @@ private struct DirectModelPickSheet: View {
                     .onSubmit { if custom { choose(trimmed) } }
                 if !query.isEmpty { Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }.accessibilityLabel("清除搜索") }
             }.padding(.horizontal, 14).frame(minHeight: 50)
-                .background(ChatColors.muted.opacity(0.08), in: RoundedRectangle(cornerRadius: 13))
+                .background(ChatColors.wash.opacity(0.08), in: RoundedRectangle(cornerRadius: 13))
                 .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(ChatColors.muted.opacity(0.45)))
             if let problem { Text(problem).font(.caption).foregroundStyle(.red) }
             ScrollView {
@@ -483,7 +483,7 @@ private struct DirectModelPickSheet: View {
                 }
             }.scrollDismissesKeyboard(.immediately)
         }.padding(.horizontal, 20).padding(.vertical, 14)
-            .foregroundStyle(ChatColors.ink).background(ChatColors.panel.ignoresSafeArea())
+            .foregroundStyle(ChatColors.ink).background(ChatColors.page.ignoresSafeArea())
             .directModelSheetSize()
             .onAppear { if models.isEmpty { focused = true } }
     }
@@ -491,26 +491,14 @@ private struct DirectModelPickSheet: View {
 
 private extension View {
     @ViewBuilder func settingsNavigationTitle() -> some View {
-        #if os(iOS)
         navigationBarTitleDisplayMode(.large)
-        #else
-        self
-        #endif
     }
 
     @ViewBuilder func settingsNumberKeyboard() -> some View {
-        #if os(iOS)
         keyboardType(.numbersAndPunctuation)
-        #else
-        self
-        #endif
     }
 
     @ViewBuilder func directModelSheetSize() -> some View {
-        #if os(iOS)
         presentationDetents([.fraction(0.7), .large]).presentationCornerRadius(28)
-        #else
-        desktopSheet(width: 440, height: 440)
-        #endif
     }
 }

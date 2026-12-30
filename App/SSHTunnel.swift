@@ -45,15 +45,6 @@ struct SSHHostKey: Equatable {
         type = algorithm.contains("ed25519") ? "ED25519" : algorithm.contains("rsa") ? "RSA" : algorithm.contains("ecdsa") ? "ECDSA" : algorithm.uppercased()
         fingerprint = "SHA256:" + Data(SHA256.hash(data: bytes)).base64EncodedString().replacingOccurrences(of: "=", with: "")
     }
-
-    /// The file `ssh-keygen -lf` reads on the server for this type.
-    var publicFile: String {
-        switch type {
-        case "RSA": "ssh_host_rsa_key.pub"
-        case "ECDSA": "ssh_host_ecdsa_key.pub"
-        default: "ssh_host_ed25519_key.pub"
-        }
-    }
 }
 
 private final class ForwardBytes: ChannelInboundHandler {
@@ -267,18 +258,6 @@ final class SSHTunnel {
         address = "http://127.0.0.1:" + String(port)
     }
 
-    /// A single-use key from a paired computer for this phone to join its Pallas mesh.
-    func meshInvite() async throws -> (controlURL: String, authKey: String, address: String?) {
-        let output = try await RemoteDSH.withTimeout(client, seconds: 40) {
-            try await self.client.executeCommand("sh -lc 'dsh-local-mesh-invite'", maxResponseSize: 4096)
-        }
-        let reply = try JSONSerialization.jsonObject(with: Data(output.readableBytesView)) as? [String: Any]
-        guard let url = reply?["controlURL"] as? String, let key = reply?["authKey"] as? String else {
-            throw HostError(String(localized: "这台电脑暂时不能开通在外面连接。"), code: reply?["error"] as? String ?? "mesh")
-        }
-        return (url, key, reply?["address"] as? String)
-    }
-
     /// The computer's main conversation with its own Pallas (the session the chat opens when the person switches to
     /// this computer) and the computer's name; nil when it is too old to say.
     func mainConversation() async -> (session: String?, name: String?, segments: [String])? {
@@ -305,15 +284,9 @@ final class SSHTunnel {
         catch { throw report.fail(error) }
     }
 
-    /// A logged-in SSH connection to a saved computer and nothing else: Pallas on a paired computer
-    /// also answers the Claude desktop bridge (`pallas-claude`, see ClaudeDesktop) on it.
-    static func client(_ profile: HostProfile, secret: String, passphrase: String) async throws -> SSHClient {
-        let report = SSHReportRecorder(profile)
-        do {
-            let client = try await connect(profile, secret: secret, passphrase: passphrase, invite: nil, report: report)
-            report.succeed(detail: nil)
-            return client
-        } catch { throw report.fail(error) }
+    /// An address as 网络详情 shows it.
+    private static func shown(_ host: String, port: Int) -> String {
+        return host + ":" + String(port)
     }
 
     /// Logs in on the preferred address that answers, with the pinned host key.
@@ -354,15 +327,12 @@ final class SSHTunnel {
             if hosts.isEmpty { hosts = [profile.address] }
             // A pairing code was just read, so its addresses are current; otherwise check even a single one,
             // because a computer that moved is found again by Bonjour (same host key, checked below).
-            if let best = await PairedReach.pick(hosts, port: profile.port, checkingOne: invite == nil) {
+            let best = await PairedReach.pick(hosts, port: profile.port, checkingOne: invite == nil)
+            if let best {
                 hosts = [best] + hosts.filter { $0 != best }
-            } else if invite == nil, let moved = await PallasHostFinder.locate(pin: pin) {
-                hosts = [moved.address] + hosts.filter { $0 != moved.address }
-                sshPort = moved.port
-                relocation = moved
             }
             if hosts[0] != profile.address || sshPort != profile.port {
-                report.set { $0.sshEndpoint = (profile.username.isEmpty ? "" : profile.username + "@") + hosts[0] + ":" + String(sshPort) }
+                report.set { $0.sshEndpoint = (profile.username.isEmpty ? "" : profile.username + "@") + Self.shown(hosts[0], port: sshPort) }
             }
         }
         var connectedClient: SSHClient?
@@ -376,7 +346,7 @@ final class SSHTunnel {
             }
             let candidatePort = idx == 0 ? sshPort : profile.port
             if idx > 0 {
-                report.set { $0.sshEndpoint = (profile.username.isEmpty ? "" : profile.username + "@") + candidate + ":" + String(candidatePort) }
+                report.set { $0.sshEndpoint = (profile.username.isEmpty ? "" : profile.username + "@") + Self.shown(candidate, port: candidatePort) }
             }
             do {
                 let candidateAuth = idx == 0 ? auth : (secondAuth ?? auth)

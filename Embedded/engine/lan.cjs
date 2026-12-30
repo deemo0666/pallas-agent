@@ -43,16 +43,14 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
           clean[key] = value;
         }
         return new Promise((resolve, reject) => {
-          const publishing = desktop && clean.action === 'advertise';
+          const publishing = clean.action === 'advertise';
           const abort = () => cancel(P.cancelled);
           // Above the longest browse (60 s) plus a connection.
-          // Desktop publishing can also ask the person to approve it.
+          // Publishing can also ask the person to approve it.
           const limit = publishing ? 150000 : 75000;
           const timer = setTimeout(() => cancel(P.timedOut(limit / 1000)), limit);
           function cancel(reason) {
-            if (desktop) {
-              try { send({ lanCancel: id }); } catch {}
-            }
+            try { send({ lanCancel: id }); } catch {}
             finish(new Error(reason));
           }
           function finish(error, value) {
@@ -70,7 +68,9 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
           });
           exec.signal?.addEventListener('abort', abort, {once: true});
           try {
-            send({ lanRequest: id, args: clean, ...(publishing ? { approval: approvalPolicy(exec.agent?.session) } : {}) });
+            const session = exec.agent?.session;
+            send({ lanRequest: id, args: clean, ...(publishing ? { sessionId: session?.id,
+              approval: approvalPolicy(session), permission: require('./permission.cjs').permissionOf(session) } : {}) });
           } catch (error) { finish(error); }
         });
       }

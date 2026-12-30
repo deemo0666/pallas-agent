@@ -16,7 +16,7 @@ struct AskPallasIntent: AppIntent {
                requestValueDialog: IntentDialog(LocalizedStringResource("要 Pallas 办什么？")))
     var request: String
 
-    @Parameter(title: LocalizedStringResource("对话"))
+    @Parameter(title: LocalizedStringResource("对话"), optionsProvider: RequestPlaces())
     var conversation: ConversationEntity?
 
     @Parameter(title: LocalizedStringResource("等待回复"), default: false)
@@ -39,14 +39,15 @@ struct AskPallasIntent: AppIntent {
         guard !text.isEmpty else { throw $request.needsValueError(IntentDialog(LocalizedStringResource("要 Pallas 办什么？"))) }
         let outcome = try await IntentRouter.shared.submit(.ask(text, session: conversation?.id,
                                                                 scope: conversation?.scope, waitForReply: waitForReply))
-        let title = outcome.title ?? ConversationIndex.shared.records[outcome.session]?.title ?? String(localized: "新对话")
+        let place = ConversationIndex.entityID(outcome.session), known = ConversationIndex.shared.records[place]
+        let title = (place == ConversationIndex.mainID ? known?.name : outcome.title ?? known?.name) ?? String(localized: "新对话")
         if waitForReply {
             guard let id = outcome.requestID else { throw CancellationError() }
             let reply = try await IntentRouter.shared.reply(to: id, timeout: .seconds(600))
-            let entity = ConversationEntity(id: outcome.session, scope: outcome.scope, title: title, updatedAt: Date(), lastResult: reply)
+            let entity = ConversationEntity(id: place, scope: outcome.scope, title: title, updatedAt: Date(), lastResult: reply)
             return .result(value: entity, dialog: IntentDialog(stringLiteral: reply))
         }
-        let entity = ConversationEntity(id: outcome.session, scope: outcome.scope, title: title, updatedAt: Date(), lastResult: nil)
+        let entity = ConversationEntity(id: place, scope: outcome.scope, title: title, updatedAt: Date(), lastResult: nil)
         return .result(value: entity, dialog: IntentDialog(LocalizedStringResource("已开始，Pallas 正在办。")))
     }
 }
@@ -55,9 +56,6 @@ struct NewConversationIntent: AppIntent {
     static let title: LocalizedStringResource = "新对话"
     static let description = IntentDescription(LocalizedStringResource("在 Pallas Agent 里开一个新对话。"))
     static let openAppWhenRun = true
-    #if os(macOS)
-    static let authenticationPolicy = IntentAuthenticationPolicy.requiresAuthentication
-    #endif
 
     @MainActor
     func perform() async throws -> some IntentResult {
@@ -70,9 +68,6 @@ struct OpenConversationIntent: OpenIntent {
     static let title: LocalizedStringResource = "打开对话"
     static let description = IntentDescription(LocalizedStringResource("在 Pallas Agent 里打开一个对话。"))
     static let openAppWhenRun = true
-    #if os(macOS)
-    static let authenticationPolicy = IntentAuthenticationPolicy.requiresAuthentication
-    #endif
 
     @Parameter(title: LocalizedStringResource("对话"))
     var target: ConversationEntity
@@ -88,22 +83,6 @@ struct OpenConversationIntent: OpenIntent {
     }
 }
 
-#if os(macOS)
-struct StopMacControlIntent: AppIntent {
-    static let title: LocalizedStringResource = "停止操控 Mac"
-    static let description = IntentDescription(LocalizedStringResource("让 Pallas Agent 停止操作 Mac。"))
-    static let openAppWhenRun = false
-    static let authenticationPolicy = IntentAuthenticationPolicy.alwaysAllowed
-
-    @MainActor
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        let chat = MacSystemActions.shared.chat
-        guard chat.canStop else { return .result(dialog: IntentDialog(LocalizedStringResource("现在没有任务在运行。"))) }
-        chat.stop()
-        return .result(dialog: IntentDialog(LocalizedStringResource("已停止。")))
-    }
-}
-#endif
 
 /// The last reply of a conversation (the most recent one when none is chosen), to pass on in a shortcut.
 struct GetLatestResultIntent: AppIntent {

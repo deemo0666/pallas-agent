@@ -23,7 +23,7 @@ enum PAKernel {
     nonisolated static func askSummary(of event: [String: Any]) -> String {
         let request = event["request"] as? [String: Any] ?? [:]
         if event["event"] as? String == "approval/request" {
-            let display = (request["displayReason"] as? [String: Any])?.values.compactMap { $0 as? String }.first { !$0.isEmpty }
+            let display = AppLanguage.pick((request["displayReason"] as? [String: Any] ?? [:]).compactMapValues { $0 as? String }.filter { !$0.value.isEmpty })
             return display ?? request["reason"] as? String ?? request["toolName"] as? String ?? ""
         }
         return ((request["questions"] as? [[String: Any]])?.first?["question"] as? String) ?? ""

@@ -12,7 +12,7 @@ const LIMIT_MS = 11 * 60 * 1000;
 
 exports.bridge = function bridge(send, { desktop = false } = {}) {
   const pending = new Map();
-  const limit = LIMIT_MS + (desktop ? 2 * 60 * 1000 : 0); // The Mac can also wait for native approval.
+  const limit = LIMIT_MS + 2 * 60 * 1000; // A native approval may take two minutes.
   function register(ctx, defineTool) {
     ctx.systemPrompt.section({
       name: 'tool:run_shortcut',

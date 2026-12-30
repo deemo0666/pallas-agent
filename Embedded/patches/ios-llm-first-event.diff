@@ -1,18 +1,44 @@
---- a/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js	2026-11-13 17:28:55
-+++ b/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js	2026-11-13 17:28:55
-@@ -2031,9 +2031,27 @@
+--- a/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js	2026-12-04 20:00:09
++++ b/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js	2026-12-04 20:00:22
+@@ -2161,18 +2161,51 @@
+ 						count
+ 					});
+ 				});
+-				const iterator = toStreamChunks(snapshot.models.streamSimple(model, context, {
++				// iOS: a request that is never answered usually sits on a dead connection (seen after the app was
++				// suspended) and only fails one to two minutes later, so after 45 s without an answer the retry policy
++				// tries again. The answer is pi-ai's `start` (the server sent its response headers), which
++				// toStreamChunks drops, or else the first chunk. Waiting for the first chunk instead failed healthy
++				// requests: a long conversation on a thinking model, its cache gone after a model switch, takes 40-50 s
++				// to its first word, and every retry sent the whole conversation again. From the answer on, the idle
++				// watchdog decides.
++				let answered;
++				const answer = new Promise((resolve) => {
++					answered = resolve;
++				});
++				const events = snapshot.models.streamSimple(model, context, {
+ 					...profileOptions(profile, reasoning, apiKey),
+ 					...options.temperature === void 0 ? {} : { temperature: options.temperature },
+ 					...options.maxTokens === void 0 ? {} : { maxTokens: options.maxTokens },
+ 					...options.sessionId === void 0 ? {} : { sessionId: String(options.sessionId) },
+ 					signal: watchdog.signal,
  					headers: requestHeaders(profile.headers, options, model.baseUrl, this.config.prepareHeaders)
- 				}), model.contextWindow, options.signal, model.id)[Symbol.asyncIterator]();
+-				}), model.contextWindow, options.signal, model.id, digest)[Symbol.asyncIterator]();
++				});
++				const iterator = toStreamChunks((async function* () {
++					for await (const event of events) {
++						if (event.type === "start") answered();
++						yield event;
++					}
++				})(), model.contextWindow, options.signal, model.id, digest)[Symbol.asyncIterator]();
  				let exhausted = false;
-+				// iOS: a request that gets no event at all usually sits on a dead connection (seen after the
-+				// app was suspended) and only fails one to two minutes later. Healthy replies start within
-+				// seconds, so give up on the first event after 45 s and let the retry policy try again.
-+				let awaitingFirst = true;
++				let awaitingAnswer = true;
  				try {
  					while (true) {
 -						const result = await watchdog.next(iterator);
 +						let result;
-+						if (awaitingFirst) {
++						if (awaitingAnswer) {
++							awaitingAnswer = false;
 +							const pending = watchdog.next(iterator);
 +							pending.catch(() => {});
 +							let timer;
@@ -20,11 +46,11 @@
 +								timer = setTimeout(() => reject(new LlmError("pi-ai no response within 45 s", "TIMEOUT")), 45e3);
 +							});
 +							try {
-+								result = await Promise.race([pending, late]);
++								await Promise.race([pending, answer, late]);
 +							} finally {
 +								clearTimeout(timer);
 +							}
-+							awaitingFirst = false;
++							result = await pending;
 +						} else result = await watchdog.next(iterator);
  						if (result.done) {
  							exhausted = true;

@@ -28,6 +28,11 @@ final class TurnKeepAlive {
     /// The newest reply's text, set by the shell that holds the conversation; its first sentence
     /// becomes the body of the "replied" notification.
     var replyPreview: (() -> String?)?
+    /// What went wrong when the newest reply broke off, set with `replyPreview`; nil when it ended well.
+    var replyFailure: (() -> String?)?
+    /// The conversation on screen still shows its turn as going on, set with `replyPreview`: how it ended comes over another
+    /// connection than the engine's count of turns, a moment later.
+    var replyOpen: (() -> Bool)?
     /// The conversation on screen, set with `replyPreview`; tapping "办好了" opens it again.
     var replySession: (() -> String?)?
     private var leftSession: String?
@@ -35,7 +40,10 @@ final class TurnKeepAlive {
     private init() {
         let center = NotificationCenter.default
         center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { TurnKeepAlive.shared.leaving() }
+            MainActor.assumeIsolated {
+                TurnKeepAlive.shared.leaving()
+                TurnKeepAlive.shared.leavingRemote()
+            }
         }
         center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { TurnKeepAlive.shared.back() }
@@ -58,8 +66,8 @@ final class TurnKeepAlive {
         if let leftAt {
             Log.engine.notice("reply keep-alive: turns ended \(Int(Date().timeIntervalSince(leftAt)), privacy: .public) s after leaving, continued task \(self.task != nil, privacy: .public)")
         }
-        if UIApplication.shared.applicationState != .active, leftAt != nil {
-            let first = ReplyNotificationPreview.firstSentence(replyPreview?())
+        // A reply that was only Pallas's emoji reaction is nothing to be called back for.
+        if UIApplication.shared.applicationState != .active, leftAt != nil, AnswerPieces.loneEmoji(replyPreview?() ?? "") == nil {
             // The Apple model's one line comes a moment after the turn ends; without it, the reply's first sentence.
             let ended = Date().addingTimeInterval(-1)
             var hold: UIBackgroundTaskIdentifier = .invalid
@@ -72,15 +80,50 @@ final class TurnKeepAlive {
             let run = offScreen
             Task {
                 defer { if hold != .invalid { UIApplication.shared.endBackgroundTask(hold); hold = .invalid } }
+                for _ in 0..<20 where replyOpen?() == true { try? await Task.sleep(for: .milliseconds(100)) }
+                let first = ReplyNotificationPreview.firstSentence(replyPreview?())
                 // The shell's newest reply and the one line may be another conversation's: a task names itself.
-                if run == nil {
+                if run == nil, let failure = replyFailure?() {
+                    notify(failure, id: "turn-done", session: session, as: .failed)
+                } else if run == nil {
                     let line = AppleModel.available ? await AppleModelSummaries.shared.line(after: ended, wait: 2.5) : nil
-                    notify(String(localized: "办好了"), body: line ?? first, id: "turn-done", session: session)
+                    notify(String(localized: "办好了"), body: line ?? first, id: "turn-done", session: session, as: .done)
                 }
                 try? await Task.sleep(for: .milliseconds(300))
             }
         }
         end(success: true)
+    }
+
+    /// A reply on a paired computer. The phone holds no turn of its own for it, but for the half minute iOS still
+    /// runs the app after the person leaves, the connection stays up: a reply that ends then says 办好了 like one here.
+    func remoteReplying(_ replying: Bool) {
+        let was = remoteOpen
+        remoteOpen = replying
+        guard was, !replying else { return }
+        if UIApplication.shared.applicationState != .active, remoteBridge != .invalid {
+            let first = ReplyNotificationPreview.firstSentence(replyPreview?())
+            if let failure = replyFailure?() { notify(failure, id: "turn-done", session: remoteLeftSession, as: .failed) }
+            else { notify(String(localized: "办好了"), body: first, id: "turn-done", session: remoteLeftSession, as: .done) }
+        }
+        endRemote()
+    }
+
+    private var remoteOpen = false
+    private var remoteBridge = UIBackgroundTaskIdentifier.invalid
+    private var remoteLeftSession: String?
+
+    private func leavingRemote() {
+        guard remoteOpen, remoteBridge == .invalid else { return }
+        remoteLeftSession = replySession?()
+        remoteBridge = UIApplication.shared.beginBackgroundTask(withName: "Remote reply") {
+            MainActor.assumeIsolated { TurnKeepAlive.shared.endRemote() }
+        }
+    }
+
+    private func endRemote() {
+        if remoteBridge != .invalid { UIApplication.shared.endBackgroundTask(remoteBridge); remoteBridge = .invalid }
+        remoteLeftSession = nil
     }
 
     /// A turn started off screen (Shortcuts' 「运行自动化任务」) gets the background time and the
@@ -161,13 +204,14 @@ final class TurnKeepAlive {
         guard leftAt != nil else { return }
         Log.engine.notice("reply keep-alive ended by iOS, turns open \(self.active, privacy: .public)")
         if active > 0, let run = offScreen {
-            notify(run.title, body: String(localized: "还没做完，打开 Pallas Agent 接着做"), id: "turn-paused", session: leftSession)
+            notify(run.title, body: String(localized: "还没做完，打开 Pallas Agent 接着做"), id: "turn-paused", session: leftSession, as: .failed)
             if let at = run.deliveredAt { PAKernel.notePaused(task: run.task, deliveredAt: at) }
-        } else if active > 0 { notify(String(localized: "回复已暂停，打开 Pallas Agent 继续"), id: "turn-paused") }
+        } else if active > 0 { notify(String(localized: "回复已暂停，打开 Pallas Agent 继续"), id: "turn-paused", as: .failed) }
         end(success: false)
     }
 
     private func back() {
+        endRemote()
         guard leftAt != nil || task != nil || bridge != .invalid else { return }
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["turn-paused"])
         end(success: true)
@@ -198,8 +242,9 @@ final class TurnKeepAlive {
         }
     }
 
-    /// Only when the person allowed notifications.
-    private func notify(_ title: String, body: String? = nil, id: String, session: String? = nil) {
+    /// Only when the person allowed notifications, here and in iOS.
+    private func notify(_ title: String, body: String? = nil, id: String, session: String? = nil, as choice: NotificationChoice) {
+        guard choice.allowed else { return }
         Task {
             let center = UNUserNotificationCenter.current()
             guard [.authorized, .provisional, .ephemeral].contains(await center.notificationSettings().authorizationStatus) else { return }

@@ -6,7 +6,7 @@ options:
 settings:
   # export.py takes these from the main app target in project.yml.
   MARKETING_VERSION: "0.5.4"
-  CURRENT_PROJECT_VERSION: "27"
+  CURRENT_PROJECT_VERSION: "43"
   # Keep the same installable build usable on iOS 18 when the selected device already ships Swift Span.
   OTHER_SWIFT_STDLIB_TOOL_FLAGS: $(inherited) --back-deploy-swift-span
   # Change to your own identifier (and the App Group in the entitlements follows it).
@@ -51,7 +51,6 @@ targets:
       GENERATE_INFOPLIST_FILE: YES
       INFOPLIST_FILE: App/Info.plist
       ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-      ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: Midnight Frost Ink
       INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
       OTHER_LDFLAGS: -weak_framework FoundationModels -weak_framework ContactsUI
   PallasCoreWidgets:

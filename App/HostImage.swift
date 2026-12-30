@@ -81,11 +81,7 @@ struct HostImage: Codable, Equatable {
         return cache
     }()
     private nonisolated static func keep(_ image: PlatformImage, _ key: String) {
-        #if os(macOS)
-        let cost = Int(image.size.width * image.size.height) * 4
-        #else
         let cost = Int(image.size.width * image.scale * image.size.height * image.scale) * 4
-        #endif
         shown.setObject(image, forKey: key as NSString, cost: cost)
     }
 
@@ -122,17 +118,13 @@ struct HostImage: Codable, Equatable {
     }
 
     nonisolated static func platformImage(_ bitmap: CGImage) -> PlatformImage {
-        #if os(macOS)
-        PlatformImage(cgImage: bitmap, size: .zero)
-        #else
         PlatformImage(cgImage: bitmap)
-        #endif
     }
 }
 
 /// A host can return a workspace path or a content-addressed receipt. A bookmarked picker
 /// file may have changed since upload, so verify its digest while making a private preview copy.
-struct SentFileSource {
+struct SentFileSource: Equatable {
     let name: String
     let id: String?
     let workspacePath: String?
@@ -157,11 +149,7 @@ struct SentFileSource {
         guard digest.utf8.count == 64, digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { throw missing }
         let records = UserDefaults.standard.array(forKey: Self.key(host.origin)) as? [[String: Data]]
         let bookmark = records?.compactMap { $0[id] }.last
-        #if os(iOS)
-        let local = EmbeddedEngine.shared.owns(host) ? URL.applicationSupportDirectory.appending(path: "DSH/attachments/v1/files") : nil
-        #else
-        let local = host.localEngineHome?.appending(path: "attachments/v1/files")
-        #endif
+        let local = EmbeddedEngine.shared.owns(host) ? AppProfile.engineHome.appending(path: "attachments/v1/files") : nil
         return try await Task.detached(priority: .userInitiated) {
             var stale = false
             let stored = local?.appending(path: String(digest.prefix(2))).appending(path: digest).appendingPathComponent(name)
@@ -278,9 +266,7 @@ private struct HostImageCell: View {
     @State private var open = false
     @State private var place = CGRect.zero
     @State private var viewerID = UUID()
-    #if os(iOS)
     @ObservedObject private var viewer = PictureViewer.shared
-    #endif
     init(host: Harness, ref: HostImage, square: CGFloat?, gallery: [HostImage], index: Int) {
         self.host = host; self.ref = ref; self.square = square; self.gallery = gallery; self.index = index
         scope = host.origin.absoluteString + "/" + host.sessionID
@@ -292,11 +278,7 @@ private struct HostImageCell: View {
         return HostImage.fitted(thumbnail?.size ?? CGSize(width: ref.width, height: ref.height))
     }
     @ViewBuilder var body: some View {
-        #if os(macOS)
-        tile.sheet(isPresented: $open) { preview.frame(minWidth: 460, minHeight: 340) }
-        #else
         tile
-        #endif
     }
 
     private var preview: some View {
@@ -309,25 +291,19 @@ private struct HostImageCell: View {
         Group {
             if let thumbnail {
                 Button {
-                    #if os(iOS)
                     PictureViewer.shared.show(thumbnail, title: ref.name ?? String(localized: "图片"), from: place, id: viewerID, pages: gallery.map { item in
                         PictureViewer.Page(title: item.name ?? String(localized: "图片"), thumbnail: HostImage.shownThumbnail(item, scope: scope), load: { try await host.imageData(item) })
                     }, index: index) {
                         try await host.imageData(ref)
                     }
-                    #else
-                    open = true
-                    #endif
                 } label: {
                     Image(platformImage: thumbnail).resizable().scaledToFill()
                         .frame(width: size.width, height: size.height)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { place = $0 }
-                        #if os(iOS)
                         .opacity(viewer.shown?.id == viewerID ? 0 : 1)
                         .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .contextMenu { PictureMenuItems(image: thumbnail, title: ref.name ?? String(localized: "图片"), load: { try await host.imageData(ref) }) } preview: { Image(platformImage: thumbnail).resizable().scaledToFit() }
-                        #endif
                 }.buttonStyle(.plain).accessibilityLabel("查看图片").accessibilityValue(ref.name ?? "")
             } else if let issue {
                 VStack(alignment: .leading, spacing: 4) {
@@ -417,43 +393,6 @@ struct AttachmentPreview: View {
     }
 }
 
-#if os(macOS)
-struct ZoomImage: View {
-    let image: PlatformImage
-    var onPull: (CGFloat) -> Void = { _ in }
-    var onClose: (CGRect?) -> Void = { _ in }
-    var handsOver = false
-    @State private var zoom: CGFloat = 1
-    @GestureState private var pinch: CGFloat = 1
-
-    var body: some View {
-        GeometryReader { bounds in
-            let fit = min(bounds.size.width / max(1, image.size.width), bounds.size.height / max(1, image.size.height))
-            let scale = fit * clamped(zoom * pinch)
-            ScrollView([.horizontal, .vertical]) {
-                Image(platformImage: image).resizable()
-                    .frame(width: image.size.width * scale, height: image.size.height * scale)
-                    .frame(minWidth: bounds.size.width, minHeight: bounds.size.height)
-            }
-            .defaultScrollAnchor(.center)
-            .simultaneousGesture(MagnifyGesture().updating($pinch) { value, state, _ in state = value.magnification }
-                .onEnded { zoom = clamped(zoom * $0.magnification) })
-            .onTapGesture(count: 2) { zoom = zoom > 1 ? 1 : 2.5 }
-            .accessibilityIdentifier("zoomedHostImage")
-            .accessibilityValue("\(Int((zoom * 100).rounded()))%")
-            .accessibilityAdjustableAction { direction in
-                switch direction {
-                case .increment: zoom = clamped(zoom + 0.5)
-                case .decrement: zoom = clamped(zoom - 0.5)
-                @unknown default: break
-                }
-            }
-        }
-    }
-
-    private func clamped(_ value: CGFloat) -> CGFloat { min(5, max(1, value)) }
-}
-#else
 /// A picture to pinch, double-tap and pan, closed by flicking it up or down.
 struct ZoomImage: UIViewRepresentable {
     let image: UIImage
@@ -604,4 +543,3 @@ struct ZoomImage: UIViewRepresentable {
         view.animate(animatedData)
     }
 }
-#endif

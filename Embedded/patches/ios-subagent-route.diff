@@ -1,6 +1,6 @@
 --- a/node_modules/@deepseek-ai/dsh-tool-subagent/lib/index.js	2026-11-12 14:03:32
 +++ b/node_modules/@deepseek-ai/dsh-tool-subagent/lib/index.js	2026-11-12 14:03:32
-@@ -434,7 +434,10 @@
+@@ -439,6 +439,9 @@
  				const routes = subagentModelSelectionPolicy(subagentModelSelectionProjectionHandle, parent.session);
  				const modelSelectionPolicy = routes === void 0 ? void 0 : { routes };
  				const agentPreset = presets.resolve(args);
@@ -11,4 +11,3 @@
 +				if (modelRequest.provider === void 0 || modelRequest.model === void 0) { delete modelRequest.provider; delete modelRequest.model; }
  				const parentOptions = parentAgentOptionsForDelegation(parent);
  				const requiresRoutePreflight = hasDelegationModelRequest(modelRequest) || hasConfiguredLlmSelection(config.agentOptions);
- 				const requestedChildAgentOptions = requestedAgentOptions(parentOptions, requiresRoutePreflight && providerRouteDefaults !== void 0 ? {

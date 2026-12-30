@@ -1,0 +1,8 @@
+--- a/node_modules/@deepseek-ai/dsh-tool-subagent/lib/index.js
++++ b/node_modules/@deepseek-ai/dsh-tool-subagent/lib/index.js
+@@ -229,1 +229,4 @@
+-			return listSubagentModels(ctx, policyHandle, args, exec);
++			// dsh local: optional string placeholders mean "omitted". Preserve all route checks.
++			const filters = { ...args };
++			for (const field of ["provider", "model"]) if (filters[field]?.trim() === "") delete filters[field];
++			return listSubagentModels(ctx, policyHandle, filters, exec);

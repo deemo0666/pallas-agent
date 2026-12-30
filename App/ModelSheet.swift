@@ -5,6 +5,11 @@
 import SwiftUI
 
 enum ModelName {
+    static func display(_ name: String, provider: String?) -> String {
+        if provider == AppleCloudChannel.route { return AppleCloudChannel.modelName }
+        return name
+    }
+
     /// 模型名的短写：去掉 "DeepSeek-" 前缀，连字符换空格，首字母大写。
     /// `deepseek-v4-pro` → `V4 Pro`。别家的名字（`gpt-5`、`claude-sonnet-4-5`）本来就好读，原样显示。
     static func short(_ raw: String) -> String {
@@ -73,6 +78,11 @@ struct ModelPick: Equatable {
     var channel: String
     var model: String
     var effort: String?
+
+    /// Older hosts and saved conversations can still return a depth for the company route.
+    static func clientEffort(_ effort: String?, for provider: String) -> String? {
+        return effort
+    }
 }
 
 /// `session/modelCatalog`：按渠道分组的模型、未选择时的默认值、读不到的渠道。
@@ -94,7 +104,7 @@ struct HostModelCatalog {
                     return ModelEffortOption(id: id, name: effort["name"] as? String ?? id)
                 }
                 let description = (model["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                return ModelOption(channel: provider, model: id, name: model["name"] as? String ?? id,
+                return ModelOption(channel: provider, model: id, name: ModelName.display(model["name"] as? String ?? id, provider: provider),
                                    detail: description?.isEmpty == false ? description : nil,
                                    efforts: efforts, defaultEffort: reasoning?["defaultEffort"] as? String)
             }
@@ -102,7 +112,7 @@ struct HostModelCatalog {
         }
         let preset = data["default"] as? Object
         if let provider = preset?["provider"] as? String, let model = preset?["model"] as? String {
-            fallback = ModelPick(channel: provider, model: model, effort: preset?["reasoningEffort"] as? String)
+            fallback = ModelPick(channel: provider, model: model, effort: ModelPick.clientEffort(preset?["reasoningEffort"] as? String, for: provider))
         }
         failure = (data["failures"] as? [Object])?.lazy.compactMap { $0["message"] as? String }.first { !$0.isEmpty }
         failedChannels = Set((data["failures"] as? [Object] ?? []).compactMap { $0["id"] as? String })
@@ -115,27 +125,6 @@ struct HostModelCatalog {
     /// The host can run `model` on `channel` now, or might (its channel failed to list); false when it is gone.
     func offers(channel: String, model: String) -> Bool {
         failedChannels.contains(channel) || channels.contains { $0.id == channel && $0.models.contains { $0.model == model } }
-    }
-}
-
-// MARK: - 胶囊
-
-/// 手机输入框展开后第二行里的模型胶囊，挨着 ＋、和它一样高：这条消息用什么发，点一下就能换。
-struct ModelPill: View {
-    let model: String
-    let effort: String?
-    let action: () -> Void
-
-    var body: some View {
-        let name = model.isEmpty ? String(localized: "选择模型") : ModelName.short(model)
-        let depth = effort.map(ModelBudget.effortLabel)
-        Button(action: action) {
-            Text(depth.map { name + " " + $0 } ?? name)
-                .font(.system(size: 12.5)).lineLimit(1)
-                .padding(.horizontal, 12).frame(minHeight: 36)
-                .background(ChatColors.muted.opacity(0.12), in: Capsule())
-        }
-        .accessibilityLabel(String(localized: "模型 ") + name + (depth.map { String(localized: "，思考深度 ") + $0 } ?? ""))
     }
 }
 
@@ -161,6 +150,7 @@ struct ModelPill: View {
 /// 渠道条只是筛选，不改当前选择；打开时停在当前模型所在的渠道。点模型卡、选深度都
 /// 立即交给 `apply`；它报错时退回原来的选择，把原因写在标题下面。
 struct ModelSheet<Manage: View>: View {
+    let title: String
     /// nil：第一次读取还没回来。
     let channels: [ModelChannel]?
     let refreshing: Bool
@@ -170,7 +160,8 @@ struct ModelSheet<Manage: View>: View {
     var empty: (title: String, message: String?) = (String(localized: "还没有可用的模型"), nil)
     /// Ways out of the empty list (sign in, bring a key), the first one prominent. They replace 「管理模型」 there.
     var emptyActions: [(String, () -> Void)] = []
-    let manageLabel: String
+    /// Nil where the page it would open is the one underneath.
+    let manageLabel: String?
     let apply: (ModelPick) async throws -> Void
     let retry: () -> Void
     @ViewBuilder var manage: () -> Manage
@@ -185,11 +176,11 @@ struct ModelSheet<Manage: View>: View {
     @State private var fitted: CGFloat = 360
     @State private var docked: CGFloat = 0
 
-    init(channels: [ModelChannel]?, refreshing: Bool, issue: String?, current: ModelPick?,
+    init(title: String = String(localized: "选择模型"), channels: [ModelChannel]?, refreshing: Bool, issue: String?, current: ModelPick?,
          empty: (title: String, message: String?) = (String(localized: "还没有可用的模型"), nil),
-         emptyActions: [(String, () -> Void)] = [], manageLabel: String,
+         emptyActions: [(String, () -> Void)] = [], manageLabel: String?,
          apply: @escaping (ModelPick) async throws -> Void, retry: @escaping () -> Void, @ViewBuilder manage: @escaping () -> Manage) {
-        self.channels = channels; self.refreshing = refreshing; self.issue = issue; self.current = current
+        self.title = title; self.channels = channels; self.refreshing = refreshing; self.issue = issue; self.current = current
         self.empty = empty; self.emptyActions = emptyActions; self.manageLabel = manageLabel
         self.apply = apply; self.retry = retry; self.manage = manage
         _picked = State(initialValue: current)
@@ -206,13 +197,9 @@ struct ModelSheet<Manage: View>: View {
             }
         }
         .onChange(of: managing) { _, open in if !open { retry() } }
-        #if os(iOS)
         .presentationDetents([.medium, .large])
         .presentationCornerRadius(28)
         .presentationDragIndicator(.visible)
-        #else
-        .frame(minWidth: 440, idealHeight: min(600, max(360, fitted + docked)))
-        #endif
     }
 
     private var pickerContent: some View {
@@ -232,7 +219,7 @@ struct ModelSheet<Manage: View>: View {
         .refreshable { retry() }
         .safeAreaInset(edge: .bottom, spacing: 0) { effortDock }
         .foregroundStyle(ChatColors.ink)
-        .background(ChatColors.panel.ignoresSafeArea())
+        .background(ChatColors.page.ignoresSafeArea())
         .animation(Motion.std(Motion.standard), value: fitted)
         .animation(Motion.std(Motion.quick), value: failure)
         .onChange(of: current) { _, value in if !busy { picked = value } }
@@ -240,14 +227,14 @@ struct ModelSheet<Manage: View>: View {
 
     private var titleBar: some View {
         HStack(spacing: 8) {
-            Text("选择模型").font(.headline).accessibilityAddTraits(.isHeader)
+            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
             if busy { ProgressView().controlSize(.small) }
             // The list is read again each time the sheet opens, and on a pull: no refresh button.
             if refreshing && !busy && channels != nil { ProgressView().controlSize(.small) }
             Spacer()
             Button { dismiss() } label: {
                 Image(systemName: "xmark").font(.subheadline.weight(.medium))
-                    .frame(width: 32, height: 32).background(ChatColors.muted.opacity(0.12), in: Circle())
+                    .frame(width: 32, height: 32).background(ChatColors.wash.opacity(0.12), in: Circle())
             }.buttonStyle(.pressable).accessibilityLabel("关闭")
         }.padding(.horizontal, 24).padding(.top, 22).padding(.bottom, 14)
     }
@@ -315,7 +302,7 @@ struct ModelSheet<Manage: View>: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(ChatColors.panel.ignoresSafeArea(edges: .bottom))
+        .background(ChatColors.page.ignoresSafeArea(edges: .bottom))
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { docked = $0 }
         .animation(Motion.std(Motion.quick), value: browsed?.id)
     }
@@ -342,11 +329,13 @@ struct ModelSheet<Manage: View>: View {
     }
 
     /// 「管理模型 ›」：在弹层上面打开，关掉回到这里并重新读列表。
-    private var manageLink: some View {
-        Button { managing = true } label: {
-            HStack(spacing: 2) { Text(manageLabel); Image(systemName: "chevron.right").font(.caption.weight(.semibold)) }
-                .font(.subheadline).frame(maxWidth: .infinity, minHeight: 44)
-        }.buttonStyle(.pressable).foregroundStyle(ChatColors.muted).padding(.top, 12)
+    @ViewBuilder private var manageLink: some View {
+        if let manageLabel {
+            Button { managing = true } label: {
+                HStack(spacing: 2) { Text(manageLabel); Image(systemName: "chevron.right").font(.caption.weight(.semibold)) }
+                    .font(.subheadline).frame(maxWidth: .infinity, minHeight: 44)
+            }.buttonStyle(.pressable).foregroundStyle(ChatColors.muted).padding(.top, 12)
+        }
     }
 
     private func pick(_ model: ModelOption) {
@@ -416,7 +405,10 @@ private struct ModelList: View {
     private func row(_ model: ModelOption) -> some View {
         let on = model.id == selected
         let name = ModelName.short(model.name)
-        let detail = model.detail ?? (Self.restates(name, model.model) ? nil : model.model)
+        var detail: String? {
+            if model.channel == AppleCloudChannel.route { return nil }
+            return model.detail ?? (Self.restates(name, model.model) ? nil : model.model)
+        }
         return Button { pick(model) } label: {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -490,7 +482,7 @@ struct SegmentedPill: View {
 /// 主机对话的「选择模型」：读 `session/modelCatalog`，换模型走 `session/selectModel`，
 /// 以主机确认的选择为准。
 struct HostModelSheet<Manage: View>: View {
-    @ObservedObject var chat: Conversation
+    let chat: Conversation
     let host: Harness
     /// With no model to pick: the page for an API key of one's own (OpenAI by default), and the DeepSeek sign-in page.
     var signIn: (() -> Void)? = nil
@@ -541,6 +533,36 @@ struct HostModelSheet<Manage: View>: View {
             } catch {
                 if !Task.isCancelled { issue = error.localizedDescription }
             }
+        }
+    }
+}
+
+/// 设置 › 模型 › 默认模型: the same panel; what is tapped is the default from then on.
+struct DefaultModelSheet: View {
+    let chat: Conversation
+    let host: Harness
+    @State var settings: HostModelDefaultSettings
+    @State private var issue: String?
+    @State private var revision = 0
+    @State private var refreshing = false
+
+    private var current: ModelPick? {
+        settings.value.model.isEmpty ? chat.modelCatalog?.fallback
+            : ModelPick(channel: settings.value.provider, model: settings.value.model, effort: settings.value.effort)
+    }
+
+    var body: some View {
+        ModelSheet(title: String(localized: "默认模型"), channels: chat.modelCatalog?.channels, refreshing: refreshing, issue: issue, current: current,
+                   empty: (String(localized: "还没有可用的模型"), chat.modelCatalog?.failure), manageLabel: nil,
+                   apply: { pick in settings = try await settings.save(.init(provider: pick.channel, model: pick.model, effort: pick.effort), on: host) },
+                   retry: { revision += 1 }, manage: { EmptyView() })
+        .task(id: revision) {
+            issue = nil; refreshing = true
+            defer { if !Task.isCancelled { refreshing = false } }
+            do {
+                try await chat.reloadAvailableModels(on: host)
+                settings = try await HostModelDefaultSettings.read(host)
+            } catch { if !Task.isCancelled { issue = error.localizedDescription } }
         }
     }
 }

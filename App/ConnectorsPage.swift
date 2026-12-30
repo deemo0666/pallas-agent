@@ -1,7 +1,6 @@
-#if os(iOS)
 import SwiftUI
 
-/// 设置 › 能力 › 连接器: what the AI may read and change, found on this iPhone (system data, mail apps that are
+/// 日历与邮箱, in 设置: what the AI may read and change, found on this iPhone (system data, mail apps that are
 /// installed), each with a switch for this phone's AI and one for paired computers.
 struct ConnectorsPage: View {
     @ObservedObject private var mail = MailAccounts.shared
@@ -20,12 +19,11 @@ struct ConnectorsPage: View {
             VStack(alignment: .leading, spacing: 0) {
                 SettingsCard(title: String(localized: "在这台手机上找到")) { rows(found) }
                 if !more.isEmpty {
-                    SettingsCard(title: String(localized: "更多连接器")) { rows(more) }
+                    SettingsCard(title: String(localized: "还能连接")) { rows(more) }
                 }
             }.padding(.horizontal, 16).padding(.top, 8)
         }
-        .settingsPage(String(localized: "连接器"))
-        .navigationBarTitleDisplayMode(.large)
+        .settingsPage(String(localized: "日历与邮箱"), large: true)
         // Entering the page and coming back from 设置 or an app store: scan again.
         .task(id: scenePhase) { if scenePhase == .active { await scan() } }
     }
@@ -81,11 +79,11 @@ struct ConnectorDetailPage: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 SettingsCard { source }
-                if usable {
+                if usable || computers || (phone && connector.permission != nil) {
                     SettingsCard(title: String(localized: "谁可以使用")) {
                         SettingsToggleRow(symbol: "phone", title: String(localized: "这台手机上的 AI"), isOn: Binding(
                             get: { phone }, set: { phone = $0; Connectors.set(connector, .phone, $0); onChange() }))
-                            .padding(.horizontal, 16).accessibilityIdentifier("connectorPhone")
+                            .disabled(!usable && !phone).padding(.horizontal, 16).accessibilityIdentifier("connectorPhone")
                     }
                 }
             }.padding(.horizontal, 16).padding(.top, 8)
@@ -168,5 +166,3 @@ struct ConnectorDetailPage: View {
         onChange()
     }
 }
-
-#endif

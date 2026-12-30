@@ -1,11 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
-#if os(macOS)
-import AppKit
-#else
 import UIKit
-#endif
 
 /// Mermaid charts and TeX formulas, drawn by the bundled mermaid and KaTeX (`App/Render`) in one
 /// off-screen web view and handed to the chat as pictures. Nothing is fetched: the page's content
@@ -54,15 +50,10 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
     private var idleTeardown: Task<Void, Never>?
     private var ready = false
     private var tail: Task<Void, Never>?
-    #if os(macOS)
-    private var backingWindow: NSWindow?
-    #else
     private var memoryObserver: NSObjectProtocol?
-    #endif
 
     override init() {
         super.init()
-        #if !os(macOS)
         memoryObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
         ) { _ in
@@ -70,7 +61,6 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
                 RichRenderer.shared.evictAll()
             }
         }
-        #endif
     }
 
     private var pageURL: URL? { Bundle.main.url(forResource: "render", withExtension: "html") }
@@ -127,12 +117,7 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
         guard let view = web, loaded == nil else { return }
         ready = false
         view.stopLoading()
-        #if os(macOS)
-        backingWindow?.contentView = nil
-        backingWindow = nil
-        #else
         view.removeFromSuperview()
-        #endif
         web = nil
     }
 
@@ -142,9 +127,6 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
-        #if os(macOS)
-        config.preferences.inactiveSchedulingPolicy = .none
-        #endif
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 600), configuration: config)
         view.navigationDelegate = self
         guard attach(view) else { return nil }
@@ -161,14 +143,6 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
     }
 
     private func attach(_ view: WKWebView) -> Bool {
-        #if os(macOS)
-        // An attached WebKit view is needed for layout and PDF export. This window never appears.
-        let backing = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
-        backing.isReleasedWhenClosed = false
-        backing.isExcludedFromWindowsMenu = true
-        backing.contentView = view
-        backingWindow = backing
-        #else
         let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
         guard let window = windows.first(where: \.isKeyWindow) ?? windows.first else { return false }
         view.isOpaque = false
@@ -182,7 +156,6 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
         view.accessibilityElementsHidden = true
         view.frame.origin.x = -7000
         window.insertSubview(view, at: 0)
-        #endif
         return true
     }
 
@@ -214,12 +187,7 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
         ready = success
         if !success {
             view.stopLoading()
-            #if os(macOS)
-            backingWindow?.contentView = nil
-            backingWindow = nil
-            #else
             view.removeFromSuperview()
-            #endif
             web = nil
         }
         let continuation = loaded
@@ -244,11 +212,7 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
         let needed = CGSize(width: max(800, ceil(width)), height: max(600, ceil(height)))
         if web.frame.size != needed {
             let size = needed
-            #if os(macOS)
-            backingWindow?.setContentSize(size)
-            #else
             web.frame.size = size
-            #endif
             try? await Task.sleep(for: .milliseconds(30))
         }
         let rect = CGRect(x: 0, y: 0, width: width, height: height)
@@ -256,14 +220,10 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
             // A web view nobody sees is drawn from low-resolution tiles, so a snapshot comes out blurred.
             // Its PDF export is drawn afresh in vector form; rasterise that at the screen's scale. Both are
             // opaque: draw on black and on white and recover the transparency from the difference, so the
-            // picture sits on any wallpaper in either appearance.
+            // picture blends into the chat in either appearance.
             let pdf = WKPDFConfiguration()
             pdf.rect = rect
-            #if os(macOS)
-            let displayScale = max(2, NSScreen.main?.backingScaleFactor ?? 1)
-            #else
             let displayScale = max(2, UIScreen.main.scale)
-            #endif
             // Large drawings retain their point size without allocating several full display-size bitmaps.
             let scale = min(displayScale, sqrt(8_000_000 / (rect.width * rect.height)))
             _ = try? await web.evaluateJavaScript("document.documentElement.style.background = '#000'")
@@ -337,19 +297,11 @@ final class RichRenderer: NSObject, WKNavigationDelegate {
     }
 
     private nonisolated static func bitmap(_ image: PlatformImage) -> CGImage? {
-        #if os(macOS)
-        return image.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        #else
         return image.cgImage
-        #endif
     }
 
     private nonisolated static func platformImage(_ bitmap: CGImage, points: CGSize) -> PlatformImage {
-        #if os(macOS)
-        return NSImage(cgImage: bitmap, size: points)
-        #else
         return UIImage(cgImage: bitmap, scale: CGFloat(bitmap.width) / points.width, orientation: .up)
-        #endif
     }
 
     /// A card behind the chart keeps its lines visible in the black attachment viewer.
@@ -480,14 +432,12 @@ struct MathInlineText: View {
             case .math(let tex, let display):
                 let key = RichRenderer.Key(kind: display ? .display : .inline, source: tex, dark: dark, size: size, color: color)
                 if case .picture(let picture)? = RichRenderer.shared.cached(key) {
-                    #if os(iOS)
                     if availableWidth > 0, picture.image.size.width > availableWidth, let bitmap = picture.image.cgImage {
                         let ratio = availableWidth / picture.image.size.width
                         let fitted = UIImage(cgImage: bitmap, scale: picture.image.scale / ratio, orientation: picture.image.imageOrientation)
                         let descent = (picture.image.size.height - picture.baseline) * ratio
                         return Text("\(text)\(Text(Image(uiImage: fitted)).baselineOffset(-descent))")
                     }
-                    #endif
                     let descent = picture.image.size.height - picture.baseline
                     return Text("\(text)\(Text(Image(platformImage: picture.image)).baselineOffset(-descent))")
                 }
@@ -571,11 +521,7 @@ struct DiagramBlockView: View {
         Group {
             switch result?.key == key ? result?.outcome : RichRenderer.shared.cached(key) {
             case .picture(let picture)?:
-                #if os(macOS)
-                diagram(picture).sheet(isPresented: $open) { preview(picture).desktopSheet(width: 720, height: 520) }
-                #else
                 diagram(picture).fullScreenCover(isPresented: $open) { preview(picture) }
-                #endif
             case .failed?:
                 VStack(alignment: .leading, spacing: 4) {
                     Label("图表无法解析，显示源文", systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
@@ -588,7 +534,7 @@ struct DiagramBlockView: View {
                     ProgressView().controlSize(.small)
                     Text("正在绘制图表…").font(.caption).foregroundStyle(ChatColors.muted)
                 }.frame(maxWidth: .infinity, minHeight: 60)
-                    .background(ChatColors.chip.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(ChatColors.well.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
         }
         .task(id: [AnyHashable(key), AnyHashable(retry)]) {
@@ -623,7 +569,7 @@ struct DiagramBlockView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .frame(height: shown.height + 20)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { column = $0 }
-        .background(ChatColors.chip.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(ChatColors.well.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ChatColors.line, lineWidth: 0.5))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }

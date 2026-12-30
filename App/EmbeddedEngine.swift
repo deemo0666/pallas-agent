@@ -62,17 +62,19 @@ final class EmbeddedEngine {
     private var moving: CheckedContinuation<Endpoint, Error>?
     private var moveGeneration = UUID()
     private var relistening: Task<Endpoint, Error>?
-    #if DEBUG && !targetEnvironment(simulator)
-    private var fixtureStart: Task<UInt16, Error>?
-    private var fixtureReply: AsyncStream<UInt16>.Continuation?
-    #endif
     /// Held for the process's life: the engine reads its end, and a released `Pipe` closes both.
     private var commands: EngineCommandPipe?
+    private var videoRequests: [UUID: Task<Void, Never>] = [:]
+    private var abilityRequests: [String: Task<Void, Never>] = [:]
+    private var appleCloudRequests: [UUID: Task<Void, Never>] = [:]
+    private var mediaRequests: [UUID: Task<Void, Never>] = [:]
     private var hostWatch: NSObjectProtocol?
     /// The count of confirmed computers the engine last heard, so unrelated defaults changes stay quiet.
     private var toldMacHosts: Int?
-    private var toldClaudeHosts: Int?
     private var toldPeerDevices: Int?
+    /// The count of device groups the engine last heard (group_post is offered only when there is one), and the latest.
+    private var toldGroups: Int?
+    private var groupCount = 0
     private var lastHostProfilesData: Data?
     // Include queued main-actor requests when a turn ends during cancellation.
     private var phoneRequests: [UUID: Int] = [:]
@@ -114,7 +116,7 @@ final class EmbeddedEngine {
             throw HostError(String(localized: "这个安装包不完整，请重新安装 Pallas Agent。"))
         }
         let fm = FileManager.default
-        let home = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        _ = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         let docs = try fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         let reports = Pipe(), orders = EngineCommandPipe()
         // Node's net.Socket owns and closes the descriptor it receives; close Swift's read end so
@@ -127,8 +129,9 @@ final class EmbeddedEngine {
         #else
         unsetenv("DSH_IOS_APP_STORE")
         #endif
+        if let profile = AppProfile.engineName { setenv("DSH_IOS_PROFILE", profile, 1) } else { unsetenv("DSH_IOS_PROFILE") }
         let args = ["node", "--jitless", "--expose-internals", script.path,
-                    home.appendingPathComponent("DSH").path, docs.appendingPathComponent("workspace").path,
+                    AppProfile.engineHome.path, docs.appendingPathComponent("workspace").path,
                     String(reports.fileHandleForWriting.fileDescriptor), String(nodeCommandFD),
                     Self.phoneEngineState, Self.uiNames,
                     UIApplication.shared.applicationState == .background ? "no" : "yes"]
@@ -159,8 +162,10 @@ final class EmbeddedEngine {
                 commands = orders
                 assistantNameChanged(PallasName.current)
                 toldPeerDevices = nil
+                toldGroups = nil
                 macHostsChanged()
-                fullAutoChanged()
+                groupsChanged(groupCount)
+                permissionChanged()
                 hostWatch = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { _ in
                     MainActor.assumeIsolated { EmbeddedEngine.shared.macHostsChanged() }
                 }
@@ -272,13 +277,13 @@ final class EmbeddedEngine {
     /// The pages the engine's prompts send the person to, named as this interface shows them (`ui-names.cjs`).
     private static var uiNames: String {
         let path = { (steps: [String]) in steps.joined(separator: " → ") }
-        // 插件 sits in 资料库 › 能力; the drawer has no 插件 button of its own.
-        let plugins = [String(localized: "资料库"), String(localized: "能力"), String(localized: "插件")]
-        let names = ["remoteHost": String(localized: "我的设备"), "authorizedFolders": String(localized: "授权文件夹"),
+        // What Pallas can use is on its own page, which its portrait or name in the main conversation opens.
+        let abilities = [String(localized: "设置"), String(localized: "能力")]
+        let plugins = abilities + [String(localized: "扩展"), String(localized: "插件")]
+        var names = ["remoteHost": String(localized: "我的设备"), "authorizedFolders": String(localized: "授权文件夹"),
                      "pluginMarket": path(plugins + [String(localized: "插件市场")]),
                      "importPlugin": path(plugins + [String(localized: "添加插件")]),
-                     "phoneControl": path([String(localized: "设置"), String(localized: "手机操控")]),
-                     // Not a page: the title-menu item the model must not choose when it operates this app.
+                     // Not a page: the button the model must not press when it operates this app.
                      "stopReplying": String(localized: "停止回复"),
                      // Not a page: what the prompts call this device ("this iPad"). Not translated.
                      "device": Self.deviceName, "assistantName": PallasName.current]
@@ -295,10 +300,10 @@ final class EmbeddedEngine {
         commands.send(data + Data("\n".utf8))
     }
 
-    /// Tells the engine which conversations are 全自动.
-    func fullAutoChanged() {
+    /// Tells the engine what 跳过权限 still asks about (SkipMove).
+    func permissionChanged() {
         guard !stopped, let commands else { return }
-        commands.send(Data(FullAuto.shared.engineLine.utf8))
+        commands.send(Data(SkipMove.engineLine().utf8))
     }
 
 
@@ -308,6 +313,14 @@ final class EmbeddedEngine {
         if !front { lastVerified = nil }
         guard !stopped, let commands else { return }
         commands.send(Data(("{\"appFront\":\"" + (front ? "yes" : "no") + "\"}\n").utf8))
+    }
+
+    /// Tells a running engine how many device groups this device is in, so it offers `group_post` only when there is one.
+    func groupsChanged(_ count: Int) {
+        groupCount = count
+        guard !stopped, let commands, count != toldGroups else { return }
+        toldGroups = count
+        commands.send(Data("{\"deviceGroups\":\(count)}\n".utf8))
     }
 
     /// Tells a running engine how many saved computers have a confirmed key, so it offers `mac_task` / `claude_desktop` only when one can answer.
@@ -323,13 +336,8 @@ final class EmbeddedEngine {
         guard profilesChanged else { return }
         lastHostProfilesData = raw
         let saved = raw.flatMap { try? JSONDecoder().decode([HostProfile].self, from: $0) } ?? []
-        let confirmed = saved.filter { !$0.fingerprint.isEmpty }
+        let confirmed = saved.filter { $0.kind == .ssh && !$0.fingerprint.isEmpty }
         let count = confirmed.count
-        let pairedCount = confirmed.filter { $0.kind == .paired }.count
-        if pairedCount != toldClaudeHosts {
-            toldClaudeHosts = pairedCount
-            commands.send(Data("{\"claudeHosts\":\(pairedCount)}\n".utf8))
-        }
         guard count != toldMacHosts else { return }
         toldMacHosts = count
         commands.send(Data("{\"macHosts\":\(count)}\n".utf8))
@@ -354,6 +362,12 @@ final class EmbeddedEngine {
         return true
     }
 
+    #if DEBUG
+    static var holdsDeviceRequests = false
+    private static let deviceRequests: Set<String> = ["appleDataRequest", "browserRequest", "folderRequest",
+                                                      "lanRequest", "macRequest", "shortcutRequest"]
+    #endif
+
     /// Sends one command line to a running engine (the main conversation's and 无痕旁聊's requests).
     /// False when no engine is running; [onFailure] runs when the line could not be written.
     func command(_ object: [String: Any], onFailure: (@MainActor @Sendable () -> Void)? = nil) -> Bool {
@@ -372,11 +386,6 @@ final class EmbeddedEngine {
         return true
     }
 
-    /// The person is deciding on a key step of this turn: the engine keeps waiting for its answer.
-    func holdPhoneRequest(_ owner: UUID) {
-        guard !stopped, let commands, let request = answeringPhone[owner] else { return }
-        commands.send(Data(("{\"calculatorWait\":\"" + request + "\"}\n").utf8))
-    }
 
     /// Has the engine listen again (same port when free) and returns where it listens now.
     func relisten() async throws -> Endpoint {
@@ -405,57 +414,45 @@ final class EmbeddedEngine {
         return try await task.value
     }
 
-    #if DEBUG && !targetEnvironment(simulator)
-    /// Asks the local Node runtime for the loopback port it actually bound.
-    func claudeOAuthFixturePort() async throws -> UInt16 {
-        if let fixtureStart { return try await fixtureStart.value }
-        let task = Task { () throws -> UInt16 in
-            _ = try await start()
-            guard !stopped, let commands else { throw Self.stoppedError }
-            let (ports, receiver) = AsyncStream<UInt16>.makeStream()
-            fixtureReply = receiver
-            let timeout = Task {
-                do { try await Task.sleep(for: .seconds(25)) } catch { return }
-                receiver.finish()
-            }
-            defer {
-                timeout.cancel()
-                receiver.finish()
-                fixtureReply = nil
-            }
-            try await commands.write(Data("claude-oauth-fixture\n".utf8))
-            for await port in ports { return port }
-            throw HostError(String(localized: "连接失败"))
-        }
-        fixtureStart = task
-        defer { fixtureStart = nil }
-        return try await task.value
-    }
-    #endif
 
     /// The runtime ended, or the engine's fatal handler took its services down (`engineFailed`): only a
     /// fresh app process can start it again.
     private func runtimeEnded(_ reason: String) {
         guard !stopped else { return }
         Log.engine.fault("\(reason, privacy: .public)")
+        for (id, task) in videoRequests { task.cancel(); ChatVideoInput.discard(id) }
+        videoRequests.removeAll()
+        appleCloudRequests.values.forEach { $0.cancel() }
+        appleCloudRequests.removeAll()
+        for (id, task) in mediaRequests {
+            task.cancel()
+            try? FileManager.default.removeItem(at: MediaExcerpt.temporaryFile(id))
+        }
+        mediaRequests.removeAll()
         TurnKeepAlive.shared.update(0)
         stopped = true
-        #if DEBUG && !targetEnvironment(simulator)
-        fixtureReply?.finish()
-        #endif
         starting?.resume(throwing: HostError(String(localized: "没能启动。") + Self.reopenAdvice, code: "engine_stopped")); starting = nil
         moving?.resume(throwing: Self.stoppedError); moving = nil
     }
+
 
     /// One line the engine reported; nil at end of file, when the runtime has ended.
     private func receive(_ line: String?) {
         guard let line else { return runtimeEnded("engine runtime ended") }
         let data = Data(line.utf8)
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        #if DEBUG
+        // A test that asks a real model must not reach the person's calendar, mail, screen, calls or other devices: the
+        // request is noted and never carried out.
+        if Self.holdsDeviceRequests, let key = object.keys.first(where: Self.deviceRequests.contains) {
+            Log.engine.info("held for a test: \(key, privacy: .public)")
+            return
+        }
+        #endif
         #if APP_STORE
         if let id = object["modelConsent"] as? String, let origin = object["origin"] as? String, let commands {
             Task {
-                let allowed = await StoreDataConsent.model(origin)
+                let allowed = await StoreDataConsent.model(origin, allowPrompt: object["silent"] as? Bool != true)
                 if let bytes = try? JSONSerialization.data(withJSONObject: ["modelConsentReply": id, "allowed": allowed]) {
                     commands.send(bytes + Data([10]))
                 }
@@ -463,18 +460,16 @@ final class EmbeddedEngine {
             return
         }
         #endif
+        if let feature = object["featureUsed"] as? String { FeatureUse.note(feature); return }
         if let count = object["turnsActive"] as? Int {
             TurnKeepAlive.shared.update(count)
             if count == 0 { DueTasks.shared.turnsEnded() }
             return
         }
-        #if DEBUG && !targetEnvironment(simulator)
-        if let reply = object["claudeOAuthFixture"] as? String {
-            if let port = UInt16(reply), port > 0 { fixtureReply?.yield(port) }
-            fixtureReply?.finish()
+        if let session = object["skipMoved"] as? String {
+            SkipMove.moved(session, main: object["main"] as? Bool == true)
             return
         }
-        #endif
         if let session = object["appleModelSummary"] as? String, let value = object["value"] as? String {
             AppleModelSummaries.shared.note(value, session: session)
             return
@@ -506,6 +501,94 @@ final class EmbeddedEngine {
             }
             return
         }
+        // local-lite.cjs asks before each request to the model on this device: load it, or say why not.
+        if let id = object["localModelRequest"] as? String, let commands {
+            let model = object["model"] as? String ?? ""
+            Task {
+                var reply = ["localModelReply": id]
+                // The start of the server the request goes to: a new one has read nothing yet (local-lite.cjs).
+                if let error = await LocalModelServer.shared.ensure(model) { reply["error"] = error }
+                else { reply["epoch"] = String(LocalModelServer.shared.epoch) }
+                do {
+                    var bytes = try JSONEncoder().encode(reply)
+                    bytes.append(10)
+                    try await commands.write(bytes)
+                } catch { /* The engine closed its pipe; the request has ended. */ }
+            }
+            return
+        }
+        if let raw = object["mediaDone"] as? String, let id = UUID(uuidString: raw) {
+            mediaRequests.removeValue(forKey: id)?.cancel()
+            try? FileManager.default.removeItem(at: MediaExcerpt.temporaryFile(id))
+            return
+        }
+        if let raw = object["mediaRequest"] as? String, let id = UUID(uuidString: raw), let commands,
+           let request = try? JSONDecoder().decode(MediaExcerpt.Request.self, from: data) {
+            guard mediaRequests[id] == nil else { return }
+            let root = AppProfile.engineHome.appending(path: "attachments")
+            mediaRequests[id] = Task {
+                var reply = ["mediaReply": raw]
+                do { reply["path"] = try await MediaExcerpt.export(request, id: id, attachments: root).path }
+                catch { reply["error"] = ToolErrors.line(error, fallback: "media_unreadable") }
+                do {
+                    try Task.checkCancellation()
+                    try await commands.write(JSONEncoder().encode(reply) + Data([10]))
+                } catch {
+                    mediaRequests[id] = nil
+                    try? FileManager.default.removeItem(at: MediaExcerpt.temporaryFile(id))
+                }
+            }
+            return
+        }
+        // Only paths go through the command pipe. The engine releases each temporary MP4
+        // as soon as it has read it, or if its request was cancelled during conversion.
+        if let raw = object["videoDone"] as? String, let id = UUID(uuidString: raw) {
+            videoRequests.removeValue(forKey: id)?.cancel()
+            ChatVideoInput.discard(id)
+            return
+        }
+        if object["videoRequest"] != nil, let commands,
+           let request = try? JSONDecoder().decode(ChatVideoInput.Request.self, from: data) {
+            let id = request.videoRequest
+            guard videoRequests[id] == nil else { return }
+            videoRequests[id] = Task {
+                var reply = ["videoReply": id.uuidString.lowercased()]
+                if ModelBudget.acceptsVideo(service: request.baseURL, model: request.model) {
+                    let root = AppProfile.engineHome.appending(path: "attachments")
+                    if let file = try? await ChatVideoInput.export(request, attachments: root) {
+                        reply["path"] = file.path
+                    } else {
+                        reply["status"] = "unavailable"
+                    }
+                }
+                do {
+                    try Task.checkCancellation()
+                    try await commands.write(JSONEncoder().encode(reply) + Data([10]))
+                } catch {
+                    videoRequests[id] = nil
+                    ChatVideoInput.discard(id)
+                }
+            }
+            return
+        }
+        // read on a PDF (documents.cjs): each page's text, taken out off the main thread.
+        if object["documentRequest"] != nil, let commands {
+            struct DocumentRequest: Decodable { let documentRequest: UUID; let path: String }
+            struct DocumentReply: Encodable { let documentReply: String; var pages: [String]?; var error: String? }
+            if let request = try? JSONDecoder().decode(DocumentRequest.self, from: data) {
+                Task.detached(priority: .userInitiated) {
+                    var reply = DocumentReply(documentReply: request.documentRequest.uuidString.lowercased())
+                    do { reply.pages = try PDFText.pages(URL(filePath: request.path)) }
+                    catch { reply.error = ToolErrors.line(error, fallback: "pdf_unreadable") }
+                    do {
+                        var bytes = try JSONEncoder().encode(reply)
+                        bytes.append(10)
+                        try await commands.write(bytes)
+                    } catch { /* The engine closed its pipe; the read has ended. */ }
+                }
+            }
+            return
+        }
         if object["appleModelRequest"] != nil, let request = try? JSONDecoder().decode(AppleModel.Request.self, from: data), let commands {
             Task {
                 let reply = await AppleModel.reply(to: request)
@@ -517,9 +600,31 @@ final class EmbeddedEngine {
             }
             return
         }
+        if object["appleCloudCancel"] != nil, let cancel = try? JSONDecoder().decode(AppleCloudModel.Cancel.self, from: data) {
+            appleCloudRequests.removeValue(forKey: cancel.appleCloudCancel)?.cancel()
+            return
+        }
+        if object["appleCloudRequest"] != nil, let request = try? JSONDecoder().decode(AppleCloudModel.Request.self, from: data), let commands {
+            let id = request.appleCloudRequest
+            appleCloudRequests[id] = Task {
+                try? await AppleCloudModel.answer(request) { try await commands.write(JSONEncoder().encode($0) + Data([10])) }
+                appleCloudRequests[id] = nil
+            }
+            return
+        }
+        if let id = object["appGuideRequest"] as? String, let commands {
+            Task {
+                do {
+                    var bytes = try JSONEncoder().encode(["appGuideReply": id, "value": AppGuidePrompts.text()])
+                    bytes.append(10)
+                    try await commands.write(bytes)
+                } catch { /* The engine closed its pipe; the calling tool has ended. */ }
+            }
+            return
+        }
         if object["lanRequest"] != nil, let request = try? JSONDecoder().decode(LanServices.Request.self, from: data), let commands {
             Task {
-                let value = await LanServices.shared.perform(request.args)
+                let value = await LanServices.shared.perform(request)
                 do {
                     var bytes = try JSONEncoder().encode(["lanReply": request.lanRequest.uuidString.lowercased(), "value": value])
                     bytes.append(10)
@@ -571,25 +676,23 @@ final class EmbeddedEngine {
             }
             return
         }
+        // Sign-ins of MCP servers, and the skills mcp_and_skills adds from the chat (mcp-servers.cjs, mcp-tool.cjs).
+        if McpSignIn.shared.engineSaid(object) { return }
+        if let id = object["abilitiesCancel"] as? String { abilityRequests.removeValue(forKey: id)?.cancel(); return }
+        if let id = object["abilitiesRequest"] as? String {
+            abilityRequests[id] = Task { @MainActor in
+                let value = await McpSignIn.skills(object)
+                guard abilityRequests.removeValue(forKey: id) != nil else { return }
+                _ = command(["abilitiesReply": id, "value": String(decoding: (try? JSONSerialization.data(withJSONObject: value)) ?? Data("{}".utf8), as: UTF8.self)])
+            }
+            return
+        }
+        if let raw = object["lanCancel"] as? String, let id = UUID(uuidString: raw) {
+            LanServices.shared.cancel(id)
+            return
+        }
         if object["shortcutCancel"] != nil, let cancel = try? JSONDecoder().decode(ShortcutRunner.Cancel.self, from: data) {
             ShortcutRunner.shared.cancel(cancel.shortcutCancel)
-            return
-        }
-        if object["claudeCancel"] != nil, let cancel = try? JSONDecoder().decode(ClaudeDesktop.Cancel.self, from: data) {
-            ClaudeDesktop.shared.cancel(cancel.claudeCancel)
-            return
-        }
-        if object["claudeRequest"] != nil, let request = try? JSONDecoder().decode(ClaudeDesktop.Request.self, from: data), let commands {
-            Task {
-                var reply = ["claudeReply": request.claudeRequest.uuidString.lowercased()]
-                do { reply["value"] = try await ClaudeDesktop.shared.run(request) }
-                catch { reply["error"] = ToolErrors.line(error, fallback: "claude_desktop_failed") }
-                do {
-                    var bytes = try JSONEncoder().encode(reply)
-                    bytes.append(10)
-                    try await commands.write(bytes)
-                } catch { /* The engine closed its pipe; the calling tool has ended. */ }
-            }
             return
         }
         if object["macCancel"] != nil, let cancel = try? JSONDecoder().decode(MacTask.Cancel.self, from: data) {

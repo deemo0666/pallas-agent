@@ -11,7 +11,11 @@
   disabled: true
 
 # Desktop-only or unsupported on iOS (--jitless, no PTY, no desktop launchers, telemetry off)
-- id: office-to-pdf
+# The Office converter (LibreOffice in WebAssembly; the row was office-to-pdf before DSH 0.2.2-alpha.3).
+# Its tools are off in the standard preset (patches/ios-office.diff).
+- id: office-kit
+  disabled: true
+- id: skill-office
   disabled: true
 - id: open-in-app
   disabled: true

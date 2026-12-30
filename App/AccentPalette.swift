@@ -1,9 +1,5 @@
 import SwiftUI
-#if os(macOS)
-import AppKit
-#else
 import UIKit
-#endif
 
 // MARK: - Colour maths
 
@@ -19,11 +15,7 @@ struct ThemeRGB: Equatable {
     }
 
     var color: Color { Color(red: r, green: g, blue: b) }
-    #if os(macOS)
-    var platformColor: NSColor { NSColor(srgbRed: r, green: g, blue: b, alpha: 1) }
-    #else
     var platformColor: UIColor { UIColor(red: r, green: g, blue: b, alpha: 1) }
-    #endif
     var luminance: Double { 0.2126 * ThemeOklch.linear(r) + 0.7152 * ThemeOklch.linear(g) + 0.0722 * ThemeOklch.linear(b) }
 
     /// WCAG contrast ratio.
@@ -95,6 +87,27 @@ struct ThemeOklch {
 
 // MARK: - Palettes
 
+/// The chosen palette where the tint does not reach. A view that reads this in its body is drawn again when the setting
+/// changes, a message already on screen too: the list draws only the rows whose words changed.
+@Observable final class ThemeColors {
+    static let shared = ThemeColors()
+    private(set) var bubble: Color
+    private(set) var accent: Color
+
+    private init() {
+        let kept = UserDefaults.standard
+        let palette = kept.string(forKey: "accentPalette").flatMap(AccentPalette.init) ?? .graphite
+        let hue = kept.object(forKey: "accentHue") == nil ? 0.58 : kept.double(forKey: "accentHue")
+        bubble = palette.bubble(hue: hue)
+        accent = palette.color(hue: hue)
+    }
+
+    func use(_ palette: AccentPalette, hue: Double, chroma: Double) {
+        bubble = palette.bubble(hue: hue, chroma: chroma)
+        accent = palette.color(hue: hue, chroma: chroma)
+    }
+}
+
 /// One palette's tones in one brightness: the accent, the person's bubble, and the two glows
 /// behind the page.
 struct AccentTones {
@@ -117,8 +130,6 @@ struct AccentTones {
 /// contrast guard as the presets, so what the swatch shows is what the app uses.
 enum AccentPalette: String, CaseIterable {
     case mist = "雾蓝", teal = "黛青", purple = "暮紫", turquoise = "松石", amber = "琥珀", graphite = "石墨", custom = "自定义"
-
-    static let presets: [AccentPalette] = [.mist, .teal, .purple, .turquoise, .amber, .graphite]
 
     /// The hue track's chroma; a suggestion stores its own.
     static let trackChroma = 0.11
@@ -145,11 +156,20 @@ enum AccentPalette: String, CaseIterable {
     func color(hue: Double, chroma: Double = AccentPalette.customChroma) -> Color {
         let light = tones(dark: false, hue: hue, chroma: chroma).seed.platformColor
         let dark = tones(dark: true, hue: hue, chroma: chroma).seed.platformColor
-        #if os(macOS)
-        return Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light })
-        #else
         return Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? dark : light })
-        #endif
+    }
+
+    /// The palette's bubble tone with a little more colour, so that it reads as the chosen one on the page's warm white,
+    /// and in the dark a step off Pallas's own bubble.
+    func said(dark: Bool, hue: Double, chroma: Double = AccentPalette.customChroma) -> ThemeRGB {
+        let tone = ThemeOklch(tones(dark: dark, hue: hue, chroma: chroma).bubble)
+        return ThemeOklch(tone.l + (dark ? 0.04 : -0.012), tone.c * 1.4, tone.h).rgb
+    }
+
+    /// The person's bubble, switching with light / dark.
+    func bubble(hue: Double, chroma: Double = AccentPalette.customChroma) -> Color {
+        let light = said(dark: false, hue: hue, chroma: chroma).platformColor, dark = said(dark: true, hue: hue, chroma: chroma).platformColor
+        return Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? dark : light })
     }
 
     /// A whole palette from a hue: the presets' lightness, the chroma

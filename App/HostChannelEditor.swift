@@ -68,8 +68,9 @@ struct HostModelService: Identifiable {
             let profile = entry.value as? Object
             let key = profile?["apiKeyEnv"] as? String ?? ""
             let claude = false
+            let enterprise = false
             return !(["openai-codex", "anthropic"].contains(entry.key) && key.isEmpty)
-                && !ChatGPTChannel.owns(route: entry.key, profile: profile) && !claude
+                && !ChatGPTChannel.owns(route: entry.key, profile: profile) && !AppleCloudChannel.owns(route: entry.key, profile: profile) && !claude && !enterprise
         }
         let refs = custom.compactMap { ($0.value as? Object)?["apiKeyEnv"] as? String }.filter { !$0.isEmpty }
         let credentials: Object = refs.isEmpty ? [:] : ((try? await host.rpc("credentials/describe", args: ["refs": refs])) ?? [:])
@@ -137,7 +138,7 @@ struct HostChannelForm: View {
     private static let namespace = HostModelService.namespace
 
     var body: some View {
-        Form {
+        SettingsForm {
             if !loaded {
                 ProgressView().frame(maxWidth: .infinity)
             } else {
@@ -193,9 +194,6 @@ struct HostChannelForm: View {
                 if let issue { Section { Text(issue).foregroundStyle(.red).accessibilityIdentifier("channelIssue") } }
             }
         }
-        #if os(macOS)
-        .formStyle(.grouped)
-        #endif
         .navigationTitle(creating ? "添加模型服务" : "编辑模型服务").inlineNavigationTitle()
         .autocorrectionDisabled().noAutomaticCapitalization()
         .task { await load(fill: true) }

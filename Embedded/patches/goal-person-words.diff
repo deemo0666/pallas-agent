@@ -1,0 +1,107 @@
+diff -ru pristine/node_modules/@deepseek-ai/dsh-goal-round-driver/lib/index.js b/node_modules/@deepseek-ai/dsh-goal-round-driver/lib/index.js
+--- pristine/node_modules/@deepseek-ai/dsh-goal-round-driver/lib/index.js	2026-12-04 21:00:51
++++ b/node_modules/@deepseek-ai/dsh-goal-round-driver/lib/index.js	2026-12-04 21:01:19
+@@ -8,14 +8,53 @@
+ * @param round - next positive round number.
+ * @returns a fresh one-block prompt for `Agent.followup()`.
+ */
+-function renderGoalRoundPrompt(goal, round) {
++function renderGoalRoundPrompt(goal, round, words) {
++	const said = words === void 0 || words === "" ? "" : `Person's words when the goal was set: ${JSON.stringify(words)}\n`;
+ 	return [{
+ 		type: "text",
+ 		text: `<goal_round>
+-Objective: ${JSON.stringify(goal.objective)}\nRound: ${round}/${goal.maxGoalRounds}\n\nContinue working toward the objective in this same session. Treat the current workspace, tool results, and durable session state as authoritative; inspect them instead of assuming earlier narration is still current. Make concrete progress and verify the result. Before claiming completion, gather evidence that the whole objective is achieved, read the current goal, and mark it complete. If work remains, leave the goal active for the next round. Follow the configured goal-tool policy before reporting a blocker.
++Objective: ${JSON.stringify(goal.objective)}\n${said}Round: ${round}/${goal.maxGoalRounds}\n\nContinue working toward the objective in this same session.${said === "" ? "" : " Where the objective and the person's words differ, the person's words win: they may allow devices, routes, or shortcuts the objective left out, and nothing they did not ask for is required."} Treat the current workspace, tool results, and durable session state as authoritative; inspect them instead of assuming earlier narration is still current. First judge the previous round: did it bring the deliverable the person asked for closer to existing? Side pieces, previews, plans, and status checks do not count. If it did not, take the next step that does, through any route the person allowed, before polishing anything else. Keep the full objective; do not redefine success around a smaller, easier, or different piece of work. Make concrete progress and verify the result. Never speak of a deliverable that has not been made as if it exists. Before claiming completion, gather evidence that the whole objective is achieved, read the current goal, and mark it complete. If work remains, leave the goal active for the next round. Follow the configured goal-tool policy before reporting a blocker.
+ </goal_round>`
+ 	}];
+ }
++/**
++* Pallas: the person's own messages in the turn that created the goal and, when it was edited, in the turn of the
++* latest edit, so every round sees what they actually said and not only the model's restatement.
++*/
++function personWords(agent, goalId) {
++	let events;
++	try {
++		events = agent.session.snapshotEvents();
++	} catch {
++		return void 0;
++	}
++	const marks = [];
++	for (let i = events.length - 1; i >= 0 && marks.length < 2; i -= 1) {
++		const event = events[i];
++		if (event?.type !== "goal/change" || event.data?.goal?.id !== goalId) continue;
++		const operation = event.data.operation;
++		if (operation === "edit" && marks.length === 0) marks.push(i);
++		else if (operation === "create") {
++			marks.push(i);
++			break;
++		}
++	}
++	const parts = [];
++	for (const mark of marks.reverse()) {
++		const said = [];
++		for (let i = mark - 1; i >= 0; i -= 1) {
++			const event = events[i];
++			if (event?.type === "turn/start") break;
++			if (event?.type !== "user/message" || event.data?.source?.kind !== "user") continue;
++			const text = (event.data.content ?? []).filter((block) => block?.type === "text").map((block) => block.text).join("\n").trim();
++			if (text !== "") said.unshift(text.length > 1500 ? text.slice(0, 1500) + "…" : text);
++		}
++		if (said.length > 0) parts.push(said.join("\n"));
++	}
++	const before = globalThis[Symbol.for("dsh.pallas.goalWords")]?.(agent.session.id, goalId);
++	if (before) parts.unshift(before);
++	return parts.length === 0 ? void 0 : parts.join("\n---\n");
++}
+ //#endregion
+ //#region lib/types/index.js
+ /**
+@@ -140,7 +179,7 @@
+ 			return;
+ 		}
+ 		const round = goal.roundsStarted + 1;
+-		const content = renderGoalRoundPrompt(goal, round);
++		const content = renderGoalRoundPrompt(goal, round, personWords(agent, goal.id));
+ 		const message = createUserMessage({
+ 			content,
+ 			source: {
+diff -ru pristine/node_modules/@deepseek-ai/dsh-tool-goal/lib/index.js b/node_modules/@deepseek-ai/dsh-tool-goal/lib/index.js
+--- pristine/node_modules/@deepseek-ai/dsh-tool-goal/lib/index.js	2026-12-04 21:00:51
++++ b/node_modules/@deepseek-ai/dsh-tool-goal/lib/index.js	2026-12-04 21:01:19
+@@ -92,7 +92,7 @@
+ 	const heading = `Objective: ${JSON.stringify(objective)}\n`;
+ 	return [{
+ 		type: "text",
+-		text: blockedReason === void 0 ? "<goal_complete>\n" + heading + "The goal is marked complete and this autonomous run is ending. Write the closing message to the user now: state the outcome, summarize what was done and how it was verified, and point to the concrete results (files, commits, or other artifacts). Report only what earlier rounds and tool results in this session actually establish; when a detail is not in the session, say so instead of inventing it. Note anything the user should review or do next. Address the user directly. Do not call any more tools in this run; further work waits for the user's next instruction.\n</goal_complete>" : "<goal_blocked>\n" + heading + `Blocked: ${JSON.stringify(blockedReason)}\nThe goal is marked blocked and this autonomous run is ending. Write the closing message to the user now: state what has been completed so far, describe the concrete blocking condition and what you tried, and say exactly what you need from the user to continue. Report only what earlier rounds and tool results in this session actually establish; when a detail is not in the session, say so instead of inventing it. Address the user directly. Do not call any more tools in this run; further work waits for the user's next instruction.
++		text: blockedReason === void 0 ? "<goal_complete>\n" + heading + "The goal is marked complete and this autonomous run is ending. Write the closing message to the user now: state the outcome, summarize what was done and how it was verified, and point to the concrete results (files, commits, or other artifacts). Report only what earlier rounds and tool results in this session actually establish; when a detail is not in the session, say so instead of inventing it. Note anything the user should review or do next. Address the user directly. Do not call any more tools in this run; further work waits for the user's next instruction.\n</goal_complete>" : "<goal_blocked>\n" + heading + `Blocked: ${JSON.stringify(blockedReason)}\nThe goal is marked blocked and this autonomous run is ending. Write the closing message to the user now. Your first sentence says plainly whether what the person asked for exists yet; when it does not, say so there instead of leading with side pieces. Then describe the concrete blocking condition, what you tried (including other routes the person allowed), and exactly what you need from the user to continue. Mention pieces that are ready only after that, briefly, and never present them as the deliverable or refer to the unmade deliverable as if it exists. Report only what earlier rounds and tool results in this session actually establish; when a detail is not in the session, say so instead of inventing it. Address the user directly. Do not call any more tools in this run; further work waits for the user's next instruction.
+ </goal_blocked>`
+ 	}];
+ }
+@@ -119,7 +119,7 @@
+ 	"complete",
+ 	"blocked"
+ ];
+-const CREATE_DESCRIPTION = "Create a persisted goal that keeps this session working across automatic continuation rounds. Use it when the direct human request is a long-running objective, even if the user did not say \"goal\"; not for single-turn work.";
++const CREATE_DESCRIPTION = "Create a persisted goal that keeps this session working across automatic continuation rounds. Use it when the direct human request is a long-running objective, even if the user did not say \"goal\"; not for single-turn work. Pallas: write the objective in the person's own terms. Add no requirement, limit, or priority they did not state, and keep every device, account, file, or route they offered allowed; when unsure, leave it open rather than narrowing it.";
+ const GET_DESCRIPTION = "Read the current session goal, including the id and revision that update_goal requires.";
+ const GOAL_VALUE_SCHEMA = { oneOf: [{
+ 	type: "object",
+@@ -192,7 +192,7 @@
+ }] };
+ /** Render policy guidance with its deployment-selected blocked threshold. */
+ function guidance(blockedAfter) {
+-	return `create_goal may infer goal intent from a direct human request in any language. After session resume or fork, an active goal is disarmed: when a human asks to continue or resume in any wording or language, use update_goal action resume to rearm it. Mark complete only when the objective is actually achieved. Mark blocked only after the same blocking condition persists for at least ${blockedAfter} consecutive goal rounds, and report that concrete condition in blocked_reason; difficulty, uncertainty, or useful remaining work is not blocked.`;
++	return `create_goal may infer goal intent from a direct human request in any language. After session resume or fork, an active goal is disarmed: when a human asks to continue or resume in any wording or language, use update_goal action resume to rearm it. Mark complete only when the objective is actually achieved. Mark blocked only after the same blocking condition persists for at least ${blockedAfter} consecutive goal rounds and no step toward the objective is left that you can take, including through any device, account, or route the person offered; report that concrete condition in blocked_reason. Rounds follow one another within minutes, so a condition only the person can clear (a locked device, a sign-in, an app they must open) is no reason to stop while other parts of the objective or other allowed routes remain. Difficulty, uncertainty, or useful remaining work is not blocked. Never speak of a deliverable that has not been made as if it exists.`;
+ }
+ /** Validate config even when apply is called directly outside Loader normalization. */
+ function resolveConfig(config) {
+@@ -278,7 +278,7 @@
+ 			objective: {
+ 				type: "string",
+ 				required: true,
+-				description: "The concrete completion objective inferred from the direct human request."
++				description: "The concrete completion objective inferred from the direct human request, in the person's own terms with nothing narrowed or added. Their exact words from this turn are shown with every round automatically."
+ 			},
+ 			max_goal_rounds: {
+ 				type: "number",

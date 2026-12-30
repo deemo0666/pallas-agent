@@ -43,7 +43,7 @@ enum PhoneStorage {
 
     private static var caches: URL { URL.cachesDirectory }
     private static var support: URL { URL.applicationSupportDirectory }
-    private static var engineHome: URL { support.appending(path: "DSH", directoryHint: .isDirectory) }
+    private static var engineHome: URL { AppProfile.engineHome }
     private static var temporaryFolder: URL { FileManager.default.temporaryDirectory }
 
     /// When this process started: what the running engine made since (its spill folder, its log) stays.
@@ -66,7 +66,8 @@ enum PhoneStorage {
         case .engineLogs:
             return older(in: engineHome.appending(path: "logs"))
         case .startupCache:
-            return ["dsh-session-headers.json", "dsh-workspace-index.json", "dsh-boot-facts.json", "dsh-compile-cache"].map { caches.appending(path: $0) }
+            return ["dsh-session-headers.json", "dsh-workspace-index.json"].map(AppProfile.cache)
+                + ["dsh-boot-facts.json"].map { caches.appending(path: $0) }
         }
     }
 
@@ -81,10 +82,21 @@ enum PhoneStorage {
         return items.filter { ((try? $0.resourceValues(forKeys: Set(keys)))?.contentModificationDate ?? .distantFuture) < processStart }
     }
 
-    /// Bytes on disk (allocated, so a sparse Linux disk counts what it really takes).
+    /// Links to the conversations' attachments, which Linux can open (Embedded/engine/attachments.cjs): counted
+    /// with the conversations, not as the person's files.
+    private static var attachmentLinks: URL { URL.documentsDirectory.appending(path: "workspace/.attachments") }
+
+    /// Bytes on disk (allocated, so a sparse Linux disk counts what it really takes). A file with several hard
+    /// links (the attachment store's aliases, the workspace's attachment links) counts once.
     static func size(_ urls: [URL]) -> Int64 {
-        let keys: Set<URLResourceKey> = [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .isDirectoryKey, .isSymbolicLinkKey]
-        func bytes(_ values: URLResourceValues?) -> Int64 { Int64(values?.totalFileAllocatedSize ?? values?.fileAllocatedSize ?? 0) }
+        let keys: Set<URLResourceKey> = [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .isDirectoryKey, .isSymbolicLinkKey,
+                                         .linkCountKey, .fileIdentifierKey]
+        var counted = Set<UInt64>()
+        func bytes(_ values: URLResourceValues?) -> Int64 {
+            if let values, (values.linkCount ?? 1) > 1, let id = values.fileIdentifier, !counted.insert(id).inserted { return 0 }
+            return Int64(values?.totalFileAllocatedSize ?? values?.fileAllocatedSize ?? 0)
+        }
+        let skipped = urls == workspace ? attachmentLinks.standardizedFileURL.path : nil
         var total: Int64 = 0
         for url in urls {
             guard let values = try? url.resourceValues(forKeys: keys) else { continue }
@@ -92,6 +104,7 @@ enum PhoneStorage {
             guard values.isDirectory == true else { total += bytes(values); continue }
             let walker = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys), options: [], errorHandler: { _, _ in true })
             while let child = walker?.nextObject() as? URL {
+                if let skipped, child.standardizedFileURL.path == skipped { walker?.skipDescendants(); continue }
                 let values = try? child.resourceValues(forKeys: keys)
                 if values?.isDirectory != true, values?.isSymbolicLink != true { total += bytes(values) }
             }

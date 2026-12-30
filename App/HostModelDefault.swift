@@ -1,12 +1,11 @@
 import Foundation
 
-// MARK: - 新对话默认模型
+// MARK: - 默认模型
 
 struct HostModelDefault: Equatable {
     var provider: String
     var model: String
     var effort: String?
-    var remember: Bool?
 }
 
 struct HostModelDefaultSettings {
@@ -26,25 +25,20 @@ struct HostModelDefaultSettings {
               let effort = fields["reasoningEffort"], refs[String(effort)]?["type"] as? String == "string" else {
             throw HostError(String(localized: "这台设备不能改默认模型。"))
         }
-        var remember: Bool?
-        if let field = fields["rememberLastSelection"] {
-            guard refs[String(field)]?["type"] as? String == "boolean",
-                  let flag = values["rememberLastSelection"] as? Bool else { throw HostError(String(localized: "这台设备不能改默认模型。")) }
-            remember = flag
-        }
-        return Self(value: HostModelDefault(provider: values["provider"] as? String ?? "", model: values["model"] as? String ?? "",
-                                            effort: values["reasoningEffort"] as? String, remember: remember),
+        let providerID = values["provider"] as? String ?? ""
+        return Self(value: HostModelDefault(provider: providerID, model: values["model"] as? String ?? "",
+                                            effort: ModelPick.clientEffort(values["reasoningEffort"] as? String, for: providerID)),
                     revision: revision, writable: result["writable"] as? Bool == true)
     }
 
-    func save(_ desired: HostModelDefault, on host: Harness) async throws -> Self {
-        guard writable, !desired.provider.isEmpty, !desired.model.isEmpty,
-              (value.remember == nil) == (desired.remember == nil) else { throw HostError(String(localized: "当前设备不能保存这项设置。")) }
+    func save(_ requested: HostModelDefault, on host: Harness) async throws -> Self {
+        var desired = requested
+        desired.effort = ModelPick.clientEffort(requested.effort, for: requested.provider)
+        guard writable, !desired.provider.isEmpty, !desired.model.isEmpty else { throw HostError(String(localized: "当前设备不能保存这项设置。")) }
         var ops: [Object] = [["op": "set", "path": ["provider"], "value": desired.provider],
                              ["op": "set", "path": ["model"], "value": desired.model]]
         if let effort = desired.effort { ops.append(["op": "set", "path": ["reasoningEffort"], "value": effort]) }
         else { ops.append(["op": "unset", "path": ["reasoningEffort"]]) }
-        if let remember = desired.remember { ops.append(["op": "set", "path": ["rememberLastSelection"], "value": remember]) }
         _ = try await host.rpc("settings/mutate", args: ["ns": Self.namespace, "expectedRevision": revision, "ops": ops])
         let confirmed = try await Self.read(host)
         guard confirmed.value == desired else { throw HostError(String(localized: "设备上的默认设置和你选的不一样，重新加载后再看。")) }

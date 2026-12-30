@@ -226,6 +226,7 @@ final class HostedLibrary: ObservableObject {
     func publish(file: Data, title: String, service: URL, ttl: String) async throws -> SharedLink {
         _ = try savedEntries()
         let entry = try await HostedShares.publish(file: file, title: title, service: service, ttl: ttl)
+        FeatureUse.note("share_link")
         do { try add(entry) }
         catch {
             try await HostedShares.revoke(entry, token: Vault.read(entry.recordKey + "/delete"))
@@ -325,7 +326,7 @@ struct ShareQRPage: View {
                 Text(verbatim: title).font(.headline).multilineTextAlignment(.center).lineLimit(2).padding(.horizontal, 16)
             } else { Text("无法生成二维码").foregroundStyle(ChatColors.muted) }
         }.padding(.top, 8).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).padding(.top, 16)
-            .foregroundStyle(ChatColors.ink).background(ChatColors.canvas.ignoresSafeArea())
+            .foregroundStyle(ChatColors.ink).background(ChatColors.page.ignoresSafeArea())
             .navigationTitle("二维码").inlineNavigationTitle()
             .onAppear { image = ShareQR.render(link) }
     }
@@ -387,9 +388,9 @@ struct SharedLinksView: View {
                 Section { ForEach(links) { row($0) } }.listRowBackground(ChatColors.chip)
             }
         }
-        .foregroundStyle(ChatColors.ink).scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
+        .foregroundStyle(ChatColors.ink).scrollContentBackground(.hidden).background(ChatColors.page.ignoresSafeArea())
         .navigationTitle("我的分享链接").inlineNavigationTitle()
-        .safeAreaInset(edge: .bottom, spacing: 0) { toast.animation(.easeOut(duration: 0.2), value: toastKey) }
+        .safeAreaInset(edge: .bottom, spacing: 0) { toast.animation(Motion.arrive, value: toastKey) }
         .alert("删除这个链接？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { entry in
             Button("取消", role: .cancel) {}
             Button("删除", role: .destructive) { library.removeAfterDelay(entry) }

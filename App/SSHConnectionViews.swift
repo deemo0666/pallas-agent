@@ -32,12 +32,7 @@ extension View {
             Button("启动并连接") { request.decide(true); prompt.wrappedValue = nil }
         } message: { request in
             let problem = String(localized: "「\(request.question.host)」的端口 \(String(request.question.port)) 上没有服务在运行。")
-            #if os(macOS)
-            Text(problem + "\n\n" + String(localized: "可以通过 SSH 运行 dsh web（只监听主机本地）。") +
-                 (request.question.dshPath.map { "\n" + $0 } ?? ""))
-            #else
             Text(problem + (request.question.dshPath.map { String(localized: "\n\n主机上找到了 \($0)，可以由手机通过 SSH 启动（运行 dsh web，只监听主机本地）。") } ?? String(localized: "\n\n可以由手机通过 SSH 运行 dsh web（只监听主机本地）。")))
-            #endif
         }
     }
 }
@@ -51,7 +46,7 @@ struct SSHConnectionDetail: View {
     @ObservedObject private var store = SSHReports.shared
 
     var body: some View {
-        List {
+        SettingsList {
             if let report = store.reports[profileID] {
                 Section {
                     LabeledContent("状态") {
@@ -94,7 +89,6 @@ struct SSHConnectionDetail: View {
                 Text("还没有连接过这台主机").foregroundStyle(ChatColors.muted)
             }
         }
-        .scrollContentBackground(.hidden).background(ChatColors.canvas.ignoresSafeArea())
         .navigationTitle("网络详情").inlineNavigationTitle()
     }
 

@@ -1,14 +1,6 @@
 import SwiftUI
 import UIKit
 
-extension VerticalAlignment {
-    private enum ComposerFirstLine: AlignmentID {
-        static func defaultValue(in dimensions: ViewDimensions) -> CGFloat { dimensions[VerticalAlignment.center] }
-    }
-
-    static let composerFirstLine = VerticalAlignment(ComposerFirstLine.self)
-}
-
 /// Keep one UITextView (including its selection and IME marked range) as the draft changes.
 struct ChatDraftEditor: UIViewRepresentable {
     private static let textInsets = UIEdgeInsets(top: 9, left: 8, bottom: 9, right: 8)
@@ -27,6 +19,11 @@ struct ChatDraftEditor: UIViewRepresentable {
     var onCaret: ((String, Int) -> Void)? = nil
     var onPasteImages: (([NSItemProvider]) -> Void)? = nil
     var onSend: (() -> Void)? = nil
+    /// On a single-step backspace (nothing selected, no IME composition), returns a wider UTF-16 range to delete as one
+    /// unit (such as an `@name ` mention), or nil for normal single-character deletion.
+    var onDeleteUnit: ((String, NSRange) -> NSRange?)? = nil
+    /// Dictating into the field: how much of the text's end is the recognizer's guess. Nil when not dictating.
+    var dictationTail: Int? = nil
 
     private final class PastingTextView: UITextView {
         var pasteImages: (([NSItemProvider]) -> Void)?
@@ -51,11 +48,6 @@ struct ChatDraftEditor: UIViewRepresentable {
             }
             super.pressesBegan(presses, with: event)
         }
-    }
-
-    func alignedToFirstLine() -> some View {
-        let center = Self.textInsets.top + font.lineHeight / 2
-        return alignmentGuide(.composerFirstLine) { _ in center }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -120,7 +112,10 @@ struct ChatDraftEditor: UIViewRepresentable {
         }
         if coordinator.placeholder.text != placeholder { coordinator.placeholder.text = placeholder; editor.accessibilityLabel = placeholder }
         coordinator.placeholder.isHidden = !editor.text.isEmpty
+        coordinator.dictate(editor, tail: dictationTail, replaced: replacement)
     }
+
+    static func dismantleUIView(_ editor: UITextView, coordinator: Coordinator) { coordinator.stopInk() }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
         guard let width = proposal.width, width > 0, let font = uiView.font else { return nil }
@@ -161,6 +156,13 @@ struct ChatDraftEditor: UIViewRepresentable {
         }
 
         func textViewDidBeginEditing(_ textView: UITextView) {
+            noteKeyboard(textView)
+            if keyboardWatch == nil {
+                keyboardWatch = NotificationCenter.default.addObserver(forName: UITextInputMode.currentInputModeDidChangeNotification,
+                                                                       object: nil, queue: .main) { [weak self, weak textView] _ in
+                    MainActor.assumeIsolated { if let textView, self?.editing == true { self?.noteKeyboard(textView) } }
+                }
+            }
             editing = true
             placeholder.isHidden = !textView.text.isEmpty
             parent.composing = true
@@ -172,8 +174,28 @@ struct ChatDraftEditor: UIViewRepresentable {
             parent.composing = false
         }
 
+        func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+            guard !applyingDraft, text.isEmpty, textView.markedTextRange == nil, textView.selectedRange.length == 0,
+                  range.length > 0, let expand = parent.onDeleteUnit else { return true }
+            let current = textView.text ?? ""
+            guard let full = expand(current, range),
+                  full.location >= 0, full.length > range.length,
+                  NSMaxRange(full) <= (current as NSString).length,
+                  let start = textView.position(from: textView.beginningOfDocument, offset: full.location),
+                  let end = textView.position(from: start, offset: full.length),
+                  let span = textView.textRange(from: start, to: end) else { return true }
+            applyingDraft = true
+            textView.replace(span, withText: "")
+            textView.selectedRange = NSRange(location: full.location, length: 0)
+            applyingDraft = false
+            textViewDidChange(textView)
+            return false
+        }
+
         func textViewDidChange(_ textView: UITextView) {
             guard !applyingDraft else { return }
+            // Typed into: the field is the person's again, in plain ink.
+            if inking { finishInk(textView) }
             placeholder.isHidden = !textView.text.isEmpty
             lastDraft = textView.text
             if parent.text != lastDraft { parent.text = lastDraft }
@@ -183,6 +205,111 @@ struct ChatDraftEditor: UIViewRepresentable {
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) { reportCaret(textView) }
+
+        // MARK: Keyboard language
+
+        private var keyboardWatch: NSObjectProtocol?
+        deinit { if let keyboardWatch { NotificationCenter.default.removeObserver(keyboardWatch) } }
+
+        /// The keyboard up is the language dictation starts from (emoji and dictation keyboards say nothing).
+        private func noteKeyboard(_ textView: UITextView) {
+            guard let language = textView.textInputMode?.primaryLanguage, !["emoji", "dictation", "mul"].contains(language),
+                  language.first?.isLetter == true else { return }
+            VoiceRecorder.keyboardLanguage = language
+        }
+
+        // MARK: Dictation ink
+
+        private var ink = DictationInk()
+        private var inkText = ""
+        private var inking = false
+        private var guessTail = 0
+        private var dictating = false
+        /// Below this every unit is in plain ink already.
+        private var styledFrom = 0
+        private var inkLink: CADisplayLink?
+
+        private final class InkTarget: NSObject {
+            weak var owner: Coordinator?
+            weak var editor: UITextView?
+            init(_ owner: Coordinator, _ editor: UITextView) { self.owner = owner; self.editor = editor }
+            @objc func step(_ link: CADisplayLink) {
+                guard let owner, let editor else { link.invalidate(); return }
+                owner.stepInk(editor)
+            }
+        }
+
+        /// Words written by dictation come in as Telegram's do ([DictationInk]); the guess at the end stays dim.
+        func dictate(_ editor: UITextView, tail: Int?, replaced: Bool) {
+            dictating = tail != nil
+            guard dictating || inking else { return }
+            let text = editor.text ?? ""
+            if !inking {
+                inking = true
+                ink = DictationInk(settled: text)
+                inkText = text
+                styledFrom = text.utf16.count
+            }
+            // Setting the text put all of it back in plain ink.
+            if replaced { styledFrom = text.utf16.count }
+            if text != inkText {
+                ink.update(from: inkText, to: text, at: CACurrentMediaTime())
+                inkText = text
+            }
+            guessTail = tail ?? 0
+            stepInk(editor)
+        }
+
+        fileprivate func stepInk(_ editor: UITextView) {
+            let now = CACurrentMediaTime()
+            let storage = editor.textStorage
+            let length = storage.length
+            guard ink.births.count == length, editor.markedTextRange == nil else { finishInk(editor); return }
+            let fresh = ink.fresh(at: now)
+            if !fresh && !dictating { finishInk(editor); return }
+            let plain = editor.textColor ?? .label, warm = editor.tintColor ?? plain
+            let start = min(ink.firstFresh(at: now), max(0, length - guessTail))
+            storage.beginEditing()
+            if styledFrom < start { storage.addAttribute(.foregroundColor, value: plain, range: NSRange(location: styledFrom, length: start - styledFrom)) }
+            for run in ink.runs(length: length, guessTail: guessTail, from: start) {
+                let look = DictationInk.look(run.birth, at: now)
+                let color = Self.mix(plain, warm, look.heat, traits: editor.traitCollection)
+                    .withAlphaComponent(look.alpha * (run.guess ? DictationInk.guessAlpha : 1))
+                storage.addAttribute(.foregroundColor, value: color, range: NSRange(location: run.range.lowerBound, length: run.range.count))
+            }
+            storage.endEditing()
+            styledFrom = start
+            editor.typingAttributes[.foregroundColor] = plain
+            if fresh, inkLink == nil {
+                let link = CADisplayLink(target: InkTarget(self, editor), selector: #selector(InkTarget.step(_:)))
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+                link.add(to: .main, forMode: .common)
+                inkLink = link
+            } else if !fresh {
+                inkLink?.invalidate(); inkLink = nil
+            }
+        }
+
+        /// Plain ink everywhere; dictation's look is over.
+        fileprivate func finishInk(_ editor: UITextView) {
+            stopInk()
+            inking = false
+            let storage = editor.textStorage
+            guard storage.length > 0, editor.markedTextRange == nil else { return }
+            let plain = editor.textColor ?? .label
+            storage.addAttribute(.foregroundColor, value: plain, range: NSRange(location: 0, length: storage.length))
+            editor.typingAttributes[.foregroundColor] = plain
+        }
+
+        func stopInk() { inkLink?.invalidate(); inkLink = nil }
+
+        private static func mix(_ a: UIColor, _ b: UIColor, _ t: CGFloat, traits: UITraitCollection) -> UIColor {
+            var (r1, g1, b1, a1) = (CGFloat(0), CGFloat(0), CGFloat(0), CGFloat(0))
+            var (r2, g2, b2, a2) = (CGFloat(0), CGFloat(0), CGFloat(0), CGFloat(0))
+            a.resolvedColor(with: traits).getRed(&r1, green: &g1, blue: &b1, alpha: &a1)
+            b.resolvedColor(with: traits).getRed(&r2, green: &g2, blue: &b2, alpha: &a2)
+            return UIColor(red: r1 + (r2 - r1) * t, green: g1 + (g2 - g1) * t, blue: b1 + (b2 - b1) * t, alpha: a1 + (a2 - a1) * t)
+        }
 
         /// Never while the keyboard is composing (pinyin): the marked letters are not the query yet.
         /// Always after this run-loop turn: a caret moved by an update must not publish inside it.

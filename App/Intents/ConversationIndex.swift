@@ -12,13 +12,13 @@ final class ConversationIndex {
     /// Declared in Info.plist (NSUserActivityTypes); each build names its own.
     static let activityType = (Bundle.main.object(forInfoDictionaryKey: "NSUserActivityTypes") as? [String])?
         .first { $0.hasSuffix(".conversation") } ?? (Bundle.main.bundleIdentifier ?? "pallas") + ".conversation"
-    #if os(macOS)
-    static let searchableByDefault = false
-    #else
     static let searchableByDefault = true
-    #endif
     private static let versionKey = "spotlightConversationsVersion"
-    private static let version = 2
+    private static let version = 3
+    /// The main conversation with Pallas: one entry, whichever segment it is on.
+    static let mainID = "main"
+    /// 新对话, a place to choose for a request: it starts a conversation of its own.
+    static let newID = "new"
 
     struct Record: Codable, Equatable {
         let id: String
@@ -27,33 +27,40 @@ final class ConversationIndex {
         var updated: Date
         var result: String?
         var resultAt: Date?
+
+        /// What the person knows it by.
+        var name: String { id == ConversationIndex.mainID ? String(localized: "主对话") : title }
     }
 
     private(set) var records: [String: Record] = [:]
-    #if os(macOS)
-    private let file = URL.applicationSupportDirectory.appending(path: Bundle.main.bundleIdentifier ?? "pallas.mac")
-        .appending(path: "intent-conversations.json")
-    #else
-    private let file = URL.applicationSupportDirectory.appending(path: "intent-conversations.json")
-    #endif
+    private let file = AppProfile.support.appending(path: "intent-conversations.json")
     private var searchChanges: Task<Void, Never>?
 
     private init() {
         if let data = try? Data(contentsOf: file), let list = try? JSONDecoder().decode([Record].self, from: data) {
             records = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         }
+        if PAKernel.present, records[Self.mainID] == nil {
+            records[Self.mainID] = Record(id: Self.mainID, scope: "embedded", title: "", updated: .now)
+        }
     }
+
+    /// What the system knows [session] by: any segment of the main conversation is the main conversation.
+    nonisolated static func entityID(_ session: String) -> String { PAKernel.isSegment(session) ? mainID : session }
 
     var searchable: Bool { UserDefaults.standard.object(forKey: Self.searchableKey) as? Bool ?? Self.searchableByDefault }
 
-    /// Newest first.
-    var recent: [Record] { records.values.sorted { $0.updated > $1.updated } }
+    /// The conversations beside the main one, newest first.
+    var recent: [Record] { records.values.filter { $0.id != Self.mainID }.sorted { $0.updated > $1.updated } }
+
+    /// What there is to choose from: the main conversation, then the others.
+    var choices: [Record] { [records[Self.mainID]].compactMap { $0 } + recent }
 
     /// The host listed its conversations: replace that host's records with them.
     func update(_ rows: [HostSessionRow], scope: String) {
         let listed = rows.filter { !$0.blank && !$0.subagent && !$0.unlisted && $0.parent == nil }
         let ids = Set(listed.map(\.id))
-        let gone = records.values.filter { $0.scope == scope && !ids.contains($0.id) }.map(\.id)
+        let gone = records.values.filter { $0.scope == scope && $0.id != Self.mainID && !ids.contains($0.id) }.map(\.id)
         var changed: [Record] = []
         for row in listed {
             let before = records[row.id]
@@ -64,7 +71,7 @@ final class ConversationIndex {
             if before != record { records[row.id] = record; changed.append(record) }
         }
         for id in gone { records[id] = nil }
-        // What the index holds changed shape (2: no 「Pallas」 keyword on every item): write it all again once.
+        // What the index holds changed shape (2: no 「Pallas」 keyword on every item; 3: the main conversation): write it all again once.
         if UserDefaults.standard.integer(forKey: Self.versionKey) < Self.version {
             UserDefaults.standard.set(Self.version, forKey: Self.versionKey)
             changed = Array(records.values)
@@ -80,7 +87,7 @@ final class ConversationIndex {
     func recordResult(session: String, scope: String, title: String?, text: String) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !session.isEmpty, !text.isEmpty else { return }
-        let now = Date()
+        let now = Date(), session = Self.entityID(session)
         let before = records[session]
         var record = (before?.scope == scope ? before : nil)
             ?? Record(id: session, scope: scope, title: title ?? String(localized: "新对话"), updated: now)
@@ -106,6 +113,15 @@ final class ConversationIndex {
         }
     }
 
+    /// Something said in the main conversation is to be forgotten: its last reply may tell it.
+    func forgetMainResult() {
+        guard var record = records[Self.mainID], record.result != nil else { return }
+        record.result = nil; record.resultAt = nil
+        records[Self.mainID] = record
+        save()
+        index([record])
+    }
+
     /// Conversations deleted for good on their host.
     func remove(_ ids: some Sequence<String>, scope: String) {
         let ids = ids.filter { records[$0]?.scope == scope }
@@ -124,34 +140,25 @@ final class ConversationIndex {
 
     func match(_ text: String) -> [Record] {
         let needle = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else { return recent }
-        return recent.filter { $0.title.localizedStandardContains(needle) || ($0.result?.localizedStandardContains(needle) ?? false) }
+        guard !needle.isEmpty else { return choices }
+        return choices.filter { $0.name.localizedStandardContains(needle) || ($0.result?.localizedStandardContains(needle) ?? false) }
     }
 
     private func save() {
         do {
-            #if os(macOS)
-            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
-            try JSONEncoder().encode(Array(records.values)).write(to: file, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
-            #else
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONEncoder().encode(Array(records.values)).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            #endif
         } catch { Log.engine.error("conversation index save failed: \(error.localizedDescription, privacy: .public)") }
     }
 
     // MARK: Spotlight
 
     private static let domain = "conversations"
-    #if os(macOS)
-    private let searchIndex = CSSearchableIndex(name: ConversationIndex.domain)
-    #else
     private let searchIndex = CSSearchableIndex.default()
-    #endif
 
     private func updateSearch(_ operation: @escaping (CSSearchableIndex) async -> Void) {
+        // What Spotlight holds is the owner's conversations: a demo run leaves it as it is.
+        guard !AppProfile.demo else { return }
         let previous = searchChanges
         let searchIndex = searchIndex
         searchChanges = Task {
@@ -169,7 +176,7 @@ final class ConversationIndex {
         guard searchable, !list.isEmpty else { return }
         let entities = list.map(ConversationEntity.init)
         updateSearch { search in
-            if #available(iOS 18, macOS 15, *) {
+            if #available(iOS 18, *) {
                 try? await search.indexAppEntities(entities)
             } else {
                 let items = entities.map { entity in
@@ -183,7 +190,7 @@ final class ConversationIndex {
     private func deindex(_ ids: [String]) {
         guard !ids.isEmpty else { return }
         updateSearch { search in
-            if #available(iOS 18, macOS 15, *) {
+            if #available(iOS 18, *) {
                 try? await search.deleteAppEntities(identifiedBy: ids, ofType: ConversationEntity.self)
             }
             try? await search.deleteSearchableItems(withIdentifiers: ids)
@@ -192,7 +199,7 @@ final class ConversationIndex {
 
     private func deindexAll() {
         updateSearch { search in
-            if #available(iOS 18, macOS 15, *) {
+            if #available(iOS 18, *) {
                 try? await search.deleteAppEntities(ofType: ConversationEntity.self)
             }
             try? await search.deleteSearchableItems(withDomainIdentifiers: [Self.domain])

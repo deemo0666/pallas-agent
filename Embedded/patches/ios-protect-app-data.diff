@@ -4,11 +4,11 @@
  	async checkedTarget(target, sandboxPolicy) {
  		const policy = sandboxPolicy ?? this.ctx.sandboxPolicy.resolve();
  		const { mode } = policy;
-+		// iOS: the app's own settings, credentials and sessions are never a tool's to change.
++		// iOS: the app's own settings, credentials and sessions take full access (跳过权限); below it a write there is denied and may escalate.
 +		try {
 +			const guard = globalThis[Symbol.for("dsh.local.workspace")]?.guardWrite;
-+			guard?.(target.displayPath);
-+			if (target.targetKey !== void 0) guard?.(String(target.targetKey));
++			guard?.(target.displayPath, mode);
++			if (target.targetKey !== void 0) guard?.(String(target.targetKey), mode);
 +		} catch (error) {
 +			throw new FsError(error.message, "FS_SANDBOX_DENIED");
 +		}

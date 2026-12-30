@@ -5,6 +5,15 @@ const { randomUUID } = require('node:crypto');
 const P = require('./prompts/mac-task.cjs');
 /** The task ledger, when this build has one: a mac_task is open work until its reply comes. */
 const ledger = () => globalThis[Symbol.for('dsh.ios.taskLedger')];
+/** How long work stays counted after a 子任务's turn or another device's reply: its result starts a turn a moment later. */
+const SETTLE_MS = 3000;
+/**
+ * Whether a computer or device task sent from [session] answers at once and brings its result later, as a message
+ * (handoff.cjs: the main conversation stays free to talk). Everywhere else the turn waits for the result.
+ */
+function handedOff(session) {
+  return false;
+}
 
 // Images the person attached to this conversation, one list per message, oldest first.
 function attachedImages(session) {
@@ -19,16 +28,8 @@ function attachedImages(session) {
   return messages;
 }
 
-// The conversation's approval policy: "never" under full access, "ask" otherwise.
-function approvalPolicy(session) {
-  // 全自动 runs device and computer tasks without asking, as full access does.
-  if (require('./full-auto.cjs').isOn(session?.id)) return 'never';
-  let policy = 'ask';
-  for (const event of session?.snapshotEvents?.() ?? []) {
-    if (event?.type === 'approval/policy' && typeof event.data?.policy === 'string') policy = event.data.policy;
-  }
-  return policy;
-}
+// The conversation's approval policy: "never" under 跳过权限, "ask" otherwise.
+const approvalPolicy = session => require('./permission.cjs').permissionOf(session) === 'skip' ? 'never' : 'ask';
 
 exports.approvalPolicy = approvalPolicy;
 
@@ -36,19 +37,27 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
   const pending = new Map();
   // Whether the person saved a confirmed computer; until the app says so, the tool is not offered.
   let hasHost = false;
-  // Sessions with an open turn, so the app keeps running in the background until they end.
-  const open = new Set();
+  // Sessions with an open turn, and tasks sent to another device whose result comes later, so the app keeps running in
+  // the background until they end.
+  const open = new Set(), leaving = new Map();
   let reported = 0;
   const report = () => { if (open.size !== reported) { reported = open.size; send({ turnsActive: reported }); } };
+  function hold(id) { clearTimeout(leaving.get(id)); leaving.delete(id); open.add(id); report(); }
+  /** [later]: its result is about to start a turn; until then the app must not take the work as over. */
+  function release(id, later = false) {
+    clearTimeout(leaving.get(id));
+    if (later && open.has(id)) { const timer = setTimeout(() => release(id), SETTLE_MS); timer.unref?.(); leaving.set(id, timer); return; }
+    leaving.delete(id);
+    if (open.delete(id)) report();
+  }
+  if (!desktop) globalThis[Symbol.for('dsh.ios.openWork')] = { hold, release };
   function register(ctx, defineTool) {
     if (!desktop) {
       ctx.on('session/event', (session, event) => {
-        if (event?.type === 'turn/start') open.add(session.id);
-        else if (event?.type === 'turn/end') open.delete(session.id);
-        else return;
-        report();
+        if (event?.type === 'turn/start') hold(session.id);
+        else if (event?.type === 'turn/end') release(session.id, session.header?.origin === 'subagent');
       });
-      ctx.on('agent/disposed', ({agent}) => { if (open.delete(agent?.session?.id)) report(); });
+      ctx.on('agent/disposed', ({agent}) => { if (!leaving.has(agent?.session?.id)) release(agent?.session?.id); });
     }
     ctx.systemPrompt.section({
       name: 'tool:mac_task',
@@ -88,6 +97,10 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
           if (typeof path === 'string' && path.trim()) outgoing.push({ workspacePath: path.trim() });
         }
         if (outgoing.length > 12) throw new Error(P.tooMany);
+        const row = 'computer:' + id;
+        // In the main conversation the call returns once the task is out; `returned` says it has.
+        const later = handedOff(session);
+        let returned = false, stopped = false;
         return new Promise((resolve, reject) => {
           const abort = () => cancel(P.cancelled);
           const timer = setTimeout(() => cancel(P.timedOut), 30 * 60000);
@@ -99,13 +112,15 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
             clearTimeout(timer);
             exec.signal?.removeEventListener('abort', abort);
             pending.delete(id);
-            ledger()?.finish('computer:' + id, !error ? 'done' : error.message === P.cancelled ? 'cancelled' : 'failed');
+            const task = ledger()?.find?.(row);
+            ledger()?.finish(row, !error ? 'done' : error.message === P.cancelled ? 'cancelled' : 'failed');
             if (error) reject(error); else resolve(value);
           }
           pending.set(id, finish);
           exec.signal?.addEventListener('abort', abort, {once: true});
-          ledger()?.start({ id: 'computer:' + id, kind: 'computer', title: String(args.task ?? ''), source: session?.id,
-            ...(typeof args.host === 'string' && args.host ? { device: args.host } : {}) });
+          ledger()?.start({ id: row, kind: 'computer', title: String(args.task ?? ''), source: session?.id,
+            ...(typeof args.host === 'string' && args.host ? { device: args.host } : {}) },
+            { stop: () => { stopped = true; cancel(P.cancelled); } });
           try {
             send({ macRequest: id, task: String(args.task ?? ''), approval: approvalPolicy(session),
               permission: require('./permission.cjs').permissionOf(session),
@@ -113,7 +128,7 @@ exports.bridge = function bridge(send, { desktop = false } = {}) {
               ...(workspace ? { workspace } : {}),
               ...(typeof args.host === 'string' && args.host ? { host: args.host } : {}),
               ...(outgoing.length ? { files: outgoing } : {}) });
-          } catch (error) { finish(error); }
+          } catch (error) { return finish(error); }
         });
       }
     }), {when: () => hasHost});

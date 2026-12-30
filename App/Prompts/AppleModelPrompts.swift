@@ -13,7 +13,7 @@ enum AppleModelPrompts {
     You write the one line a lock-screen notification shows when an assistant has finished a task. \
     Say what was done or found, keeping the one most important number, date or name. \
     Write in the language of the assistant's reply. At most 30 characters in Chinese, or 8 words in English. \
-    No greeting, no quotes, no Markdown, no ending period.
+    Output plain text only, starting straight with the summary and omitting trailing punctuation.
     """
     static let summaryInput = "The assistant's reply:\n\n"
 
@@ -44,16 +44,15 @@ enum AppleModelPrompts {
 }
 
 
-
 #if canImport(FoundationModels)
 extension StarterIdeas {
-    @available(iOS 26.0, macOS 26.0, *)
+    @available(iOS 26.0, *)
     @Generable
     enum Kind: String, CaseIterable {
         case calendar, reminder, folder, app, web, weather, computer
     }
 
-    @available(iOS 26.0, macOS 26.0, *)
+    @available(iOS 26.0, *)
     @Generable
     struct Idea {
         var kind: Kind
@@ -63,7 +62,7 @@ extension StarterIdeas {
         var chip: String
     }
 
-    @available(iOS 26.0, macOS 26.0, *)
+    @available(iOS 26.0, *)
     @Generable
     struct IdeaSet {
         @Guide(description: "Four ideas of different kinds", .count(4))

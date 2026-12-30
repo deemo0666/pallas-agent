@@ -1,7 +1,7 @@
 import CryptoKit
 import SwiftUI
 
-/// The drawer's order: 置顶, then by day (今天 / 昨天 / 本周 / 更早; weeks start on Monday), drawn as one card.
+/// The drawer's order: 置顶, then by day (今天 / 昨天 / 本周 / 更早; weeks start on Monday).
 enum DrawerSection: String, CaseIterable {
     case pinned = "置顶", today = "今天", yesterday = "昨天", week = "本周", earlier = "更早"
 
@@ -22,15 +22,19 @@ enum DrawerSection: String, CaseIterable {
     var heading: some View { DrawerEyebrow(rawValue.localized) }
 }
 
-/// The drawer's side chats as last shown for a scope, kept across launches (UserDefaults): a cold start draws them in
-/// the same card while the engine starts, instead of a plain list that turns into the card a moment later.
+/// The drawer's side chats as last shown for a scope, kept across launches (UserDefaults): a cold start draws them the
+/// same way while the engine starts.
 struct DrawerFace: Codable, Equatable {
     struct Row: Codable, Equatable {
         let id: String
         let title: String
         let updated: Date
-        init(id: String, title: String, updated: Date) { self.id = id; self.title = title; self.updated = updated }
-        init(_ row: HostSessionRow) { self.init(id: row.id, title: row.title, updated: row.updatedDate) }
+        /// For the list ordered by creation (kept since 12-05; older faces have none).
+        var created: Int64?
+        init(id: String, title: String, updated: Date, created: Int64? = nil) {
+            self.id = id; self.title = title; self.updated = updated; self.created = created
+        }
+        init(_ row: HostSessionRow) { self.init(id: row.id, title: row.title, updated: row.updatedDate, created: row.created) }
     }
     var pinned: [Row]
     var rest: [Row]
@@ -42,6 +46,14 @@ struct DrawerFace: Codable, Equatable {
 
     static func load(_ scope: String) -> DrawerFace? {
         UserDefaults.standard.data(forKey: key(scope)).flatMap { try? JSONDecoder().decode(DrawerFace.self, from: $0) }
+    }
+
+    /// What the drawer draws for [scope] until the host lists its conversations: the face it last showed, else the
+    /// conversations the phone remembers.
+    @MainActor static func shown(_ scope: String) -> DrawerFace {
+        load(scope) ?? DrawerFace(pinned: [], rest: ConversationIndex.shared.recent
+            .filter { $0.scope == scope && !PAKernel.isSegment($0.id) }.prefix(limit)
+            .map { Row(id: $0.id, title: $0.title, updated: $0.updated) })
     }
 
     static func save(_ face: DrawerFace, scope: String) {
@@ -86,7 +98,7 @@ struct RemoteSessionRows: View {
     let newIncognito: (() -> Void)?
     /// 新旁聊, the + beside the section title.
     let newChat: (() -> Void)?
-    /// What the drawer shows above the side chats (群聊): in the same list, so it scrolls away with them as on the Mac.
+    /// What the drawer shows above the side chats (房间): in the same list, so it scrolls away with them as on the Mac.
     let lead: AnyView?
 
     @State private var archived = Set<String>()
@@ -96,6 +108,8 @@ struct RemoteSessionRows: View {
     @State private var restoreIssue: String?
     @State private var restoring: String?
     @State private var rows: [HostSessionRow] = []
+    /// `rows` are the kept face, not yet the host's: its first page or listing replaces them.
+    @State private var fromFace = false
     @State private var creationTimes: [String: Int64] = [:]
     @State private var history: HostReadHistory?
     @State private var waiting: [String: String] = [:]
@@ -136,6 +150,12 @@ struct RemoteSessionRows: View {
                 _archived = State(initialValue: archived)
                 _pinned = State(initialValue: kept.pinned)
             }
+        } else if query.isEmpty, case let face = DrawerFace.shown(scope), !face.isEmpty {
+            // A cold start: the side chats drawn while the engine started stay until the host lists its own, instead
+            // of placeholder bars between the two.
+            _rows = State(initialValue: (face.pinned + face.rest).map(HostSessionRow.init(face:)))
+            _pinned = State(initialValue: face.pinned.map(\.id))
+            _fromFace = State(initialValue: true)
         }
     }
 
@@ -183,7 +203,7 @@ struct RemoteSessionRows: View {
     var body: some View {
         let items = listed
         VStack(spacing: 0) {
-            // Picking rows keeps its bar in place; otherwise 群聊 and the 旁聊 title scroll with the rows.
+            // Picking rows keeps its bar in place; otherwise 房间 and the 旁聊 title scroll with the rows.
             if selection != nil { header(items) }
             List {
                 if selection == nil {
@@ -195,7 +215,7 @@ struct RemoteSessionRows: View {
                 .listStyle(.plain).scrollContentBackground(.hidden).environment(\.defaultMinListRowHeight, 1)
             if let selection { selectionBar(selection, items) }
         }
-        .overlay(alignment: .bottom) { DrawerNoticeBar(notice: $notice).animation(.easeOut(duration: 0.2), value: notice?.id) }
+        .overlay(alignment: .bottom) { DrawerNoticeBar(notice: $notice).animation(Motion.arrive, value: notice?.id) }
         .task(id: "\(scenePhase)/\(revision)") {
             guard scenePhase == .active else { return }
             await follow()
@@ -213,7 +233,7 @@ struct RemoteSessionRows: View {
             if !query.isEmpty { do { try await Task.sleep(for: .milliseconds(180)) } catch { return } }
             var first = query.isEmpty ? (start: ContinuousClock.now, kept: rows.count) : nil
             // Asked beside the first full listing, never in front of it: whichever lands first is drawn.
-            let recent = query.isEmpty && rows.isEmpty ? Task { await showRecent() } : nil
+            let recent = query.isEmpty && (rows.isEmpty || fromFace) ? Task { await showRecent() } : nil
             defer { recent?.cancel() }
             while !Task.isCancelled {
                 do { try await refresh() }
@@ -233,11 +253,7 @@ struct RemoteSessionRows: View {
             if let selection { self.selection = selection.intersection(ids) }
         }
         .sheet(isPresented: $listSheet, onDismiss: { let next = afterSheet; afterSheet = nil; next?() }) { listSheetContent }
-        #if os(macOS)
-        .sheet(isPresented: $archivedPage, onDismiss: openRestoredSession) { archivedSearch }
-        #else
         .fullScreenCover(isPresented: $archivedPage, onDismiss: openRestoredSession) { archivedSearch }
-        #endif
         .alert("重命名对话", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }), presenting: renaming) { row in
             TextField("对话标题", text: $renameText)
             Button("取消", role: .cancel) {}
@@ -297,7 +313,7 @@ struct RemoteSessionRows: View {
             DrawerEmptyView(symbol: "wifi.exclamationmark", title: String(localized: "对话列表加载失败"), message: error, action: (String(localized: "重试"), { revision += 1 }))
         } else if !query.isEmpty {
             if items.isEmpty { DrawerEmptyView(symbol: "magnifyingglass", title: String(localized: "没有相关对话")) }
-            ForEach(Array(items.enumerated()), id: \.element.id) { index, row in sessionRow(row, first: index == 0, last: index == items.count - 1) }
+            ForEach(items, id: \.id) { sessionRow($0) }
             if more { Text("设备还有更多匹配，请缩小搜索范围。").font(.caption).foregroundStyle(ChatColors.muted).listRowSeparator(.hidden).listRowBackground(Color.clear) }
         } else if items.isEmpty {
             DrawerEmptyView(symbol: "bubble.left.and.bubble.right", title: String(localized: "还没有对话"))
@@ -307,15 +323,14 @@ struct RemoteSessionRows: View {
         // The archived ones, one quiet row under the list (the title's long press has it too).
         if query.isEmpty, !archived.isEmpty, selection == nil {
             Button { archivedPage = true } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "archivebox").font(.system(size: 14))
-                    Text("已归档 · \(archived.count)").font(.subheadline)
-                    Spacer(minLength: 0)
-                }.foregroundStyle(ChatColors.muted).frame(minHeight: 44).contentShape(Rectangle())
+                DrawerLine {
+                    DrawerMark(symbol: "archivebox")
+                } words: {
+                    Text("已归档 · \(archived.count)").font(.body)
+                }.opacity(0.62)
             }
             .buttonStyle(.plain)
-            .listRowInsets(EdgeInsets(top: 8, leading: 32, bottom: 0, trailing: 32))
-            .listRowSeparator(.hidden).listRowBackground(Color.clear)
+            .drawerListRow()
             .accessibilityIdentifier("drawerArchived")
         }
     }
@@ -327,19 +342,15 @@ struct RemoteSessionRows: View {
     @ViewBuilder private func grouped(_ blocks: Blocks) -> some View {
         if !blocks.pinned.isEmpty {
             DrawerEyebrow(String(localized: "置顶"))
-            ForEach(Array(blocks.pinned.enumerated()), id: \.element.id) { index, row in
-                sessionRow(row, first: index == 0, last: index == blocks.pinned.count - 1)
-            }
+            ForEach(blocks.pinned, id: \.id) { sessionRow($0) }
         }
-        // The rest in one card, newest first: the time at each row's end already says the day, so no day headings.
+        // The rest, newest first: the time at each row's end already says the day, so no day headings.
         let rest = DrawerSection.days.flatMap { blocks.days[$0] ?? [] }
-        if !blocks.pinned.isEmpty && !rest.isEmpty { DrawerCardGap() }
-        ForEach(Array(rest.enumerated()), id: \.element.id) { index, row in
-            sessionRow(row, first: index == 0, last: index == rest.count - 1)
-        }
+        if !blocks.pinned.isEmpty && !rest.isEmpty { DrawerPinnedEnd() }
+        ForEach(rest, id: \.id) { sessionRow($0) }
     }
 
-    private func sessionRow(_ row: HostSessionRow, first: Bool = true, last: Bool = true) -> some View {
+    private func sessionRow(_ row: HostSessionRow) -> some View {
         let current = row.id == host.sessionID
         let chosen = selection?.contains(row.id)
         let mark = marker(row)
@@ -361,9 +372,9 @@ struct RemoteSessionRows: View {
             }
         }
         .foregroundStyle(ChatColors.ink)
-        .listRowInsets(EdgeInsets(top: 0, leading: 32, bottom: 0, trailing: 32))
+        .listRowInsets(EdgeInsets(top: 0, leading: DrawerGrid.words, bottom: 0, trailing: DrawerGrid.end))
         .listRowSeparator(.hidden)
-        .listRowBackground(DrawerRowFill(on: selection != nil ? chosen == true : current, card: true, first: first, last: last))
+        .listRowBackground(DrawerRowFill(on: selection != nil ? chosen == true : current))
         .accessibilityLabel(DrawerSessionLabel.spoken(row.title, marker: isArchived ? nil : mark, pinned: false) + (isArchived ? String(localized: "，已归档") : ""))
         .accessibilityIdentifier("hostSession-" + row.id)
         .accessibilityValue(current ? "当前对话" : "")
@@ -372,7 +383,7 @@ struct RemoteSessionRows: View {
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             if selection == nil {
                 if !isArchived { Button("归档") { archive([row]) }.disabled(!followReady || archiveBusy) }
-                if deletable { Button("永久删除", role: .destructive) { confirming = [row] }.disabled(archiveBusy || deleting) }
+                if deletable { Button("永久删除") { confirming = [row] }.tint(.red).disabled(archiveBusy || deleting) }
             }
         }
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
@@ -542,9 +553,10 @@ struct RemoteSessionRows: View {
         do { page = try await HostSessionRow.recent(host, limit: 40) }
         catch { UITrace.note("drawer recent failed after \(ms()) ms: \(error)"); return }
         guard let page, !Task.isCancelled else { return }
-        guard rows.isEmpty else { UITrace.note("drawer recent \(ms()) ms, after the full list"); return }
+        guard rows.isEmpty || fromFace else { UITrace.note("drawer recent \(ms()) ms, after the full list"); return }
         history = HostReadHistory.update(page, current: host.sessionID, scope: scope)
         rows = page.filter { !$0.subagent && !$0.unlisted && !($0.blank && $0.id != host.sessionID) }
+        fromFace = false
         UITrace.note("drawer recent \(ms()) ms rows=\(rows.count)")
     }
 
@@ -632,7 +644,7 @@ struct RemoteSessionRows: View {
         }
         try Task.checkCancellation()
         history = HostReadHistory.update(all, current: host.sessionID, scope: scope)
-        rows = results; waiting = pending; more = truncated; error = statusError; loading = false
+        rows = results; fromFace = false; waiting = pending; more = truncated; error = statusError; loading = false
         if query.isEmpty { remember() }
     }
 
@@ -673,7 +685,8 @@ enum ConversationSearchSource {
 /// 「搜索对话」 over the active host's conversations: titles match as you type,
 /// the host's message-content search adds hits with an excerpt, archived ones
 /// come last and are restored before opening. Hands the picked session id to
-/// [open] and closes itself.
+/// [open] and closes itself. The main conversation is one of them; the days of it
+/// that match stand under it, and one that is over opens as it was, to read.
 struct HostSessionSearchPage: View {
     let host: Harness
     var hostName = String(localized: "我的电脑")
@@ -698,6 +711,7 @@ struct ConversationSearchView: View {
         var id: String { entry.id }
     }
 
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.dismiss) private var dismiss
     /// 外壳以淡入页打开时由它收起（淡出），否则照常 dismiss。
     @Environment(\.closeSearch) private var closeSearch
@@ -706,7 +720,8 @@ struct ConversationSearchView: View {
     @State private var entries: [ConversationSearchEntry]?
     @State private var loadIssue: String?
     @State private var attempt = 0
-    @State private var hits: [(id: String, snippet: String)] = []
+    /// What the host's message search found, as it said it.
+    @State private var found: [(id: String, snippet: String)] = []
     @State private var hitsQuery = ""
     @State private var content = Content.idle
     @State private var restoreTarget: ConversationSearchEntry?
@@ -716,6 +731,8 @@ struct ConversationSearchView: View {
     /// listed under its current (or newest) segment, which opens it.
     @State private var mainIDs: Set<String> = []
     @State private var mainEntryID: String?
+    /// When each segment last had a message.
+    @State private var mainDates: [String: Date] = [:]
 
     private var trimmed: String { String(query.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200)) }
     private var terms: [String] {
@@ -741,7 +758,7 @@ struct ConversationSearchView: View {
                 ChatIcon(label: String(localized: "返回"), symbol: "arrow.left") { close() }
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(ChatColors.muted)
-                    TextField(archivedOnly ? "已归档" : "搜索对话", text: $query).font(.system(size: 15))
+                    TextField(archivedOnly ? "已归档" : "搜索对话", text: $query).scaledFont(15)
                         .textFieldStyle(.plain).focused($focused).submitLabel(.search).onSubmit { focused = false }
                         .autocorrectionDisabled().accessibilityIdentifier("conversationSearchField")
                     if !query.isEmpty {
@@ -749,16 +766,20 @@ struct ConversationSearchView: View {
                             Image(systemName: "xmark.circle.fill").foregroundStyle(ChatColors.muted)
                         }.buttonStyle(.plain).accessibilityLabel("清除")
                     }
-                }.padding(.horizontal, 13).frame(height: 44).chatCapsule()
+                }.padding(.horizontal, 13).padding(.vertical, 6).frame(minHeight: 44).chatCapsule()
             }.foregroundStyle(ChatColors.ink).padding(.horizontal, 12).padding(.vertical, 6)
             results
         }
-        .background(ChatColors.canvas.ignoresSafeArea())
+        .background(ChatColors.page.ignoresSafeArea())
         .task(id: attempt) { await load() }
         .task(id: "\(trimmed)/\(attempt)") { await searchContent(trimmed) }
         .onAppear { if !archivedOnly { focused = true } }
         .sheet(item: $restoreTarget) { entry in restoreSheet(entry) }
     }
+
+    /// A hit in any segment of the main conversation is a hit in the main conversation.
+    private var hits: [(id: String, snippet: String)] { found.map { (mainIDs.contains($0.id) ? mainEntryID ?? $0.id : $0.id, $0.snippet) } }
+
 
     // MARK: Results
 
@@ -783,7 +804,9 @@ struct ConversationSearchView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(active) { row($0) }
+                        ForEach(active) { hit in
+                            row(hit)
+                        }
                         if !archived.isEmpty {
                             Text("已归档").font(.caption.weight(.medium)).foregroundStyle(ChatColors.muted)
                                 .padding(.horizontal, 12).padding(.top, 18).padding(.bottom, 6).accessibilityAddTraits(.isHeader)
@@ -835,24 +858,25 @@ struct ConversationSearchView: View {
         } label: {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text(Self.highlight(entry.title, terms: terms)).font(.system(size: 15, weight: on ? .semibold : .medium))
-                        .foregroundStyle(entry.archived ? ChatColors.muted : ChatColors.ink).lineLimit(1)
+                    Text(Self.highlight(entry.title, terms: terms)).scaledFont(15, weight: on ? .semibold : .medium)
+                        .foregroundStyle(entry.archived ? ChatColors.muted : ChatColors.ink).lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if entry.running { DrawerBusyDot() }
-                    Text(date).font(.caption2.monospacedDigit()).foregroundStyle(ChatColors.muted)
+                    if !typeSize.isAccessibilitySize { Text(date).font(.caption2.monospacedDigit()).foregroundStyle(ChatColors.muted) }
                 }
+                if typeSize.isAccessibilitySize { Text(date).font(.caption2.monospacedDigit()).foregroundStyle(ChatColors.muted) }
                 if let folder = entry.folder {
                     HStack(spacing: 4) {
-                        Image(systemName: "folder").font(.system(size: 11))
+                        Image(systemName: "folder").scaledFont(11)
                         Text(Self.highlight(folder, terms: terms)).lineLimit(1)
                     }.font(.caption).foregroundStyle(ChatColors.muted)
                 }
                 if let excerpt {
-                    Text(Self.highlight(excerpt, terms: terms)).font(.system(size: 13)).foregroundStyle(ChatColors.muted).lineLimit(2)
+                    Text(Self.highlight(excerpt, terms: terms)).scaledFont(13).foregroundStyle(ChatColors.muted).lineLimit(2)
                 }
             }
             .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 11).frame(maxWidth: .infinity, alignment: .leading)
-            .background(DrawerRowFill(on: on).padding(.horizontal, -10))
+            .background(DrawerRowFill(on: on).padding(.horizontal, -DrawerGrid.edge))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -861,6 +885,7 @@ struct ConversationSearchView: View {
         .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
         .accessibilityIdentifier("searchResult-" + entry.id)
     }
+
 
     private func restoreSheet(_ entry: ConversationSearchEntry) -> some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -879,13 +904,9 @@ struct ConversationSearchView: View {
         }
         .padding(.horizontal, 20).padding(.top, 28)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(ChatColors.panel.ignoresSafeArea())
+        .background(ChatColors.page.ignoresSafeArea())
         .presentationDetents([.medium, .large])
-        #if os(iOS)
         .presentationDragIndicator(.visible)
-        #else
-        .desktopSheet(width: 380, height: 210)
-        #endif
     }
 
     // MARK: Data
@@ -912,6 +933,7 @@ struct ConversationSearchView: View {
                                             archived: archived.contains(row.id), folder: folders.count > 1 ? Self.folderLabel(row.cwd) : nil)
                 }
                 mainIDs = Set(mains.map(\.id))
+                mainDates = Dictionary(mains.map { ($0.id, $0.updatedDate) }, uniquingKeysWith: { first, _ in first })
                 mainEntryID = current ?? newest?.id
                 if !archivedOnly, let id = mainEntryID {
                     entries?.append(ConversationSearchEntry(id: id, title: String(localized: "主对话"), updated: newest?.updatedDate ?? Date(),
@@ -926,7 +948,7 @@ struct ConversationSearchView: View {
 
     private func searchContent(_ text: String) async {
         guard case .host(let host) = source else { return }
-        guard !text.isEmpty else { if content != .unsupported { content = .idle }; hits = []; return }
+        guard !text.isEmpty else { if content != .unsupported { content = .idle }; found = []; return }
         guard content != .unsupported else { return }
         content = .pending
         do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
@@ -934,11 +956,7 @@ struct ConversationSearchView: View {
             let reply = try await host.call("session/search", ["query": text])
             guard let items = reply["items"] as? [Object] else { throw HostError(String(localized: "设备未返回搜索结果。")) }
             try Task.checkCancellation()
-            hits = items.compactMap { item in
-                guard let id = item["sessionId"] as? String else { return nil }
-                // A hit in any segment of the main conversation is a hit in the main conversation.
-                return (mainIDs.contains(id) ? mainEntryID ?? id : id, item["snippet"] as? String ?? "")
-            }
+            found = items.compactMap { item in (item["sessionId"] as? String).map { (id: $0, snippet: item["snippet"] as? String ?? "") } }
             hitsQuery = text
             content = .ready(more: reply["hasMore"] as? Bool == true)
         } catch {

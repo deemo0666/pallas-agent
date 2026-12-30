@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// What settings do for the whole app, put on the window's root: the daily update check, and the
-/// performance choices from the shared runtime.
+/// Apply the shared performance settings while the window is active.
 struct SettingsRuntime: ViewModifier {
     @Environment(\.scenePhase) private var scenePhase
     private var performance: PerformanceSettings { PerformanceSettings.shared }
@@ -18,10 +17,6 @@ struct SettingsRuntime: ViewModifier {
                     Log.connection.error("test error: \(text, privacy: .public)")
                 }
                 #endif
-            }
-            .task(id: scenePhase) {
-                guard scenePhase == .active else { return }
-                await UpdateChecker.shared.checkDailyIfDue()
             }
     }
 }

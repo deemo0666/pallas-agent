@@ -1,12 +1,7 @@
 import Foundation
 import SwiftUI
-#if os(macOS)
-import AppKit
-import Combine
-#else
 import BackgroundTasks
 import UIKit
-#endif
 
 /// The Harness's USER.md and MEMORY.md. The model's memory tool and the settings page edit the
 /// same entries, separated by 「§」. Both count Unicode code points.
@@ -17,9 +12,7 @@ struct MemoryFiles {
         directory = home.appending(path: "memories", directoryHint: .isDirectory)
     }
 
-    #if os(iOS)
-    static let phone = MemoryFiles(home: URL.applicationSupportDirectory.appending(path: "DSH", directoryHint: .isDirectory))
-    #endif
+    static let phone = MemoryFiles(home: AppProfile.engineHome)
 
     enum Target: String, CaseIterable, Identifiable {
         case user, memory
@@ -64,6 +57,17 @@ struct MemoryFiles {
 
     static func used(_ raws: [String]) -> Int { raws.joined(separator: separator).unicodeScalars.count }
 
+    /// Entries on how to be with the person (相处经验) stand in either file and are counted apart from both, as the
+    /// engine does (`Embedded/engine/memory.cjs`, ROOMS): this many characters together.
+    static let mannerLimit = 2000
+    /// The texts of [target]'s entries the engine filed as such (entries.json).
+    private func manner(_ target: Target) -> Set<String> {
+        guard let data = try? Data(contentsOf: directory.appending(path: "entries.json")),
+              let notes = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let records = notes[target.rawValue] as? [String: Any] else { return [] }
+        return Set(records.filter { ($0.value as? [String: Any])?["group"] as? String == "manner" }.keys)
+    }
+
     static func today() -> String {
         let format = DateFormatter()
         format.calendar = Calendar(identifier: .gregorian)
@@ -91,23 +95,67 @@ struct MemoryFiles {
             guard !trimmed.isEmpty else { return }
             raws.append(line)
         }
-        let count = Self.used(raws)
-        if !trimmed.isEmpty && count > target.limit { throw HostError(String(localized: "超出上限 \(count - target.limit) 字")) }
+        // What was changed keeps its place: one on how to be with the person counts with the others of both files.
+        let filed = manner(target), apart = entry.map { filed.contains($0.text) } ?? false
+        func isManner(_ raw: String) -> Bool { raw == line ? apart : filed.contains(Entry(raw: raw, index: 0).text) }
+        var counted = raws.filter { isManner($0) == apart }
+        if apart {
+            for other in Target.allCases where other != target {
+                let texts = manner(other)
+                counted += entries(other).filter { texts.contains($0.text) }.map(\.raw)
+            }
+        }
+        let over = Self.used(counted) - (apart ? Self.mannerLimit : target.limit)
+        if !trimmed.isEmpty && over > 0 { throw HostError(String(localized: "超出上限 \(over) 字")) }
         let content = raws.isEmpty ? "" : raws.joined(separator: Self.separator) + "\n"
         try write(Data(content.utf8), name: target.file)
     }
 
-    var ownerRules: String { (try? String(contentsOf: directory.appending(path: "RULES.md"), encoding: .utf8)) ?? "" }
-    func saveOwnerRules(_ rules: String) throws { try write(Data(rules.prefix(4000).utf8), name: "RULES.md") }
+    // MARK: SOUL.md — Pallas's character in the person's words, told to the model in every conversation
+
+    static let characterLimit = 4000
+    /// The character nobody has changed, as the person would say it: what the engine tells the model until they write
+    /// one (`Embedded/engine/prompts/persona.cjs`, `usual`), so change the two together.
+    static var usualCharacter: String {
+        String(localized: "你就像我认识很多年的老朋友，话少，直接说大白话，不抖机灵也不说教。我拿不定主意，你就替我挑一个，给个实在理由。事情办砸了，第一句就告诉我。平时像发消息一样随便聊，碰上钱、看病，或者我心情差，你说话就正经起来。")
+    }
+
+    private func written(_ name: String) -> String {
+        ((try? String(contentsOf: directory.appending(path: name), encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The person's text, or the usual one with the rules they wrote before there was one (RULES.md).
+    var character: String {
+        let own = written("SOUL.md")
+        if !own.isEmpty { return own }
+        return [Self.usualCharacter, written("RULES.md")].filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
+    /// When the person last changed it; nil while it is the usual one.
+    var characterChanged: Date? {
+        guard let name = ["SOUL.md", "RULES.md"].first(where: { !written($0).isEmpty }) else { return nil }
+        return (try? directory.appending(path: name).resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+    }
+
+    /// The usual text goes back to the usual character: it is never kept as the person's own.
+    func saveCharacter(_ text: String) throws {
+        let own = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if own.unicodeScalars.contains(where: Self.invisible) { throw HostError(String(localized: "内容里有看不见的特殊字符，请删掉后重新输入")) }
+        let over = own.unicodeScalars.count - Self.characterLimit
+        if over > 0 { throw HostError(String(localized: "超出上限 \(over) 字")) }
+        if own.isEmpty || own == Self.usualCharacter { try remove("SOUL.md") } else { try write(Data((own + "\n").utf8), name: "SOUL.md") }
+        try remove("RULES.md")
+    }
+
+    private func remove(_ name: String) throws {
+        let url = directory.appending(path: name)
+        if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+    }
 
     private func write(_ data: Data, name: String) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let url = directory.appending(path: name)
-        #if os(macOS)
-        try data.write(to: url, options: .atomic)
-        #else
         try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        #endif
     }
 
     private static func invisible(_ scalar: Unicode.Scalar) -> Bool {
@@ -145,29 +193,22 @@ struct MemoryPage: View {
     @State private var editing: MemoryEdit?
     @State private var removing: MemoryEdit?
     @State private var dreamState = MemoryDream.State()
-    @State private var editingRules = false
-    @State private var rules = ""
+    @State private var editingCharacter = false
     @State private var confirmRestore = false
     @State private var editIssue: String?
     @ObservedObject private var dream: MemoryDream
     private var files: MemoryFiles { dream.files }
-    /// Opened for one of the two files (Pallas's home page: 关于你, 笔记): only its entries, under its name.
-    private let only: MemoryFiles.Target?
 
-    init(dream: MemoryDream, only: MemoryFiles.Target? = nil) {
+    init(dream: MemoryDream) {
         self.dream = dream
-        self.only = only
         _settings = State(initialValue: dream.files.settings())
     }
 
-    #if os(iOS)
-    init(only: MemoryFiles.Target? = nil) { self.init(dream: .shared, only: only) }
-    #endif
+    init() { self.init(dream: .shared) }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                if only == nil {
                 SettingsCard {
                     SettingsToggleRow(symbol: "brain", title: String(localized: "记忆"),
                                       isOn: Binding(get: { settings.enabled }, set: { changeSetting(\.enabled, to: $0) }))
@@ -202,34 +243,17 @@ struct MemoryPage: View {
                     }
                 }
                 SettingsCard {
-                    Button { rules = files.ownerRules; editingRules = true } label: {
-                        SettingsRowLabel(symbol: "list.bullet.clipboard", title: String(localized: "我的规矩")).padding(.horizontal, 16)
-                    }
+                    Button { editingCharacter = true } label: {
+                        SettingsRowLabel(symbol: "heart", title: String(localized: "性格")).padding(.horizontal, 16)
+                    }.buttonStyle(SettingsRowStyle()).sheet(isPresented: $editingCharacter) { CharacterEditor(files: files) }
                 }
-                }
-                ForEach(only.map { [$0] } ?? MemoryFiles.Target.allCases) { target in
+                ForEach(MemoryFiles.Target.allCases) { target in
                     section(target)
                 }
             }.padding(16)
         }
-        .sheet(isPresented: $editingRules) {
-            NavigationStack {
-                TextEditor(text: $rules).padding().navigationTitle("我的规矩")
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) { Button("取消") { editingRules = false } }
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("保存") {
-                                do { try files.saveOwnerRules(rules); editingRules = false }
-                                catch { editIssue = error.localizedDescription; editingRules = false }
-                            }.disabled(rules.count > 4000)
-                        }
-                    }
-            }
-        }
-        .settingsPage(only?.title ?? String(localized: "记忆"))
-        #if os(iOS)
+        .settingsPage(String(localized: "记忆"))
         .navigationBarTitleDisplayMode(.large)
-        #endif
         .confirmationDialog("删除记忆？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible, presenting: removing) { edit in
             Button("删除", role: .destructive) { if let entry = edit.entry { remove(edit.target, entry) } }
             Button("取消", role: .cancel) {}
@@ -237,7 +261,9 @@ struct MemoryPage: View {
         .onAppear(perform: reload)
         .onChange(of: scenePhase) { _, phase in if phase == .active { reload() } }
         .onChange(of: dream.running) { _, running in if !running { reload() } }
-        .sheet(item: $editing, onDismiss: reload) { edit in MemoryEntryEditor(files: files, edit: edit) }
+        .sheet(item: $editing, onDismiss: reload) { edit in
+            MemoryEntryEditor(files: files, edit: edit)
+        }
         .confirmationDialog(String(localized: "恢复到上次更新之前？"), isPresented: $confirmRestore, titleVisibility: .visible) {
             Button("恢复上一版", role: .destructive) { run("restore") }.accessibilityIdentifier("memoryRestoreConfirm")
         }
@@ -257,11 +283,7 @@ struct MemoryPage: View {
             case ("done", _), ("restored", _): dream.issue = nil
             case (_, "busy"?): dream.issue = String(localized: "有对话正在进行，稍后再试")
             case (_, "engine_not_running"?):
-                #if os(macOS)
-                dream.issue = String(localized: "本机引擎未运行")
-                #else
                 dream.issue = String(localized: "本机没有在运行。到设置的「高级」里打开「本机运行」。")
-                #endif
             case (_, "memory_changed"?): dream.issue = String(localized: "记忆已改动，请重新打开后再编辑。")
             case (_, "already_running"?), (_, "memory_off"?): break
             default: dream.issue = String(localized: "没能更新，记忆没有改动")
@@ -272,8 +294,7 @@ struct MemoryPage: View {
 
     private func section(_ target: MemoryFiles.Target) -> some View {
         let rows = entries[target] ?? []
-        let used = MemoryFiles.used(rows.map(\.raw))
-        return SettingsCard(title: target.title + "  \(used)/\(target.limit)") {
+        return SettingsCard(title: target.title) {
             ForEach(rows) { entry in
                 Button { editing = MemoryEdit(target: target, entry: entry) } label: {
                     Text(entry.text).foregroundStyle(ChatColors.ink).multilineTextAlignment(.leading)
@@ -327,9 +348,13 @@ struct MemoryEdit: Identifiable {
     var id: String { target.rawValue + (entry?.id ?? "+") }
 }
 
-private struct MemoryEntryEditor: View {
+/// One entry to write, change or delete. [saved] hears what was written ("" for a deleted entry).
+struct MemoryEntryEditor: View {
     let files: MemoryFiles
     let edit: MemoryEdit
+    /// The page it was opened from, when that is not the file's own.
+    var title: String?
+    var saved: ((String) -> Void)?
     @State private var deleting = false
     @State private var discard = false
     @Environment(\.dismiss) private var dismiss
@@ -338,14 +363,14 @@ private struct MemoryEntryEditor: View {
 
     var body: some View {
         NavigationStack {
-            Form {
+            SettingsForm {
                 TextEditor(text: $draft).frame(minHeight: 120).accessibilityIdentifier("memoryDraft")
                 if let issue { Text(issue).foregroundStyle(.red) }
                 if edit.entry != nil {
                     Button("删除", role: .destructive) { deleting = true }.accessibilityIdentifier("memoryDelete")
                 }
             }
-            .navigationTitle(edit.target.title).inlineNavigationTitle()
+            .navigationTitle(title ?? edit.target.title).inlineNavigationTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { if dirty { discard = true } else { dismiss() } } }
                 ToolbarItem(placement: .confirmationAction) {
@@ -356,9 +381,7 @@ private struct MemoryEntryEditor: View {
             }
         }
         .desktopSheet(width: 440, height: 285)
-        #if os(iOS)
         .presentationDetents([.medium, .large])
-        #endif
         .formKeyboard()
         .interactiveDismissDisabled(dirty)
         .confirmationDialog("删除记忆？", isPresented: $deleting, titleVisibility: .visible) {
@@ -375,6 +398,7 @@ private struct MemoryEntryEditor: View {
     private func save(_ text: String) {
         do {
             try files.save(edit.target, replacing: edit.entry, with: text)
+            saved?(text.trimmingCharacters(in: .whitespacesAndNewlines))
             dismiss()
         } catch {
             issue = (error as? HostError)?.message ?? String(localized: "无法保存")
@@ -382,15 +406,68 @@ private struct MemoryEntryEditor: View {
     }
 }
 
+/// Pallas's character, to write in the person's own words.
+struct CharacterEditor: View {
+    let files: MemoryFiles
+    var saved: () -> Void = {}
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft = ""
+    @State private var issue: String?
+    @State private var discard = false
+
+    var body: some View {
+        NavigationStack {
+            SettingsForm {
+                Section {
+                    TextEditor(text: $draft).frame(minHeight: 220).accessibilityIdentifier("characterDraft")
+                    if let issue { Text(verbatim: issue).foregroundStyle(.red).accessibilityIdentifier("characterIssue") }
+                }
+                Section {
+                    Button("恢复默认") { draft = MemoryFiles.usualCharacter; issue = nil }
+                        .disabled(draft == MemoryFiles.usualCharacter).accessibilityIdentifier("characterUsual")
+                }
+            }
+            .navigationTitle("性格").inlineNavigationTitle()
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { if dirty { discard = true } else { dismiss() } } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存", action: save)
+                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityIdentifier("characterSave")
+                }
+            }
+        }
+        .desktopSheet(width: 480, height: 460)
+        .presentationDetents([.large])
+        .formKeyboard()
+        .interactiveDismissDisabled(dirty)
+        .confirmationDialog("放弃更改？", isPresented: $discard, titleVisibility: .visible) {
+            Button("放弃更改", role: .destructive) { dismiss() }
+        }
+        .onAppear { draft = files.character }
+    }
+
+    private var dirty: Bool { draft != files.character }
+
+    private func save() {
+        do {
+            if dirty {
+                try files.saveCharacter(draft)
+                FeatureUse.note("character")
+                saved()
+            }
+            dismiss()
+        } catch { issue = (error as? HostError)?.message ?? String(localized: "无法保存") }
+    }
+}
+
 /// Drives the local Harness's review and restore commands. The platforms schedule automatic
 /// reviews with their own app lifecycles.
 @MainActor
 final class MemoryDream: ObservableObject {
-    #if os(iOS)
     static let shared = MemoryDream(files: .phone) { id, mode in
         EmbeddedEngine.shared.memoryDream(id, mode: mode)
     }
-    #endif
 
     let files: MemoryFiles
     private let send: (String, String) -> Bool
@@ -406,11 +483,6 @@ final class MemoryDream: ObservableObject {
     private var pending: Pending?
     static let leavingGap: TimeInterval = 3600
 
-    #if os(macOS)
-    private var engineRunning = false
-    private var automaticCheck: Task<Void, Never>?
-    private var inactivityObserver: AnyCancellable?
-    #else
     private var observers: [NSObjectProtocol] = []
     private var registered = false
     private var watchingActive = false
@@ -420,7 +492,6 @@ final class MemoryDream: ObservableObject {
     static var taskIdentifier: String { (Bundle.main.bundleIdentifier ?? "dsh") + ".memory.dream" }
     /// The app-open fallback looks again after this long.
     static let foregroundGap: TimeInterval = 6 * 3600
-    #endif
 
     init(files: MemoryFiles, send: @escaping (String, String) -> Bool) {
         self.files = files
@@ -438,9 +509,7 @@ final class MemoryDream: ObservableObject {
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
         func date(_ key: String) -> Date? { (object[key] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue / 1000) } }
         var checks = ["lastRunAt", "lastCheckAt", "lastFailedAt"].compactMap(date)
-        #if os(iOS)
         if let initial = date("since") { checks.append(initial) }
-        #endif
         let backup = files.directory.appending(path: "backup", directoryHint: .isDirectory)
         let hasBackup = MemoryFiles.Target.allCases.allSatisfy {
             FileManager.default.fileExists(atPath: backup.appending(path: $0.file).path)
@@ -448,52 +517,6 @@ final class MemoryDream: ObservableObject {
         return State(lastRunAt: date("lastRunAt"), lastChecked: checks.max(), hasBackup: hasBackup)
     }
 
-    #if os(macOS)
-    func engineReady() {
-        guard !engineRunning else { return }
-        engineRunning = true
-        inactivityObserver = NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification).sink { [weak self] _ in
-            Task { @MainActor in await self?.considerAutomaticPass() }
-        }
-        schedule()
-    }
-
-    func engineStopped() {
-        engineRunning = false
-        inactivityObserver = nil
-        automaticCheck?.cancel()
-        automaticCheck = nil
-        if let pending { finish(pending.id, ["status": "failed", "reason": "engine_not_running"]) }
-    }
-
-    func schedule() {
-        automaticCheck?.cancel()
-        automaticCheck = nil
-        let settings = files.settings()
-        if !settings.enabled { cancelRequest(reason: "memory_off") }
-        else if !settings.autoDream && pending?.mode == "auto" { cancelRequest(reason: "auto_off") }
-        guard engineRunning, settings.enabled, settings.autoDream else { return }
-        // The engine remains available when the chat window closes. Check while idle on the same
-        // cadence as iOS background work, in addition to checking when the app loses focus.
-        automaticCheck = Task { [weak self] in
-            do {
-                try await Task.sleep(for: .seconds(20))
-                while !Task.isCancelled, self != nil {
-                    await self?.considerAutomaticPass()
-                    try await Task.sleep(for: .seconds(Self.leavingGap))
-                }
-            } catch {}
-        }
-    }
-
-    private func considerAutomaticPass() async {
-        guard engineRunning, !running else { return }
-        let settings = files.settings()
-        guard settings.enabled, settings.autoDream else { return }
-        if let last = state().lastChecked, Date().timeIntervalSince(last) < Self.leavingGap { return }
-        _ = await request("auto")
-    }
-    #else
     private var automatic: Bool {
         let settings = files.settings()
         return settings.enabled && settings.autoDream && EmbeddedEngine.enabled
@@ -605,7 +628,6 @@ final class MemoryDream: ObservableObject {
         if let last = state().lastChecked, Date().timeIntervalSince(last) < Self.foregroundGap { return }
         Task { _ = await request("auto") }
     }
-    #endif
 
     /// Runs one engine command and waits for its answer (status, reason).
     func request(_ mode: String) async -> [String: String] {

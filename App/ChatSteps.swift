@@ -147,15 +147,6 @@ struct ChatStep: Identifiable, Codable {
               let raw = fields["url"], !raw.contains("[已隐藏]"), let url = URL(string: raw), BrowserRoute.accepts(url) else { return nil }
         return url
     }
-    func statusLabel(live: Bool) -> String {
-        switch state {
-        case "running": live ? String(localized: "进行中") : String(localized: "未收到结果")
-        case "ok": String(localized: "完成")
-        case "denied": String(localized: "已拒绝")
-        case "cancelled": String(localized: "已取消")
-        default: String(localized: "失败")
-        }
-    }
 
     var displayName: String {
         ["read_image": String(localized: "读取图片"), "read": String(localized: "读取文件"), "edit": String(localized: "修改文件"), "write": String(localized: "写入文件"), "apply_patch": String(localized: "修改文件"), "ask_user_question": String(localized: "提问"), "bash": String(localized: "运行命令"), "web_search": String(localized: "联网搜索"), "browser_open": String(localized: "打开网页"), "browser_read": String(localized: "读取网页"),
@@ -187,8 +178,8 @@ enum ToolTone {
 extension ChatStep {
     static func tone(for name: String) -> ToolTone {
         switch name {
-        case "bash", "pwsh", "job_output", "job_list", "job_kill": .terminal
-        case "read", "read_image", "present", "browser_read": .read
+        case "bash", "pwsh", "python", "job_output", "job_list", "job_kill": .terminal
+        case "read", "read_image", "media_analyze", "present", "browser_read": .read
         case "write", "edit", "str_replace_editor", "apply_patch": .edit
         case "grep", "glob": .search
         case "web_fetch", "web_search", "browser_open", "browser_click", "browser_type", "browser_back", "browser_run_js": .web
@@ -203,10 +194,11 @@ extension ChatStep {
 
     static func symbol(for name: String) -> String {
         switch name {
-        case "bash", "pwsh": "terminal"
+        case "bash", "pwsh", "python": "terminal"
         case "job_output", "job_list", "job_kill": "square.stack.3d.up"
         case "read": "doc.text"
         case "read_image": "photo"
+        case "media_analyze": "waveform"
         case "present": "shippingbox"
         case "write", "edit", "str_replace_editor", "apply_patch": "pencil"
         case "grep": "magnifyingglass"
@@ -224,14 +216,15 @@ extension ChatStep {
         case "iphone_calculator": "plus.forwardslash.minus"
         case "iphone_files", "authorized_files", "working_directory": "folder"
         case "lan_services": "wifi"
+        case "app_guide": "info.circle"
         case "apple_calendar": "calendar"
         case "apple_contacts": "person.crop.circle"
         case "compose_message": "message"
         case "apple_photos": "photo.badge.plus"
         case "session_search": "magnifyingglass"
-        case "plugin_manager": "puzzlepiece.extension"
+        case "plugin_manager", "mcp_and_skills": "puzzlepiece.extension"
         case "mac_task": "desktopcomputer"
-        case "claude_desktop", "claude_sessions": "sparkles"
+        case "group_post": "bubble.left.and.bubble.right"
         case "schedule_create", "schedule_edit", "schedule_list", "schedule_view": "calendar.badge.clock"
         default: name.hasPrefix("mcp__") ? "puzzlepiece.extension" : "wrench.and.screwdriver"
         }
@@ -305,12 +298,13 @@ extension ChatStep {
         }
         switch name {
         case "": return Self.genericVerb
-        case "bash", "pwsh": return String(localized: "运行")
+        case "bash", "pwsh", "python": return String(localized: "运行")
         case "job_output": return String(localized: "查看后台任务")
         case "job_list": return String(localized: "后台任务")
         case "job_kill": return String(localized: "停止后台任务")
         case "read": return String(localized: "读取")
         case "read_image": return String(localized: "查看图片")
+        case "media_analyze": return String(localized: "分析音视频")
         case "present": return String(localized: "交付文件")
         case "write": return String(localized: "写入")
         case "edit": return String(localized: "编辑")
@@ -345,12 +339,14 @@ extension ChatStep {
             default: return String(localized: "整理记忆")
             }
         case "mac_task": return String(localized: "在电脑上执行")
-        case "claude_desktop": return String(localized: "交给 Mac 上的 Claude")
-        case "claude_sessions": return String(localized: "查看 Mac 上的 Claude 会话")
+        case "group_post": return String(localized: "发到房间")
         case "iphone_screen":
             switch arg("action") {
             case "open": return phoneAppName == nil ? String(localized: "打开 App") : String(localized: "打开")
             case "observe": return String(localized: "查看屏幕")
+            case "save": return String(localized: "截屏")
+            case "record": return String(localized: "开始录屏")
+            case "stop_recording": return String(localized: "停止录屏")
             case "tap": return String(localized: "点按")
             case "swipe": return String(localized: "滑动")
             case "type": return String(localized: "输入")
@@ -369,6 +365,7 @@ extension ChatStep {
             case "list": return String(localized: "查看文件夹")
             default: return String(localized: "查看授权文件夹")
             }
+        case "app_guide": return String(localized: "查看 App 功能")
         case "lan_services":
             switch arg("action") {
             case "connect": return String(localized: "连接附近设备")
@@ -395,9 +392,17 @@ extension ChatStep {
             case "set_plugin", "set_bundle": return args?["enabled"] as? Bool == false ? String(localized: "停用插件") : String(localized: "启用插件")
             default: return String(localized: "查看插件")
             }
-        case "schedule_create": return String(localized: "新建自动化任务")
-        case "schedule_edit": return String(localized: "修改自动化任务")
-        case "schedule_list", "schedule_view": return String(localized: "查看自动化任务")
+        case "mcp_and_skills":
+            let skill = arg("kind") == "skill"
+            switch arg("action") {
+            case "add": return skill ? String(localized: "添加技能") : String(localized: "添加 MCP")
+            case "remove": return skill ? String(localized: "移除技能") : String(localized: "移除 MCP")
+            case "sign_in": return String(localized: "登录 MCP")
+            default: return String(localized: "查看 MCP 和技能")
+            }
+        case "schedule_create": return String(localized: "新建自动化")
+        case "schedule_edit": return String(localized: "修改自动化")
+        case "schedule_list", "schedule_view": return String(localized: "查看自动化")
         case "working_directory": return (arg("cd") ?? "").isEmpty ? String(localized: "查看当前文件夹") : String(localized: "切换文件夹")
         case "word_create", "excel_create", "ppt_create": return String(localized: "新建文档")
         case "word_update", "excel_update", "ppt_update": return String(localized: "修改文档")
@@ -410,15 +415,15 @@ extension ChatStep {
         case "mcp__ocu__scroll": return String(localized: "滚动")
         case "mcp__ocu__drag": return String(localized: "拖动")
         default:
-            if name.hasPrefix("schedule_") { return String(localized: "自动化任务") }
+            if name.hasPrefix("schedule_") { return String(localized: "自动化") }
             return Self.genericVerb
         }
     }
 
-    var isTerminal: Bool { ["bash", "pwsh", "job_output"].contains(name) }
+    var isTerminal: Bool { ["bash", "pwsh", "python", "job_output"].contains(name) }
     var isFileTool: Bool { ["read", "write", "edit", "str_replace_editor", "read_image"].contains(name) }
     var path: String? { arg("file_path") ?? arg("path") }
-    var command: String? { isTerminal ? arg("command") : nil }
+    var command: String? { isTerminal ? arg("command") ?? arg("code") : nil }
     /// What the model said this command is for.
     /// What the step does, for a glance (the line under Pallas's portrait): words a person reads, never a raw command,
     /// pattern or long path. A command says what it is for, or only 「运行命令」; a file step names the file; a page names
@@ -427,7 +432,7 @@ extension ChatStep {
         func join(_ parts: String?...) -> String { parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ") }
         let file = path.map { ($0 as NSString).lastPathComponent }
         switch name {
-        case "bash", "pwsh": return commandPurpose ?? verb
+        case "bash", "pwsh", "python": return commandPurpose ?? verb
         case "memory": return String(localized: "正在整理记忆")
         case "read", "write", "edit", "read_image", "str_replace_editor",
              "word_create", "excel_create", "ppt_create", "word_update", "excel_update", "ppt_update": return join(verb, file)
@@ -441,26 +446,26 @@ extension ChatStep {
     }
 
     var commandPurpose: String? {
-        guard ["bash", "pwsh"].contains(name), let text = arg("description")?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        guard ["bash", "pwsh", "python"].contains(name), let text = arg("description")?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
         return text
     }
     var summaryIsCode: Bool {
-        if ["bash", "pwsh"].contains(name) { return commandPurpose == nil }
+        if ["bash", "pwsh", "python"].contains(name) { return commandPurpose == nil }
         return ["read", "write", "edit", "str_replace_editor", "read_image", "grep", "glob", "job_output", "job_kill"].contains(name)
     }
 
     var kind: ToolKind {
         switch name {
-        case "bash", "pwsh": .command
+        case "bash", "pwsh", "python": .command
         case "write", "edit", "apply_patch": .edit
         case "str_replace_editor": arg("command") == "view" ? .read : .edit
-        case "read", "read_image": .read
+        case "read", "read_image", "media_analyze": .read
         case "grep", "glob": .search
         case "web_fetch", "web_search": .web
         case "subagent", "subagent_fork", "send_message", "interrupt_agent", "workflow", "ralph": .agent
         case "todo_write": .todo
         case "iphone_screen", "iphone_calculator": .phone
-        case "mac_task", "claude_desktop", "claude_sessions": .computer
+        case "mac_task": .computer
         default: .other
         }
     }
@@ -481,13 +486,13 @@ extension ChatStep {
         }
         let args = self.args
         switch name {
-        case "bash", "pwsh": return line(commandPurpose ?? arg("command") ?? "")
+        case "bash", "pwsh", "python": return line(commandPurpose ?? command ?? "")
         case "present":
             if let files = args?["files"] as? [Object] {
                 return files.compactMap { ($0["path"] as? String).map { ($0 as NSString).lastPathComponent } }.joined(separator: String(localized: "、"))
             }
             return path.map { Self.displayPath($0, workspace: workspace) } ?? ""
-        case "read", "write", "edit", "read_image", "str_replace_editor":
+        case "read", "write", "edit", "read_image", "media_analyze", "str_replace_editor":
             return path.map { Self.displayPath($0, workspace: workspace) } ?? ""
         case "grep":
             let pattern = arg("pattern") ?? ""
@@ -502,9 +507,10 @@ extension ChatStep {
             return ((args?["questions"] as? [Object])?.first?["question"] as? String).map(line) ?? ""
         case "subagent", "send_message", "workflow", "ralph": return line(arg("description") ?? arg("prompt") ?? "")
         case "skill": return arg("name") ?? arg("skill") ?? ""
+        case "mcp_and_skills": return line([arg("name"), arg("url"), arg("path")].compactMap { $0 }.first { !$0.isEmpty } ?? "")
         case "memory": return line(arg("content") ?? arg("old_text") ?? "")
         case "mac_task": return line(arg("task") ?? "")
-        case "claude_desktop": return line(arg("message") ?? "")
+        case "group_post": return line(arg("text") ?? "")
         case "iphone_screen":
             switch arg("action") {
             case "open": return phoneAppName ?? ""
@@ -718,10 +724,10 @@ enum StreamRow {
     static let minHeight: CGFloat = 32
     static let brand = ChatColors.adaptive(0x4d6bfe, 0x8297fe)
     /// 行标签（动词、「思考」）：次级色 14 号，比回答安静一档。
-    static let label = Font.system(size: 14)
+    static let label: CGFloat = 14
     /// 行内细节（命令、路径、预览、实时窗口）：三级色 13 号。
-    static let detail = Font.system(size: 13)
-    static let code = Font.system(size: 12.5, design: .monospaced)
+    static let detail: CGFloat = 13
+    static let code: CGFloat = 12.5
 }
 
 /// 动词和摘要之间的间隔：3 点的小圆点，两边各 6。
@@ -796,7 +802,7 @@ struct DiffCountsText: View {
         HStack(spacing: 4) {
             if added > 0 || removed == 0 { Text(verbatim: "+\(added)").foregroundStyle(Color.green) }
             if removed > 0 { Text(verbatim: "−\(removed)").foregroundStyle(Color.red) }
-        }.font(.system(size: 12, weight: .medium, design: .monospaced)).monospacedDigit()
+        }.scaledFont(12, weight: .medium, design: .monospaced).monospacedDigit()
         .accessibilityElement(children: .ignore).accessibilityLabel("新增 \(added) 行，删除 \(removed) 行")
     }
 }
@@ -887,11 +893,11 @@ struct ToolRowView: View {
                 HStack(spacing: StreamRow.gap) {
                     ToolGlyph(name: step.name)
                     HStack(spacing: 0) {
-                        Text(title ?? step.verb).font(StreamRow.label).foregroundStyle(ChatColors.secondary).lineLimit(1).layoutPriority(1)
+                        Text(title ?? step.verb).scaledFont(StreamRow.label).foregroundStyle(ChatColors.secondary).lineLimit(1).layoutPriority(1)
                         if !summary.isEmpty && summary != title {
                             StreamDot()
                             Text(verbatim: summary)
-                                .font(step.summaryIsCode ? StreamRow.code : StreamRow.detail)
+                                .scaledFont(step.summaryIsCode ? StreamRow.code : StreamRow.detail, design: step.summaryIsCode ? .monospaced : nil)
                                 .foregroundStyle(status == .failed ? Color.red : ChatColors.tertiary)
                                 .lineLimit(1).truncationMode(.tail)
                         }
@@ -906,9 +912,6 @@ struct ToolRowView: View {
                 .accessibilityAddTraits(.isButton)
             if step.name == "mac_task", status.active || expanded {
                 MacTaskLiveView(task: step.arg("task") ?? "", stepID: step.id, sessionID: host?.sessionID, running: status.active)
-            }
-            if step.name == "claude_desktop", status.active || expanded {
-                ClaudeDesktopLiveView(message: step.arg("message") ?? "", stepID: step.id, sessionID: host?.sessionID, running: status.active)
             }
             if expanded {
                 ToolDetailWell(step: step, status: status, workspace: workspace, host: host)
@@ -994,14 +997,14 @@ struct ToolDetailWell: View {
                 if index > 0 && !section.title.isEmpty { Divider().overlay(ChatColors.line) }
                 VStack(alignment: .leading, spacing: 4) {
                     if !section.title.isEmpty {
-                        Text(section.title).font(.system(size: 11, weight: .semibold)).kerning(0.4).foregroundStyle(ChatColors.muted)
+                        Text(section.title).scaledFont(11, weight: .semibold).kerning(0.4).foregroundStyle(ChatColors.muted)
                     }
                     content(section.body)
                 }.padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 10)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(ChatColors.panel, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(ChatColors.chip, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(ChatColors.line, lineWidth: 0.5))
     }
 
@@ -1035,7 +1038,7 @@ struct DiffLinesView: View {
             ForEach(changes.indices, id: \.self) { index in
                 if changes.count > 1 {
                     Text(verbatim: String(localized: "@@ 第 \(index + 1)/\(changes.count) 处修改 @@"))
-                        .font(.system(size: 11.5, design: .monospaced)).foregroundStyle(ChatColors.muted)
+                        .scaledFont(11.5, design: .monospaced).foregroundStyle(ChatColors.muted)
                         .padding(.vertical, 4).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 let limit = limits[index, default: 120]
@@ -1050,7 +1053,7 @@ struct DiffLinesView: View {
                             .lineLimit(wrap ? nil : 1)
                             .fixedSize(horizontal: !wrap, vertical: true)
                     }
-                    .font(.system(size: 12, design: .monospaced))
+                    .scaledFont(12, design: .monospaced)
                     .padding(.horizontal, 4).padding(.vertical, 1)
                     .frame(maxWidth: wrap ? .infinity : nil, alignment: .leading)
                     .background(line.prefix == "+" ? Color.green.opacity(0.12) : line.prefix == "−" ? Color.red.opacity(0.12) : Color.clear)
@@ -1084,12 +1087,12 @@ struct ToolGroupView: View {
             } label: {
                 HStack(spacing: StreamRow.gap) {
                     ToolGlyph(name: ToolSummary.leadingTool(entries))
-                    Text(summary.label).font(StreamRow.label).foregroundStyle(ChatColors.secondary).lineLimit(1)
+                    Text(summary.label).scaledFont(StreamRow.label).foregroundStyle(ChatColors.secondary).lineLimit(1)
                     Spacer(minLength: 8)
                     if summary.failed > 0 {
                         HStack(spacing: 2) {
                             Image(systemName: "xmark").font(.system(size: 11, weight: .bold))
-                            Text(verbatim: "\(summary.failed)").font(.system(size: 12, weight: .medium, design: .monospaced))
+                            Text(verbatim: "\(summary.failed)").scaledFont(12, weight: .medium, design: .monospaced)
                         }.foregroundStyle(Color.red)
                     }
                     StreamChevron(open: expanded)
@@ -1153,12 +1156,12 @@ struct ThinkingRow: View {
                     }
                         .frame(width: StreamRow.lead, height: StreamRow.lead)
                     HStack(spacing: 0) {
-                        SweepLabel(text: title, active: active).font(StreamRow.label)
+                        SweepLabel(text: title, active: active).scaledFont(StreamRow.label)
                         if active, let began {
                             StreamDot()
                             TimelineView(.periodic(from: began, by: 1)) { context in
-                                Text(verbatim: ActivityStrip.clock(max(0, context.date.timeIntervalSince(began))))
-                                    .font(StreamRow.detail).monospacedDigit().foregroundStyle(ChatColors.tertiary)
+                                Text(verbatim: RunActivity.clock(max(0, context.date.timeIntervalSince(began))))
+                                    .scaledFont(StreamRow.detail).monospacedDigit().foregroundStyle(ChatColors.tertiary)
                             }
                         }
                     }
@@ -1205,7 +1208,7 @@ struct TurnProcessView<Content: View>: View {
                 HStack(spacing: StreamRow.gap) {
                     Image(systemName: failed ? "exclamationmark.circle" : "checkmark.circle").font(.system(size: 17)).foregroundStyle(failed ? Color.orange : ChatColors.tertiary)
                         .frame(width: StreamRow.lead, height: StreamRow.lead)
-                    Text(label).font(StreamRow.label).foregroundStyle(ChatColors.secondary).lineLimit(1)
+                    Text(label).scaledFont(StreamRow.label).foregroundStyle(ChatColors.secondary).lineLimit(1)
                     Spacer(minLength: 4)
                     StreamChevron(open: expanded)
                 }.frame(minHeight: StreamRow.minHeight).contentShape(Rectangle())
